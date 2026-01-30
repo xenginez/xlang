@@ -1,3 +1,6 @@
 [submodule "3rd/zlib"]
 	path = 3rd/zlib
 	url = https://github.com/madler/zlib.git
+[submodule "3rd/CLI11"]
+	path = 3rd/CLI11
+	url = https://github.com/CLIUtils/CLI11.git
