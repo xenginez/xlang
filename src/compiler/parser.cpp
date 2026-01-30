@@ -1,0 +1,2721 @@
+#include "parser.h"
+
+#include "logger.h"
+
+std::shared_ptr<x::ast_node> x::parser::parse(const std::span<const x::token> &tokens)
+{
+	_current = 0;
+	_tokens = tokens;
+
+	if (tokens.size() == 0)
+		return nullptr;
+
+	return parse_program();
+}
+
+std::shared_ptr<x::ast_node> x::parser::parse_program()
+{
+	auto program = std::make_shared<program_node>(_tokens[0].path(), 0, 0);
+
+	while (!is_at_end())
+	{
+		if (check(x::keyword_t::using_))
+		{
+			auto using_node = parse_using_node();
+			if (using_node)
+			{
+				program->nodes.push_back(using_node);
+				continue;
+			}
+		}
+		else if (check(x::keyword_t::import_))
+		{
+			auto import_node = parse_import_node();
+			if (import_node)
+			{
+				program->nodes.push_back(import_node);
+				continue;
+			}
+		}
+		else if (match(x::operator_t::semicolon_))
+		{
+			continue;
+		}
+		else
+		{
+			auto declaration = parse_declaration();
+			if (declaration)
+				program->nodes.push_back(declaration);
+			else
+				break;
+		}
+	}
+
+	return program;
+}
+
+std::shared_ptr<x::ast_node> x::parser::parse_using_node()
+{
+	if (!match(x::keyword_t::using_))
+	{
+		return nullptr;
+	}
+
+	auto using_node = std::make_shared<x::using_node>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'using'");
+
+		return nullptr;
+	}
+
+	using_node->name = prev().value();
+
+	if (match(x::operator_t::assign_))
+	{
+		auto alias_type = parse_type_node();
+		if (!alias_type)
+		{
+			error("expected type after '=' in using declaration");
+
+			return using_node;
+		}
+		using_node->alias = alias_type;
+	}
+
+	return using_node;
+}
+
+std::shared_ptr<x::ast_node> x::parser::parse_import_node()
+{
+	if (!match(x::keyword_t::import_))
+	{
+		return nullptr;
+	}
+
+	auto import_node = std::make_shared<x::import_node>(prev().line(), prev().column());
+
+	if (check(x::token_t::string))
+	{
+		import_node->source = get().value();
+	}
+	else
+	{
+		error("expected source string in import declaration");
+		return import_node;
+	}
+
+	while (match(x::operator_t::comma_))
+	{
+		std::string key;
+		if (match(x::token_t::identifier))
+		{
+			key = prev().value();
+		}
+		else
+		{
+			error("expected identifier in import options");
+			break;
+		}
+
+		if (!match(x::operator_t::assign_))
+		{
+			error("expected '=' after identifier in import options");
+			break;
+		}
+
+		if (key == "type")
+		{
+			if (check(x::token_t::identifier))
+			{
+				std::string type_str = get().value();
+				if (type_str == "source")
+					import_node->import_type = import_t::source_;
+				else if (type_str == "module")
+					import_node->import_type = import_t::module_;
+				else if (type_str == "dynamic")
+					import_node->import_type = import_t::dynamic_;
+				else if (type_str == "package")
+					import_node->import_type = import_t::package_;
+				else
+				{
+					error("unknown import type in import options");
+				}
+			}
+			else
+			{
+				error("expected identifier for import type in import options");
+			}
+			continue;
+		}
+		else if (key == "arch")
+		{
+			do
+			{
+				if (check(x::token_t::identifier))
+				{
+					std::string arch_str = get().value();
+					if (arch_str == "x64")
+						import_node->arch = import_node->arch | arch_t::x64;
+					else if (arch_str == "arm64")
+						import_node->arch = import_node->arch | arch_t::arm64;
+					else if (arch_str == "mips64")
+						import_node->arch = import_node->arch | arch_t::mips64;
+					else if (arch_str == "risc64")
+						import_node->arch = import_node->arch | arch_t::risc64;
+					else
+					{
+						error("unknown architecture in import options");
+						break;
+					}
+				}
+				else
+				{
+					error("expected identifier for architecture in import options");
+					break;
+				}
+			} while (match(x::operator_t::or_));
+		}
+		else if (key == "version")
+		{
+			if (check(x::token_t::string))
+			{
+				import_node->version = get().value();
+			}
+			else
+			{
+				error("expected string for version in import options");
+			}
+		}
+		else if (key == "platform")
+		{
+			do
+			{
+				if (check(x::token_t::identifier))
+				{
+					std::string platform_str = get().value();
+					if (platform_str == "web")
+						import_node->platform = import_node->platform | platform_t::web;
+					else if (platform_str == "ios")
+						import_node->platform = import_node->platform | platform_t::ios;
+					else if (platform_str == "linux")
+						import_node->platform = import_node->platform | platform_t::linux;
+					else if (platform_str == "macos")
+						import_node->platform = import_node->platform | platform_t::macos;
+					else if (platform_str == "windows")
+						import_node->platform = import_node->platform | platform_t::windows;
+					else if (platform_str == "android")
+						import_node->platform = import_node->platform | platform_t::android;
+					else
+					{
+						error("unknown platform in import options");
+						break;
+					}
+				}
+				else
+				{
+					error("expected identifier for platform in import options");
+					break;
+				}
+			} while (match(x::operator_t::or_));
+		}
+		else
+		{
+			error("unknown key in import options");
+			break;
+		}
+	}
+
+	if (!match(x::keyword_t::as_))
+	{
+		error("expected 'as' in import declaration");
+		return import_node;
+	}
+
+	if (check(x::token_t::identifier))
+	{
+		import_node->alias = get().value();
+	}
+	else
+	{
+		error("expected identifier after 'as' in import declaration");
+	}
+
+	return import_node;
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_type_node()
+{
+	return parse_qualified_type();
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_qualified_type()
+{
+	x::qualified_t qualifier;
+	if (match(x::keyword_t::const_))
+		qualifier = x::qualified_t::const_;
+	else if (match(x::keyword_t::final_))
+		qualifier = x::qualified_t::final_;
+	else if (match(x::keyword_t::async_))
+		qualifier = x::qualified_t::async_;
+	else if (match(x::keyword_t::static_))
+		qualifier = x::qualified_t::static_;
+	else if (match(x::keyword_t::virtual_))
+		qualifier = x::qualified_t::virtual_;
+	else if (match(x::keyword_t::override_))
+		qualifier = x::qualified_t::override_;
+	else if (match(x::keyword_t::thread_local_))
+		qualifier = x::qualified_t::thread_local_;
+	else
+		return parse_scope_type();
+
+	auto qualified_type = std::make_shared<x::qualified_type>(prev().line(), prev().column());
+	qualified_type->qualifier = qualifier;
+	qualified_type->base_type = parse_scope_type();
+
+	return qualified_type;
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_scope_type()
+{
+	auto left_type = parse_array_type();
+
+	while (match(x::operator_t::dot_))
+	{
+		auto scope_type = std::make_shared<x::scope_type>(left_type->line(), left_type->column());
+		scope_type->left_type = left_type;
+		scope_type->right_type = parse_array_type();
+		left_type = scope_type;
+	}
+
+	return left_type;
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_array_type()
+{
+	auto base_type = parse_template_type();
+
+	while (match(x::operator_t::leftbracket_))
+	{
+		size_t dimensions = 0;
+
+		auto tk = peek();
+		if (tk.is_integer() || tk.is_unsigned())
+		{
+			get();
+			dimensions = std::stoull(tk.value());
+		}
+
+		if (!match(x::operator_t::rightbracket_))
+		{
+			error("expected ']' after '[' in array type");
+			break;
+		}
+
+		auto array_type = std::make_shared<x::array_type>(base_type->line(), base_type->column());
+		array_type->element_type = base_type;
+		array_type->dimensions = dimensions;
+		base_type = array_type;
+	}
+
+	return base_type;
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_template_type()
+{
+	auto left_type = parse_function_type();
+
+	if (match(x::operator_t::less_))
+	{
+		auto template_type = std::make_shared<x::template_type>(left_type->line(), left_type->column());
+		template_type->identifier = left_type;
+
+		do
+		{
+			auto type_arg = parse_type_node();
+			if (!type_arg)
+			{
+				error("expected type argument in template type");
+				break;
+			}
+			template_type->type_arguments.push_back(type_arg);
+		} while (match(x::operator_t::comma_));
+
+		if (!match(x::operator_t::gre_))
+		{
+			error("expected '>' at the end of template type");
+			return template_type;
+		}
+
+		return template_type;
+	}
+
+	return left_type;
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_function_type()
+{
+	if (match(x::keyword_t::func_))
+	{
+		size_t line = prev().line();
+		size_t column = prev().column();
+
+		if (!match(x::operator_t::leftparent_))
+		{
+			error("expected '(' after 'function' in function type");
+			return nullptr;
+		}
+
+		auto function_type = std::make_shared<x::function_type>(line, column);
+
+		if (!check(x::operator_t::rightparent_))
+		{
+			do
+			{
+				auto param_type = parse_type_node();
+				if (!param_type)
+				{
+					error("expected parameter type in function type");
+					break;
+				}
+
+				function_type->parameter_types.push_back(param_type);
+			} while (match(x::operator_t::comma_));
+		}
+
+		if (!match(x::operator_t::rightparent_))
+		{
+			error("expected ')' after function parameter list");
+			return function_type;
+		}
+
+		if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
+		{
+			auto return_type = parse_tuple_type();
+			if (!return_type)
+			{
+				error("expected return type after '->' in function type");
+				return function_type;
+			}
+			function_type->return_type = return_type;
+		}
+		else
+		{
+			function_type->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
+		}
+
+		return function_type;
+	}
+
+	return parse_primary_type();
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_primary_type()
+{
+	if (match(x::keyword_t::void_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::void_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::bool_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::bool_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::byte_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::byte_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::int8_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::int8_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::int16_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::int16_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::int32_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::int32_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::int64_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::int64_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::uint8_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::uint8_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::uint16_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::uint16_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::uint32_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::uint32_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::uint64_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::uint64_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::float16_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::float16_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::float32_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::float32_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::float64_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::float64_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::string_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::string_, prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::object_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::object_, prev().line(), prev().column());
+	}
+	else if (match(x::token_t::identifier))
+	{
+		auto identifier_type = std::make_shared<x::identifier_type>(prev().line(), prev().column());
+		identifier_type->name = prev().value();
+		return identifier_type;
+	}
+
+	return nullptr;
+}
+
+std::shared_ptr<x::type_node> x::parser::parse_tuple_type()
+{
+	auto type_node = parse_type_node();
+
+	if (match(x::operator_t::comma_))
+	{
+		auto tuple_type = std::make_shared<x::tuple_type>(type_node->line(), type_node->column());
+		tuple_type->element_types.push_back(type_node);
+
+		do
+		{
+			auto element_type = parse_type_node();
+			if (!element_type)
+			{
+				error("expected type in tuple type");
+				break;
+			}
+			tuple_type->element_types.push_back(element_type);
+		} while (match(x::operator_t::comma_));
+
+		type_node = tuple_type;
+	}
+
+	return type_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_declaration()
+{
+	auto attributes = parse_attributes();
+	auto access_modifier = parse_access_modifier();
+
+	std::shared_ptr<x::declaration> declaration;
+
+	if (check(x::keyword_t::enum_))
+	{
+		declaration = parse_enum_declaration();
+	}
+	else if (check(x::keyword_t::class_))
+	{
+		declaration = parse_class_declaration();
+	}
+	else if (check(x::keyword_t::var_))
+	{
+		declaration = parse_variable_declaration();
+	}
+	else if (check(x::keyword_t::func_))
+	{
+		declaration = parse_function_declaration();
+	}
+	else if (check(x::keyword_t::operator_))
+	{
+		declaration = parse_operator_declaration();
+	}
+	else if (check(x::keyword_t::template_))
+	{
+		declaration = parse_template_declaration();
+	}
+	else if (check(x::keyword_t::interface_))
+	{
+		declaration = parse_interface_declaration();
+	}
+	else if (check(x::keyword_t::namespace_))
+	{
+		declaration = parse_namespace_declaration();
+	}
+
+	if (declaration)
+	{
+		declaration->attributes = attributes;
+		declaration->access_modifier = access_modifier;
+	}
+
+	return declaration;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_enum_declaration()
+{
+	if (!match(x::keyword_t::enum_))
+	{
+		return nullptr;
+	}
+
+	auto enum_node = std::make_shared<x::enum_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'enum'");
+		return enum_node;
+	}
+
+	enum_node->name = prev().value();
+
+	if (!match(x::operator_t::leftbrace_))
+	{
+		error("expected '{' after enum name");
+		return enum_node;
+	}
+
+	while (!check(x::operator_t::rightbrace_) && !is_at_end())
+	{
+		if (!match(x::token_t::identifier))
+		{
+			error("expected identifier in enum declaration");
+			break;
+		}
+
+		std::string value_name = prev().value();
+		std::shared_ptr<x::expression> value_expression = nullptr;
+
+		if (match(x::operator_t::assign_))
+		{
+			value_expression = parse_expression();
+			if (!value_expression)
+			{
+				error("expected expression after '=' in enum declaration");
+				break;
+			}
+		}
+
+		auto value_node = std::make_shared<x::enumvalue_node>(prev().line(), prev().column());
+		value_node->name = value_name;
+		value_node->value = value_expression;
+		enum_node->values.push_back(value_node);
+
+		if (!match(x::operator_t::comma_))
+		{
+			break;
+		}
+	}
+
+	if (!match(x::operator_t::rightbrace_))
+	{
+		error("expected '}' at the end of enum declaration");
+		return enum_node;
+	}
+
+	return enum_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_class_declaration()
+{
+	if (!match(x::keyword_t::class_))
+	{
+		return nullptr;
+	}
+
+	auto class_node = std::make_shared<x::class_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'class'");
+		return class_node;
+	}
+
+	class_node->name = prev().value();
+
+	if (match(x::operator_t::colon_))
+	{
+		auto base_class = parse_type_node();
+		if (!base_class)
+		{
+			error("expected base class type after ':' in class declaration");
+			return class_node;
+		}
+		class_node->base_class = base_class;
+	}
+
+	while (match(x::operator_t::comma_))
+	{
+		auto interface_type = parse_type_node();
+		if (!interface_type)
+		{
+			error("expected interface type in class declaration");
+			break;
+		}
+		class_node->interfaces.push_back(interface_type);
+	}
+
+	if (!match(x::operator_t::leftbrace_))
+	{
+		error("expected '{' after class declaration");
+		return class_node;
+	}
+
+	while (!check(x::operator_t::rightbrace_) && !is_at_end())
+	{
+		auto member = parse_declaration();
+		if (member)
+		{
+			class_node->members.push_back(member);
+		}
+		else
+		{
+			error("expected class member declaration");
+			break;
+		}
+	}
+
+	if (!match(x::operator_t::rightbrace_))
+	{
+		error("expected '}' at the end of class declaration");
+		return class_node;
+	}
+
+	return class_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_variable_declaration()
+{
+	if (!match(x::keyword_t::var_))
+	{
+		return nullptr;
+	}
+
+	auto variable_node = std::make_shared<x::variable_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'var'");
+		return variable_node;
+	}
+
+	variable_node->name = prev().value();
+
+	if (match(x::operator_t::colon_))
+	{
+		auto type_node = parse_type_node();
+		if (!type_node)
+		{
+			error("expected type after ':' in variable declaration");
+			return variable_node;
+		}
+		variable_node->type = type_node;
+	}
+
+	if (match(x::operator_t::assign_))
+	{
+		auto initializer = parse_expression();
+		if (!initializer)
+		{
+			error("expected expression after '=' in variable declaration");
+			return variable_node;
+		}
+		variable_node->initializer = initializer;
+	}
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' at the end of variable declaration");
+		return variable_node;
+	}
+
+	return variable_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_function_declaration()
+{
+	if (!match(x::keyword_t::func_))
+	{
+		return nullptr;
+	}
+
+	auto function_node = std::make_shared<x::function_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'func'");
+		return function_node;
+	}
+
+	function_node->name = prev().value();
+
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' after function name");
+		return function_node;
+	}
+
+	function_node->parameters = parse_parameters();
+
+	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
+	{
+		auto return_type = parse_type_node();
+		if (!return_type)
+		{
+			error("expected return type after '->' in function declaration");
+			return function_node;
+		}
+		function_node->return_type = return_type;
+	}
+	else
+	{
+		function_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
+	}
+
+	if (match(x::operator_t::leftbrace_))
+	{
+		auto body = parse_block_statement();
+		if (!body)
+		{
+			error("expected function body after '{' in function declaration");
+			return function_node;
+		}
+		function_node->body = body;
+	}
+	else if (!match(x::operator_t::semicolon_))
+	{
+		error("expected function body or ';' in function declaration");
+		return function_node;
+	}
+
+	return function_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_operator_declaration()
+{
+	if (!match(x::keyword_t::operator_))
+	{
+		return nullptr;
+	}
+
+	auto operator_node = std::make_shared<x::operator_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::operator_))
+	{
+		error("expected operator after 'operator'");
+		return operator_node;
+	}
+
+	operator_node->name = prev().value();
+	operator_node->operator_kind = prev().get_operator();
+
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' after function name");
+		return operator_node;
+	}
+
+	operator_node->parameters = parse_parameters();
+
+	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
+	{
+		auto return_type = parse_type_node();
+		if (!return_type)
+		{
+			error("expected return type after '->' in function declaration");
+			return operator_node;
+		}
+		operator_node->return_type = return_type;
+	}
+	else
+	{
+		operator_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
+	}
+
+	if (match(x::operator_t::leftbrace_))
+	{
+		auto body = parse_block_statement();
+		if (!body)
+		{
+			error("expected function body after '{' in function declaration");
+			return operator_node;
+		}
+		operator_node->body = body;
+	}
+	else if (!match(x::operator_t::semicolon_))
+	{
+		error("expected function body or ';' in function declaration");
+		return operator_node;
+	}
+
+	return operator_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_template_declaration()
+{
+	if (!match(x::keyword_t::template_))
+	{
+		return nullptr;
+	}
+
+	auto template_node = std::make_shared<x::template_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'template'");
+		return template_node;
+	}
+
+	template_node->name = prev().value();
+
+	if (!match(x::operator_t::less_))
+	{
+		error("expected '<' after template name");
+		return template_node;
+	}
+
+	do
+	{
+		auto type_param = parse_type_node();
+		if (!type_param)
+		{
+			error("expected type parameter in template declaration");
+			break;
+		}
+		template_node->types.push_back(type_param);
+	} while (match(x::operator_t::comma_));
+
+	if (!match(x::operator_t::gre_))
+	{
+		error("expected '>' at the end of template type parameter list");
+		return template_node;
+	}
+
+	if (match(x::operator_t::colon_))
+	{
+		auto base_class = parse_type_node();
+		if (!base_class)
+		{
+			error("expected base class type after ':' in template declaration");
+			return template_node;
+		}
+		template_node->base_class = base_class;
+
+		while (match(x::operator_t::comma_))
+		{
+			auto interface_type = parse_type_node();
+			if (!interface_type)
+			{
+				error("expected interface type in template declaration");
+				break;
+			}
+			template_node->interfaces.push_back(interface_type);
+		}
+	}
+
+	if (!match(x::operator_t::leftbrace_))
+	{
+		error("expected '{' after template declaration");
+		return template_node;
+	}
+
+	while (!check(x::operator_t::rightbrace_) && !is_at_end())
+	{
+		auto member = parse_declaration();
+		if (member)
+		{
+			template_node->members.push_back(member);
+		}
+		else
+		{
+			error("expected template member declaration");
+			break;
+		}
+	}
+
+	if (!match(x::operator_t::rightbrace_))
+	{
+		error("expected '}' at the end of template declaration");
+		return template_node;
+	}
+
+	return template_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_interface_declaration()
+{
+	if (!match(x::keyword_t::interface_))
+	{
+		return nullptr;
+	}
+
+	auto interface_node = std::make_shared<x::interface_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'interface'");
+		return interface_node;
+	}
+
+	interface_node->name = prev().value();
+
+	if (!match(x::operator_t::leftbrace_))
+	{
+		error("expected '{' after interface name");
+		return interface_node;
+	}
+
+	while (!check(x::operator_t::rightbrace_) && !is_at_end())
+	{
+		auto member = parse_declaration();
+		if (member)
+		{
+			if (member->ast_type() != x::ast_node_t::function_declaration)
+			{
+				error("Interface members must be function declarations");
+				continue;
+			}
+
+			interface_node->members.push_back(member);
+		}
+		else
+		{
+			error("expected interface member declaration");
+			break;
+		}
+	}
+
+	if (!match(x::operator_t::rightbrace_))
+	{
+		error("expected '}' at the end of interface declaration");
+		return interface_node;
+	}
+
+	return interface_node;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_namespace_declaration()
+{
+	if (!match(x::keyword_t::namespace_))
+	{
+		return nullptr;
+	}
+
+	auto namespace_node = std::make_shared<x::namespace_declaration>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'namespace'");
+		return namespace_node;
+	}
+
+	namespace_node->name = prev().value();
+
+	if (!match(x::operator_t::leftbrace_))
+	{
+		error("expected '{' after namespace name");
+		return namespace_node;
+	}
+
+	while (!check(x::operator_t::rightbrace_) && !is_at_end())
+	{
+		auto member = parse_declaration();
+		if (member)
+		{
+			namespace_node->members.push_back(member);
+		}
+		else
+		{
+			error("expected namespace member declaration");
+			break;
+		}
+	}
+
+	if (!match(x::operator_t::rightbrace_))
+	{
+		error("expected '}' at the end of namespace declaration");
+		return namespace_node;
+	}
+
+	return namespace_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_statement()
+{
+	std::shared_ptr<x::statement> statement;
+
+	if (check(x::operator_t::leftbrace_))
+	{
+		statement = parse_block_statement();
+	}
+	else if (check(x::keyword_t::var_))
+	{
+		statement = parse_local_statement();
+	}
+	else if (check(x::keyword_t::func_))
+	{
+		statement = parse_closure_statement();
+	}
+	else if (check(x::keyword_t::if_))
+	{
+		statement = parse_if_statement();
+	}
+	else if (check(x::keyword_t::while_))
+	{
+		statement = parse_while_statement();
+	}
+	else if (check(x::keyword_t::do_))
+	{
+		statement = parse_do_while_statement();
+	}
+	else if (check(x::keyword_t::for_))
+	{
+		statement = parse_for_statement();
+	}
+	else if (check(x::keyword_t::foreach_))
+	{
+		statement = parse_foreach_statement();
+	}
+	else if (check(x::keyword_t::switch_))
+	{
+		statement = parse_switch_statement();
+	}
+	else if (check(x::keyword_t::throw_))
+	{
+		statement = parse_throw_statement();
+	}
+	else if (check(x::keyword_t::try_))
+	{
+		statement = parse_try_statement();
+	}
+	else if (check(x::keyword_t::case_))
+	{
+		statement = parse_case_statement();
+	}
+	else if (check(x::keyword_t::break_))
+	{
+		statement = parse_break_statement();
+	}
+	else if (check(x::keyword_t::continue_))
+	{
+		statement = parse_continue_statement();
+	}
+	else if (check(x::keyword_t::return_))
+	{
+		statement = parse_return_statement();
+	}
+	else if (check(x::keyword_t::await_))
+	{
+		statement = parse_await_statement();
+	}
+	else if (check(x::keyword_t::yield_))
+	{
+		statement = parse_yield_statement();
+	}
+	else if (check(x::keyword_t::defer_))
+	{
+		statement = parse_defer_statement();
+	}
+	else if (check(x::keyword_t::tuple_))
+	{
+		statement = parse_tuple_statement();
+	}
+	else
+	{
+		statement = parse_expression();
+	}
+
+	return statement;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_block_statement()
+{
+	if (!match(x::operator_t::leftbrace_))
+	{
+		return nullptr;
+	}
+
+	auto block_node = std::make_shared<x::block_statement>(prev().line(), prev().column());
+
+	while (!check(x::operator_t::rightbrace_) && !is_at_end())
+	{
+		auto stmt = parse_statement();
+		if (stmt)
+		{
+			block_node->statements.push_back(stmt);
+		}
+		else
+		{
+			error("expected statement in block");
+			break;
+		}
+	}
+
+	if (!match(x::operator_t::rightbrace_))
+	{
+		error("expected '}' at the end of block statement");
+		return block_node;
+	}
+
+	return block_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_local_statement()
+{
+	if (!match(x::keyword_t::var_))
+	{
+		return nullptr;
+	}
+
+	auto local_node = std::make_shared<x::local_statement>(prev().line(), prev().column());
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected identifier after 'var' in local declaration");
+		return local_node;
+	}
+
+	local_node->name = prev().value();
+
+	if (match(x::operator_t::colon_))
+	{
+		auto type_node = parse_type_node();
+		if (!type_node)
+		{
+			error("expected type after ':' in local declaration");
+			return local_node;
+		}
+		local_node->type = type_node;
+	}
+
+	if (match(x::operator_t::assign_))
+	{
+		auto initializer = parse_expression();
+		if (!initializer)
+		{
+			error("expected expression after '=' in local declaration");
+			return local_node;
+		}
+		local_node->initializer = initializer;
+	}
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' at the end of local declaration");
+		return local_node;
+	}
+
+	return local_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_closure_statement()
+{
+	if (!match(x::keyword_t::func_))
+	{
+		return nullptr;
+	}
+
+	auto closure_node = std::make_shared<x::closure_statement>(prev().line(), prev().column());
+
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' after 'func' in closure declaration");
+		return closure_node;
+	}
+
+	if (match(x::operator_t::leftbracket_))
+	{
+		while (!check(x::operator_t::rightbracket_) && !is_at_end())
+		{
+			if (!match(x::token_t::identifier))
+			{
+				error("expected identifier in closure capture list");
+				break;
+			}
+
+			closure_node->capture_list.push_back(prev().value());
+
+			if (!match(x::operator_t::comma_))
+			{
+				break;
+			}
+		}
+
+		if (!match(x::operator_t::rightbracket_))
+		{
+			error("expected ']' at the end of closure capture list");
+			return closure_node;
+		}
+	}
+
+	closure_node->parameters = parse_parameters();
+
+	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
+	{
+		auto return_type = parse_type_node();
+		if (!return_type)
+		{
+			error("expected return type after '->' in closure declaration");
+			return closure_node;
+		}
+		closure_node->return_type = return_type;
+	}
+	else
+	{
+		closure_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
+	}
+
+	if (match(x::operator_t::leftbrace_))
+	{
+		auto body = parse_block_statement();
+		if (!body)
+		{
+			error("expected closure body after '{' in closure declaration");
+			return closure_node;
+		}
+		closure_node->body = body;
+	}
+	else
+	{
+		error("expected closure body in closure declaration");
+		return closure_node;
+	}
+
+	return closure_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_if_statement()
+{
+	if (!match(x::keyword_t::if_))
+	{
+		return nullptr;
+	}
+
+	auto if_node = std::make_shared<x::if_statement>(prev().line(), prev().column());
+
+	auto condition = parse_expression();
+	if (!condition)
+	{
+		error("expected condition expression in if statement");
+		return if_node;
+	}
+
+	if_node->condition = condition;
+
+	auto then_branch = parse_statement();
+	if (!then_branch)
+	{
+		error("expected then branch statement in if statement");
+		return if_node;
+	}
+
+	if_node->then_branch = then_branch;
+
+	if (match(x::keyword_t::else_))
+	{
+		auto else_branch = parse_statement();
+		if (!else_branch)
+		{
+			error("expected else branch statement in if statement");
+			return if_node;
+		}
+
+		if_node->else_branch = else_branch;
+	}
+
+	return if_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_while_statement()
+{
+	if (!match(x::keyword_t::while_))
+	{
+		return nullptr;
+	}
+
+	auto while_node = std::make_shared<x::while_statement>(prev().line(), prev().column());
+
+	auto condition = parse_expression();
+	if (!condition)
+	{
+		error("expected condition expression in while statement");
+		return while_node;
+	}
+
+	while_node->condition = condition;
+
+	auto body = parse_statement();
+	if (!body)
+	{
+		error("expected body statement in while statement");
+		return while_node;
+	}
+
+	while_node->body = body;
+
+	return while_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_do_while_statement()
+{
+	if (!match(x::keyword_t::do_))
+	{
+		return nullptr;
+	}
+
+	auto do_while_node = std::make_shared<x::do_while_statement>(prev().line(), prev().column());
+
+	auto body = parse_statement();
+	if (!body)
+	{
+		error("expected body statement in do-while statement");
+		return do_while_node;
+	}
+
+	do_while_node->body = body;
+
+	if (!match(x::keyword_t::while_))
+	{
+		error("expected 'while' after do-while body");
+		return do_while_node;
+	}
+
+	auto condition = parse_expression();
+	if (!condition)
+	{
+		error("expected condition expression in do-while statement");
+		return do_while_node;
+	}
+
+	do_while_node->condition = condition;
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' at the end of do-while statement");
+		return do_while_node;
+	}
+
+	return do_while_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_for_statement()
+{
+	if (!match(x::keyword_t::for_))
+	{
+		return nullptr;
+	}
+
+	auto for_node = std::make_shared<x::for_statement>(prev().line(), prev().column());
+
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' after 'for'");
+		return for_node;
+	}
+
+	if (!check(x::operator_t::semicolon_))
+	{
+		auto init = parse_statement();
+		if (!init)
+		{
+			error("expected initialization statement in for loop");
+			return for_node;
+		}
+		for_node->init = init;
+	}
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after initialization in for loop");
+		return for_node;
+	}
+
+	if (!check(x::operator_t::semicolon_))
+	{
+		auto condition = parse_expression();
+		if (!condition)
+		{
+			error("expected condition expression in for loop");
+			return for_node;
+		}
+		for_node->condition = condition;
+	}
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after condition in for loop");
+		return for_node;
+	}
+
+	if (!check(x::operator_t::rightparent_))
+	{
+		auto increment = parse_expression();
+		if (!increment)
+		{
+			error("expected increment expression in for loop");
+			return for_node;
+		}
+		for_node->increment = increment;
+	}
+
+	if (!match(x::operator_t::rightparent_))
+	{
+		error("expected ')' after for loop clauses");
+		return for_node;
+	}
+
+	auto body = parse_statement();
+	if (!body)
+	{
+		error("expected body statement in for loop");
+		return for_node;
+	}
+
+	for_node->body = body;
+
+	return for_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_foreach_statement()
+{
+	if (!match(x::keyword_t::foreach_))
+	{
+		return nullptr;
+	}
+
+	auto foreach_node = std::make_shared<x::foreach_statement>(prev().line(), prev().column());
+
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' after 'foreach'");
+		return foreach_node;
+	}
+
+	if (!match(x::token_t::identifier))
+	{
+		error("expected iterator identifier in foreach statement");
+		return foreach_node;
+	}
+
+	foreach_node->iterator = prev().value();
+
+	if (match(x::token_t::identifier))
+	{
+		foreach_node->index = prev().value();
+	}
+
+	if (!match(x::operator_t::colon_))
+	{
+		error("expected ':' in foreach statement");
+		return foreach_node;
+	}
+
+	auto collection = parse_expression();
+	if (!collection)
+	{
+		error("expected collection expression in foreach statement");
+		return foreach_node;
+	}
+
+	foreach_node->collection = collection;
+
+	if (!match(x::operator_t::rightparent_))
+	{
+		error("expected ')' after foreach clauses");
+		return foreach_node;
+	}
+
+	auto body = parse_statement();
+	if (!body)
+	{
+		error("expected body statement in foreach loop");
+		return foreach_node;
+	}
+
+	foreach_node->body = body;
+
+	return foreach_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_switch_statement()
+{
+	if (!match(x::keyword_t::switch_))
+	{
+		return nullptr;
+	}
+
+	auto switch_node = std::make_shared<x::switch_statement>(prev().line(), prev().column());
+
+	auto expression = parse_expression();
+	if (!expression)
+	{
+		error("expected switch expression");
+		return switch_node;
+	}
+
+	switch_node->expression = expression;
+
+	if (!match(x::operator_t::leftbrace_))
+	{
+		error("expected '{' after switch expression");
+		return switch_node;
+	}
+
+	while (!check(x::operator_t::rightbrace_) && !is_at_end())
+	{
+		auto case_stmt = parse_case_statement();
+		if (case_stmt)
+		{
+			switch_node->cases.push_back(case_stmt);
+		}
+		else
+		{
+			error("expected case statement in switch");
+			break;
+		}
+	}
+
+	if (!match(x::operator_t::rightbrace_))
+	{
+		error("expected '}' at the end of switch statement");
+		return switch_node;
+	}
+
+	return switch_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_throw_statement()
+{
+	if (!match(x::keyword_t::throw_))
+	{
+		return nullptr;
+	}
+
+	auto throw_node = std::make_shared<x::throw_statement>(prev().line(), prev().column());
+
+	auto expression = parse_expression();
+	if (!expression)
+	{
+		error("expected expression after 'throw'");
+		return throw_node;
+	}
+
+	throw_node->expression = expression;
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after throw statement");
+		return throw_node;
+	}
+
+	return throw_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_try_statement()
+{
+	if (!match(x::keyword_t::try_))
+	{
+		return nullptr;
+	}
+
+	auto try_node = std::make_shared<x::try_statement>(prev().line(), prev().column());
+
+	auto try_block = parse_block_statement();
+	if (!try_block)
+	{
+		error("expected try block");
+		return try_node;
+	}
+
+	try_node->body = try_block;
+
+	while (check(x::keyword_t::catch_))
+	{
+		auto catch_stmt = parse_catch_statement();
+		if (catch_stmt)
+		{
+			try_node->catch_clauses.push_back(catch_stmt);
+		}
+		else
+		{
+			error("expected catch statement");
+			break;
+		}
+	}
+
+	if (check(x::keyword_t::finally_))
+	{
+		auto finally_stmt = parse_finally_statement();
+		if (finally_stmt)
+		{
+			try_node->finally_clause = finally_stmt;
+		}
+		else
+		{
+			error("expected finally statement");
+			return try_node;
+		}
+	}
+
+	return try_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_catch_statement()
+{
+	if (!match(x::keyword_t::catch_))
+	{
+		return nullptr;
+	}
+
+	auto catch_node = std::make_shared<x::catch_statement>(prev().line(), prev().column());
+
+	if (match(x::operator_t::leftparent_))
+	{
+		if (match(x::token_t::identifier))
+		{
+			catch_node->exception_var = prev().value();
+		}
+
+		if (match(x::operator_t::colon_))
+		{
+			auto exception_type = parse_type_node();
+			if (!exception_type)
+			{
+				error("expected exception type in catch statement");
+				return catch_node;
+			}
+			catch_node->exception_type = exception_type;
+		}
+
+		if (!match(x::operator_t::rightparent_))
+		{
+			error("expected ')' at the end of catch clause");
+			return catch_node;
+		}
+	}
+
+	auto body = parse_block_statement();
+	if (!body)
+	{
+		error("expected catch body");
+		return catch_node;
+	}
+
+	catch_node->body = body;
+
+	return catch_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_finally_statement()
+{
+	if (!match(x::keyword_t::finally_))
+	{
+		return nullptr;
+	}
+
+	auto finally_node = std::make_shared<x::finally_statement>(prev().line(), prev().column());
+
+	auto body = parse_block_statement();
+	if (!body)
+	{
+		error("expected finally body");
+		return finally_node;
+	}
+
+	finally_node->body = body;
+
+	return finally_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_case_statement()
+{
+	if (!match(x::keyword_t::case_))
+	{
+		return nullptr;
+	}
+
+	auto case_node = std::make_shared<x::case_statement>(prev().line(), prev().column());
+
+	auto case_expression = parse_expression();
+	if (!case_expression)
+	{
+		error("expected case expression");
+		return case_node;
+	}
+
+	case_node->value = case_expression;
+
+	auto body = parse_statement();
+	if (!body)
+	{
+		error("expected case body statement");
+		return case_node;
+	}
+
+	case_node->body = body;
+
+	return case_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_break_statement()
+{
+	if (!match(x::keyword_t::break_))
+	{
+		return nullptr;
+	}
+
+	auto break_node = std::make_shared<x::break_statement>(prev().line(), prev().column());
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after 'break' statement");
+		return break_node;
+	}
+
+	return break_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_continue_statement()
+{
+	if (!match(x::keyword_t::continue_))
+	{
+		return nullptr;
+	}
+
+	auto continue_node = std::make_shared<x::continue_statement>(prev().line(), prev().column());
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after 'continue' statement");
+		return continue_node;
+	}
+
+	return continue_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_return_statement()
+{
+	if (!match(x::keyword_t::return_))
+	{
+		return nullptr;
+	}
+
+	auto return_node = std::make_shared<x::return_statement>(prev().line(), prev().column());
+
+	if (!check(x::operator_t::semicolon_))
+	{
+		do
+		{
+			auto return_expression = parse_expression();
+			if (!return_expression)
+			{
+				error("expected return expression");
+				break;
+			}
+			return_node->expressions.push_back(return_expression);
+		} while (match(x::operator_t::comma_));
+	}
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after return statement");
+		return return_node;
+	}
+
+	return return_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_await_statement()
+{
+	if (!match(x::keyword_t::await_))
+	{
+		return nullptr;
+	}
+
+	auto await_node = std::make_shared<x::await_statement>(prev().line(), prev().column());
+
+	auto expression = parse_expression();
+	if (!expression)
+	{
+		error("expected expression after 'await'");
+		return await_node;
+	}
+
+	await_node->expression = expression;
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after await statement");
+		return await_node;
+	}
+
+	return await_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_yield_statement()
+{
+	if (!match(x::keyword_t::yield_))
+	{
+		return nullptr;
+	}
+
+	auto yield_node = std::make_shared<x::yield_statement>(prev().line(), prev().column());
+
+	auto expression = parse_expression();
+	if (!expression)
+	{
+		error("expected expression after 'yield'");
+		return yield_node;
+	}
+
+	yield_node->expression = expression;
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' after yield statement");
+		return yield_node;
+	}
+
+	return yield_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_defer_statement()
+{
+	if (!match(x::keyword_t::defer_))
+	{
+		return nullptr;
+	}
+
+	auto defer_node = std::make_shared<x::defer_statement>(prev().line(), prev().column());
+
+	auto body = parse_block_statement();
+	if (!body)
+	{
+		error("expected block statement after 'defer'");
+		return defer_node;
+	}
+
+	defer_node->body = body;
+
+	return defer_node;
+}
+
+std::shared_ptr<x::statement> x::parser::parse_tuple_statement()
+{
+	if (!match(x::keyword_t::tuple_))
+	{
+		return nullptr;
+	}
+
+	auto tuple_node = std::make_shared<x::tuple_statement>(prev().line(), prev().column());
+
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' after 'tuple'");
+		return tuple_node;
+	}
+
+	do
+	{
+		auto element = parse_expression();
+		if (!element)
+		{
+			error("expected tuple element expression");
+			break;
+		}
+		tuple_node->elements.push_back(element);
+	} while (match(x::operator_t::comma_));
+
+	if (!match(x::operator_t::rightparent_))
+	{
+		error("expected ')' at the end of tuple element list");
+		return tuple_node;
+	}
+
+	if (!match(x::operator_t::assign_))
+	{
+		error("expected '=' after tuple element list");
+		return tuple_node;
+	}
+
+	auto initializer = parse_expression();
+	if (!initializer)
+	{
+		error("expected tuple initializer expression");
+		return tuple_node;
+	}
+
+	tuple_node->initializer = initializer;
+
+	if (!match(x::operator_t::semicolon_))
+	{
+		error("expected ';' at the end of tuple statement");
+		return tuple_node;
+	}
+
+	return tuple_node;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_expression()
+{
+	return parse_assignment();
+}
+
+std::shared_ptr<x::expression> x::parser::parse_assignment()
+{
+	auto expr = parse_ternary();
+
+	if (match(x::operator_t::assign_) ||
+		match(x::operator_t::addassign_) ||
+		match(x::operator_t::subassign_) ||
+		match(x::operator_t::mulassign_) ||
+		match(x::operator_t::divassign_) ||
+		match(x::operator_t::modassign_) ||
+		match(x::operator_t::andassign_) ||
+		match(x::operator_t::orassign_) ||
+		match(x::operator_t::xorassign_) ||
+		match(x::operator_t::sleftassign_) ||
+		match(x::operator_t::srightassign_))
+	{
+		auto assignment = std::make_shared<x::assignment_expression>(expr->line(), expr->column());
+		assignment->target = expr;
+		assignment->op = prev().get_operator();
+		assignment->value = parse_assignment();
+		return assignment;
+	}
+
+	return expr;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_ternary()
+{
+	auto expr = parse_logical_or();
+
+	if (match(x::operator_t::question_))
+	{
+		auto ternary = std::make_shared<x::ternary_expression>(expr->line(), expr->column());
+		ternary->condition = expr;
+		ternary->true_expr = parse_expression();
+
+		if (!match(x::operator_t::colon_))
+		{
+			error("expected ':' in ternary expression");
+			return ternary;
+		}
+
+		ternary->false_expr = parse_ternary();
+		return ternary;
+	}
+
+	return expr;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_logical_or()
+{
+	auto left = parse_logical_and();
+
+	while (match(x::operator_t::or_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_logical_and();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_logical_and()
+{
+	auto left = parse_bitwise_or();
+
+	while (match(x::operator_t::and_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_bitwise_or();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_bitwise_or()
+{
+	auto left = parse_bitwise_xor();
+
+	while (match(x::operator_t::bitor_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_bitwise_xor();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_bitwise_xor()
+{
+	auto left = parse_bitwise_and();
+
+	while (match(x::operator_t::bitxor_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_bitwise_and();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_bitwise_and()
+{
+	auto left = parse_equality();
+
+	while (match(x::operator_t::bitand_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_equality();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_equality()
+{
+	auto left = parse_relational();
+
+	while (match(x::operator_t::equal_) || match(x::operator_t::notequal_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_relational();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_relational()
+{
+	auto left = parse_shift();
+
+	while (match(x::operator_t::less_) ||
+		   match(x::operator_t::lessequal_) ||
+		   match(x::operator_t::gre_) ||
+		   match(x::operator_t::greequal_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_shift();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_shift()
+{
+	auto left = parse_additive();
+
+	while (match(x::operator_t::sleft_) || match(x::operator_t::sright_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_additive();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_additive()
+{
+	auto left = parse_multiplicative();
+
+	while (match(x::operator_t::add_) || match(x::operator_t::sub_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_multiplicative();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_multiplicative()
+{
+	auto left = parse_unary();
+
+	while (match(x::operator_t::mul_) ||
+		   match(x::operator_t::div_) ||
+		   match(x::operator_t::mod_))
+	{
+		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
+		binary->left = left;
+		binary->op = prev().get_operator();
+		binary->right = parse_unary();
+		left = binary;
+	}
+
+	return left;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_unary()
+{
+	if (match(x::operator_t::not_) ||
+		match(x::operator_t::bitnot_) ||
+		match(x::operator_t::add_) ||
+		match(x::operator_t::sub_) ||
+		match(x::operator_t::inc_) ||
+		match(x::operator_t::dec_))
+	{
+		auto unary = std::make_shared<x::unary_expression>(prev().line(), prev().column());
+		unary->op = prev().get_operator();
+		unary->operand = parse_unary();
+		return unary;
+	}
+
+	return parse_postfix();
+}
+
+std::shared_ptr<x::expression> x::parser::parse_postfix()
+{
+	auto expr = parse_primary();
+
+	while (true)
+	{
+		if (check(x::operator_t::leftparent_))
+		{
+			auto call = std::make_shared<x::call_expression>(expr->line(), expr->column());
+			call->callee = expr;
+			call->arguments = parse_arguments();
+			expr = call;
+		}
+		else if (match(x::operator_t::leftbracket_))
+		{
+			auto index = std::make_shared<x::index_expression>(expr->line(), expr->column());
+			index->object = expr;
+			index->index = parse_expression();
+
+			if (!match(x::operator_t::rightbracket_))
+			{
+				error("expected ']' after index expression");
+				return index;
+			}
+
+			expr = index;
+		}
+		else if (match(x::operator_t::dot_))
+		{
+			auto member = std::make_shared<x::member_expression>(expr->line(), expr->column());
+			member->object = expr;
+
+			if (!match(x::token_t::identifier))
+			{
+				error("expected member identifier after '.'");
+				return expr;
+			}
+
+			member->member = prev().value();
+			expr = member;
+		}
+		else if (match(x::operator_t::inc_) || match(x::operator_t::dec_))
+		{
+			auto unary = std::make_shared<x::unary_expression>(expr->line(), expr->column());
+			unary->op = prev().get_operator();
+			unary->operand = expr;
+			expr = unary;
+		}
+		else
+		{
+			break;
+		}
+	}
+
+	return expr;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_primary()
+{
+	if (peek().is_integer())
+	{
+		auto tk = get();
+		auto literal = std::make_shared<x::integer_literal>(tk.line(), tk.column());
+		literal->value = std::stoll(tk.value());
+		return literal;
+	}
+	else if (peek().is_unsigned())
+	{
+		auto tk = get();
+		auto literal = std::make_shared<x::unsigned_literal>(tk.line(), tk.column());
+		literal->value = std::stoull(tk.value());
+		return literal;
+	}
+	else if (peek().is_floating())
+	{
+		auto tk = get();
+		auto literal = std::make_shared<x::floating_literal>(tk.line(), tk.column());
+		literal->value = std::stod(tk.value());
+		return literal;
+	}
+	else if (peek().is_string())
+	{
+		auto tk = get();
+		auto literal = std::make_shared<x::string_literal>(tk.line(), tk.column());
+		literal->value = tk.value();
+		return literal;
+	}
+	else if (match(x::keyword_t::null_))
+	{
+		return std::make_shared<x::null_expression>(prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::true_))
+	{
+		return std::make_shared<x::true_expression>(prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::false_))
+	{
+		return std::make_shared<x::false_expression>(prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::this_))
+	{
+		return std::make_shared<x::this_expression>(prev().line(), prev().column());
+	}
+	else if (match(x::keyword_t::base_))
+	{
+		return std::make_shared<x::base_expression>(prev().line(), prev().column());
+	}
+	else if (match(x::operator_t::leftbracket_))
+	{
+		auto array = std::make_shared<x::array_expression>(prev().line(), prev().column());
+
+		if (!check(x::operator_t::rightbracket_))
+		{
+			auto element = parse_expression();
+			if (!element)
+			{
+				error("expected expression in array initializer");
+				return array;
+			}
+			array->element = element;
+		}
+
+		if (!match(x::operator_t::rightbracket_))
+		{
+			error("expected ']' at the end of array initializer");
+			return array;
+		}
+
+		return array;
+	}
+	else if (match(x::operator_t::leftparent_))
+	{
+		auto expr = parse_expression();
+
+		if (!match(x::operator_t::rightparent_))
+		{
+			error("expected ')' after expression");
+			return expr;
+		}
+
+		return expr;
+	}
+	else if (match(x::operator_t::leftbrace_))
+	{
+		auto object_expr = std::make_shared<x::object_expression>(prev().line(), prev().column());
+
+		while (!check(x::operator_t::rightbrace_) && !is_at_end())
+		{
+			if (!check(x::token_t::identifier))
+			{
+				error("expected identifier in initializer");
+				break;
+			}
+
+			auto member_name = get().value();
+
+			if (!match(x::operator_t::colon_))
+			{
+				error("expected ':' after member name in initializer");
+				break;
+			}
+
+			auto expr = parse_expression();
+			if (!expr)
+			{
+				error("expected expression in initializer");
+				break;
+			}
+
+			object_expr->members.push_back({member_name, expr});
+
+			if (!match(x::operator_t::comma_))
+			{
+				break;
+			}
+		}
+
+		if (!match(x::operator_t::rightbrace_))
+		{
+			error("expected '}' at the end of object initializer");
+			return object_expr;
+		}
+
+		return object_expr;
+	}
+	else if (match(x::keyword_t::new_))
+	{
+		auto new_expr = std::make_shared<x::new_expression>(prev().line(), prev().column());
+
+		new_expr->type = parse_type_node();
+		if (!new_expr->type)
+		{
+			error("expected type in 'new' expression");
+			return new_expr;
+		}
+
+		if (check(x::operator_t::leftparent_))
+		{
+			new_expr->arguments = parse_arguments();
+		}
+
+		return new_expr;
+	}
+	else if (match(x::keyword_t::cast_))
+	{
+		auto cast = std::make_shared<x::cast_expression>(prev().line(), prev().column());
+
+		if (!match(x::operator_t::less_))
+		{
+			error("expected '<' after 'cast'");
+			return cast;
+		}
+
+		cast->target_type = parse_type_node();
+		if (!cast->target_type)
+		{
+			error("expected target type in cast expression");
+			return cast;
+		}
+
+		if (!match(x::operator_t::gre_))
+		{
+			error("expected '>' after target type in cast expression");
+			return cast;
+		}
+
+		if (!match(x::operator_t::leftparent_))
+		{
+			error("expected '(' after cast type");
+			return cast;
+		}
+
+		cast->operand = parse_expression();
+
+		if (!match(x::operator_t::rightparent_))
+		{
+			error("expected ')' after cast operand");
+			return cast;
+		}
+
+		return cast;
+	}
+	else if (match(x::token_t::identifier))
+	{
+		auto identifier = std::make_shared<x::identifier_expression>(prev().line(), prev().column());
+		identifier->name = prev().value();
+		return identifier;
+	}
+
+	return nullptr;
+}
+
+x::access_modifier_t x::parser::parse_access_modifier()
+{
+	if (match(x::keyword_t::public_))
+	{
+		return access_modifier_t::public_;
+	}
+	else if (match(x::keyword_t::private_))
+	{
+		return access_modifier_t::private_;
+	}
+	else if (match(x::keyword_t::protected_))
+	{
+		return access_modifier_t::protected_;
+	}
+
+	return access_modifier_t::private_;
+}
+
+std::shared_ptr<x::attribute_node> x::parser::parse_attribute()
+{
+	if (match(x::operator_t::leftbracket_))
+	{
+		if (check(x::token_t::identifier))
+		{
+			auto attribute_node = std::make_shared<x::attribute_node>(prev().line(), prev().column());
+
+			attribute_node->name = prev().value();
+
+			if (match(x::operator_t::assign_))
+			{
+				attribute_node->argument = parse_expression();
+			}
+
+			if (!match(x::operator_t::rightbracket_))
+			{
+				error("expected ']' at the end of attribute");
+				return attribute_node;
+			}
+
+			return attribute_node;
+		}
+	}
+
+	return nullptr;
+}
+
+std::vector<std::shared_ptr<x::attribute_node>> x::parser::parse_attributes()
+{
+	std::vector<std::shared_ptr<x::attribute_node>> attributes;
+
+	while (true)
+	{
+		auto attribute = parse_attribute();
+		if (attribute)
+		{
+			attributes.push_back(attribute);
+		}
+		else
+		{
+			break;
+		}
+	}
+
+	return attributes;
+}
+
+std::vector<std::shared_ptr<x::expression>> x::parser::parse_arguments()
+{
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' at the start of argument list");
+		return {};
+	}
+
+	std::vector<std::shared_ptr<x::expression>> arguments;
+
+	if (!check(x::operator_t::rightparent_))
+	{
+		do
+		{
+			auto argument = parse_expression();
+			if (argument)
+			{
+				arguments.push_back(argument);
+			}
+			else
+			{
+				error("expected argument expression");
+				break;
+			}
+		} while (match(x::operator_t::comma_));
+	}
+
+	if (!match(x::operator_t::rightparent_))
+	{
+		error("expected ')' at the end of argument list");
+		return arguments;
+	}
+
+	return arguments;
+}
+
+std::shared_ptr<x::parameter_node> x::parser::parse_parameter()
+{
+	if (!match(x::token_t::identifier))
+	{
+		error("expected parameter name");
+		return nullptr;
+	}
+
+	std::string param_name = prev().value();
+
+	if (!match(x::operator_t::colon_))
+	{
+		error("expected ':' after parameter name");
+		return nullptr;
+	}
+
+	auto type_node = parse_type_node();
+	if (!type_node)
+	{
+		error("expected parameter type");
+		return nullptr;
+	}
+
+	auto parameter_node = std::make_shared<x::parameter_node>(prev().line(), prev().column());
+	parameter_node->name = param_name;
+	parameter_node->type = type_node;
+	return parameter_node;
+}
+
+std::vector<std::shared_ptr<x::parameter_node>> x::parser::parse_parameters()
+{
+	std::vector<std::shared_ptr<x::parameter_node>> parameters;
+
+	if (!check(x::operator_t::rightparent_))
+	{
+		do
+		{
+			auto parameter = parse_parameter();
+			if (parameter)
+			{
+				parameters.push_back(parameter);
+			}
+			else
+			{
+				error("expected parameter in parameter list");
+				break;
+			}
+		} while (match(x::operator_t::comma_));
+	}
+
+	if (!match(x::operator_t::rightparent_))
+	{
+		error("expected ')' at the end of parameter list");
+		return parameters;
+	}
+
+	return parameters;
+}
+
+x::token x::parser::get()
+{
+	if (is_at_end())
+	{
+		return x::token();
+	}
+
+	return _tokens[_current++];
+}
+
+x::token x::parser::prev() const
+{
+	if (_current == 0)
+	{
+		return x::token();
+	}
+
+	return _tokens[_current - 1];
+}
+
+x::token x::parser::peek() const
+{
+	if (is_at_end())
+	{
+		return x::token();
+	}
+
+	return _tokens[_current];
+}
+
+bool x::parser::match(x::token_t type)
+{
+	if (check(type))
+	{
+		get();
+		return true;
+	}
+	return false;
+}
+
+bool x::parser::match(x::keyword_t keyword)
+{
+	if (check(keyword))
+	{
+		get();
+		return true;
+	}
+	return false;
+}
+
+bool x::parser::match(x::operator_t op)
+{
+	if (check(op))
+	{
+		get();
+		return true;
+	}
+	return false;
+}
+
+bool x::parser::check(x::token_t type) const
+{
+	if (is_at_end())
+	{
+		return false;
+	}
+
+	return peek().type() == type;
+}
+
+bool x::parser::check(x::keyword_t keyword) const
+{
+	if (is_at_end())
+	{
+		return false;
+	}
+
+	return peek().get_keyword() == keyword;
+}
+
+bool x::parser::check(x::operator_t op) const
+{
+	if (is_at_end())
+	{
+		return false;
+	}
+
+	return peek().get_operator() == op;
+}
+
+bool x::parser::is_at_end() const
+{
+	return _current >= _tokens.size();
+}
+
+void x::parser::error(const std::string &message)
+{
+	x::logger::source_location loc;
+	loc.path = _tokens[_current].path();
+	loc.line = _tokens[_current].line();
+	loc.column = _tokens[_current].column();
+	x::logger::log_error("parse", message, loc);
+}

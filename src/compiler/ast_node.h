@@ -1,0 +1,651 @@
+/*!
+ * \file	ast_node.h
+ *
+ * \author	ZhengYuanQing
+ * \date	2026/01/07
+ * \email	zhengyuanqing.95@gmail.com
+ *
+ */
+#pragma once
+
+#include <memory>
+#include <vector>
+#include <string>
+
+#include "common/global.h"
+
+namespace x
+{
+	class ast_node;
+	class type_node;
+	class declaration;
+	class statement;
+	class expression;
+	class enumvalue_node;
+	class ast_visitor;
+
+	class ast_node : public std::enable_shared_from_this<ast_node>
+	{
+	public:
+		ast_node(x::ast_node_t type_node, size_t line, size_t column)
+			: _type(type_node), _line(line), _column(column) {}
+		virtual ~ast_node() = default;
+
+	public:
+		virtual void accept(ast_visitor &visitor) = 0;
+
+	public:
+		x::ast_node_t ast_type() const { return _type; }
+		size_t line() const { return _line; }
+		size_t column() const { return _column; }
+
+	protected:
+		size_t _line;
+		size_t _column;
+		x::ast_node_t _type;
+	};
+
+	class program_node : public ast_node
+	{
+	public:
+		program_node(std::string_view path, size_t line, size_t column) : ast_node(x::ast_node_t::program, line, column), _path(path) {}
+		std::vector<std::shared_ptr<ast_node>> nodes;
+		void accept(ast_visitor &visitor) override;
+
+	public:
+		std::string_view path() const { return _path; }
+
+	private:
+		std::string _path;
+	};
+
+	class using_node : public ast_node
+	{
+	public:
+		using_node(size_t line, size_t column) : ast_node(x::ast_node_t::using_node, line, column) {}
+		std::string name;
+		std::shared_ptr<x::type_node> alias;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class import_node : public ast_node
+	{
+	public:
+		import_node(size_t line, size_t column) : ast_node(x::ast_node_t::import_node, line, column) {}
+		std::string alias;
+		std::string source;
+		std::string version;
+		arch_t arch = arch_t::none;
+		platform_t platform = platform_t::none;
+		import_t import_type = import_t::source_;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class type_node : public ast_node
+	{
+	public:
+		type_node(x::ast_node_t type_kind, size_t line, size_t column) : ast_node(type_kind, line, column) {}
+	};
+
+	class base_type : public type_node
+	{
+	public:
+		base_type(x::basetype_t type_kind, size_t line, size_t column) : type_node(x::ast_node_t::base_type, line, column), type_kind(type_kind) {}
+		x::basetype_t type_kind;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class array_type : public type_node
+	{
+	public:
+		array_type(size_t line, size_t column) : type_node(x::ast_node_t::array_type, line, column) {}
+		std::shared_ptr<type_node> element_type;
+		size_t dimensions;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class tuple_type : public type_node
+	{
+	public:
+		tuple_type(size_t line, size_t column) : type_node(x::ast_node_t::tuple_type, line, column) {}
+		std::vector<std::shared_ptr<type_node>> element_types;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class scope_type : public type_node
+	{
+	public:
+		scope_type(size_t line, size_t column) : type_node(x::ast_node_t::scope_type, line, column) {}
+		std::shared_ptr<type_node> left_type;
+		std::shared_ptr<type_node> right_type;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class function_type : public type_node
+	{
+	public:
+		function_type(size_t line, size_t column) : type_node(x::ast_node_t::function_type, line, column) {}
+		std::shared_ptr<type_node> return_type;
+		std::vector<std::shared_ptr<type_node>> parameter_types;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class template_type : public type_node
+	{
+	public:
+		template_type(size_t line, size_t column) : type_node(x::ast_node_t::template_type, line, column) {}
+		std::shared_ptr<type_node> identifier;
+		std::vector<std::shared_ptr<type_node>> type_arguments;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class qualified_type : public type_node
+	{
+	public:
+		qualified_type(size_t line, size_t column) : type_node(x::ast_node_t::qualified_type, line, column) {}
+		qualified_t qualifier;
+		std::shared_ptr<type_node> base_type;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class identifier_type : public type_node
+	{
+	public:
+		identifier_type(size_t line, size_t column) : type_node(x::ast_node_t::identifier_type, line, column) {}
+		std::string name;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class attribute_node : public ast_node
+	{
+	public:
+		attribute_node(size_t line, size_t column) : ast_node(x::ast_node_t::attribute_node, line, column) {}
+		std::string name;
+		std::shared_ptr<expression> argument;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class enumvalue_node : public ast_node
+	{
+	public:
+		enumvalue_node(size_t line, size_t column) : ast_node(x::ast_node_t::enumvalue_node, line, column) {}
+		std::string name;
+		std::shared_ptr<expression> value;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class parameter_node : public ast_node
+	{
+	public:
+		parameter_node(size_t line, size_t column) : ast_node(x::ast_node_t::parameter_node, line, column) {}
+		std::string name;
+		std::shared_ptr<x::type_node> type;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class declaration : public ast_node
+	{
+	public:
+		declaration(x::ast_node_t type_node, size_t line, size_t column) : ast_node(type_node, line, column) {}
+		std::vector<std::shared_ptr<attribute_node>> attributes;
+		access_modifier_t access_modifier;
+	};
+
+	class enum_declaration : public declaration
+	{
+	public:
+		enum_declaration(size_t line, size_t column) : declaration(x::ast_node_t::enum_declaration, line, column) {}
+		std::string name;
+		std::vector<std::shared_ptr<enumvalue_node>> values;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class class_declaration : public declaration
+	{
+	public:
+		class_declaration(size_t line, size_t column) : declaration(x::ast_node_t::class_declaration, line, column) {}
+		std::string name;
+		std::shared_ptr<x::type_node> base_class;
+		std::vector<std::shared_ptr<x::type_node>> interfaces;
+		std::vector<std::shared_ptr<x::ast_node>> members;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class variable_declaration : public declaration
+	{
+	public:
+		variable_declaration(size_t line, size_t column) : declaration(x::ast_node_t::variable_declaration, line, column) {}
+		std::string name;
+		std::shared_ptr<x::type_node> type;
+		std::shared_ptr<x::expression> initializer;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class function_declaration : public declaration
+	{
+	public:
+		function_declaration(size_t line, size_t column) : declaration(x::ast_node_t::function_declaration, line, column) {}
+		std::string name;
+		std::shared_ptr<x::type_node> return_type;
+		std::vector<std::shared_ptr<x::parameter_node>> parameters;
+		std::shared_ptr<x::ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class operator_declaration : public declaration
+	{
+	public:
+		operator_declaration(size_t line, size_t column) : declaration(x::ast_node_t::operator_declaration, line, column) {}
+		std::string name;
+		x::operator_t operator_kind;
+		std::shared_ptr<x::type_node> return_type;
+		std::vector<std::shared_ptr<x::parameter_node>> parameters;
+		std::shared_ptr<x::ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class template_declaration : public declaration
+	{
+	public:
+		template_declaration(size_t line, size_t column) : declaration(x::ast_node_t::template_declaration, line, column) {}
+		std::string name;
+		std::vector<std::shared_ptr<x::type_node>> types;
+		std::shared_ptr<x::type_node> base_class;
+		std::vector<std::shared_ptr<x::type_node>> interfaces;
+		std::vector<std::shared_ptr<x::ast_node>> members;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class interface_declaration : public declaration
+	{
+	public:
+		interface_declaration(size_t line, size_t column) : declaration(x::ast_node_t::interface_declaration, line, column) {}
+		std::string name;
+		std::vector<std::shared_ptr<ast_node>> members;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class namespace_declaration : public declaration
+	{
+	public:
+		namespace_declaration(size_t line, size_t column) : declaration(x::ast_node_t::namespace_declaration, line, column) {}
+		std::string name;
+		std::vector<std::shared_ptr<ast_node>> members;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class statement : public ast_node
+	{
+	public:
+		statement(x::ast_node_t type_node, size_t line, size_t column) : ast_node(type_node, line, column) {}
+	};
+
+	class block_statement : public statement
+	{
+	public:
+		block_statement(size_t line, size_t column) : statement(x::ast_node_t::block_statement, line, column) {}
+		std::vector<std::shared_ptr<ast_node>> statements;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class local_statement : public statement
+	{
+	public:
+		local_statement(size_t line, size_t column) : statement(x::ast_node_t::local_statement, line, column) {}
+		std::string name;
+		std::shared_ptr<x::type_node> type;
+		std::shared_ptr<x::expression> initializer;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class closure_statement : public statement
+	{
+	public:
+		closure_statement(size_t line, size_t column) : statement(x::ast_node_t::closure_statement, line, column) {}
+		std::shared_ptr<x::type_node> return_type;
+		std::vector<std::shared_ptr<x::parameter_node>> parameters;
+		std::vector<std::string> capture_list;
+		std::shared_ptr<x::ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class if_statement : public statement
+	{
+	public:
+		if_statement(size_t line, size_t column) : statement(x::ast_node_t::if_statement, line, column) {}
+		std::shared_ptr<ast_node> condition;
+		std::shared_ptr<ast_node> then_branch;
+		std::shared_ptr<ast_node> else_branch;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class while_statement : public statement
+	{
+	public:
+		while_statement(size_t line, size_t column) : statement(x::ast_node_t::while_statement, line, column) {}
+		std::shared_ptr<ast_node> condition;
+		std::shared_ptr<ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class do_while_statement : public statement
+	{
+	public:
+		do_while_statement(size_t line, size_t column) : statement(x::ast_node_t::do_while_statement, line, column) {}
+		std::shared_ptr<ast_node> body;
+		std::shared_ptr<ast_node> condition;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class for_statement : public statement
+	{
+	public:
+		for_statement(size_t line, size_t column) : statement(x::ast_node_t::for_statement, line, column) {}
+		std::shared_ptr<x::ast_node> init;
+		std::shared_ptr<x::ast_node> condition;
+		std::shared_ptr<x::ast_node> increment;
+		std::shared_ptr<x::ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class foreach_statement : public statement
+	{
+	public:
+		foreach_statement(size_t line, size_t column) : statement(x::ast_node_t::foreach_statement, line, column) {}
+		std::string iterator;
+		std::string index;
+		std::shared_ptr<ast_node> collection;
+		std::shared_ptr<ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class switch_statement : public statement
+	{
+	public:
+		switch_statement(size_t line, size_t column) : statement(x::ast_node_t::switch_statement, line, column) {}
+		std::shared_ptr<ast_node> expression;
+		std::vector<std::shared_ptr<ast_node>> cases;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class case_statement : public statement
+	{
+	public:
+		case_statement(size_t line, size_t column) : statement(x::ast_node_t::case_statement, line, column) {}
+		std::shared_ptr<ast_node> value;
+		std::shared_ptr<ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class break_statement : public statement
+	{
+	public:
+		break_statement(size_t line, size_t column) : statement(x::ast_node_t::break_statement, line, column) {}
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class continue_statement : public statement
+	{
+	public:
+		continue_statement(size_t line, size_t column) : statement(x::ast_node_t::continue_statement, line, column) {}
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class return_statement : public statement
+	{
+	public:
+		return_statement(size_t line, size_t column) : statement(x::ast_node_t::return_statement, line, column) {}
+		std::vector<std::shared_ptr<ast_node>> expressions;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class throw_statement : public statement
+	{
+	public:
+		throw_statement(size_t line, size_t column) : statement(x::ast_node_t::throw_statement, line, column) {}
+		std::shared_ptr<ast_node> expression;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class try_statement : public statement
+	{
+	public:
+		try_statement(size_t line, size_t column) : statement(x::ast_node_t::try_statement, line, column) {}
+		std::shared_ptr<ast_node> body;
+		std::vector<std::shared_ptr<ast_node>> catch_clauses;
+		std::shared_ptr<ast_node> finally_clause;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class catch_statement : public statement
+	{
+	public:
+		catch_statement(size_t line, size_t column) : statement(x::ast_node_t::catch_statement, line, column) {}
+		std::string exception_var;
+		std::shared_ptr<x::type_node> exception_type;
+		std::shared_ptr<x::ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class finally_statement : public statement
+	{
+	public:
+		finally_statement(size_t line, size_t column) : statement(x::ast_node_t::finally_statement, line, column) {}
+		std::shared_ptr<ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class await_statement : public statement
+	{
+	public:
+		await_statement(size_t line, size_t column) : statement(x::ast_node_t::await_statement, line, column) {}
+		std::shared_ptr<ast_node> expression;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class yield_statement : public statement
+	{
+	public:
+		yield_statement(size_t line, size_t column) : statement(x::ast_node_t::yield_statement, line, column) {}
+		std::shared_ptr<ast_node> expression;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class defer_statement : public statement
+	{
+	public:
+		defer_statement(size_t line, size_t column) : statement(x::ast_node_t::defer_statement, line, column) {}
+		std::shared_ptr<ast_node> body;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class tuple_statement : public statement
+	{
+	public:
+		tuple_statement(size_t line, size_t column) : statement(x::ast_node_t::tuple_statement, line, column) {}
+		std::vector<std::shared_ptr<ast_node>> elements;
+		std::shared_ptr<ast_node> initializer;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class expression : public statement
+	{
+	public:
+		expression(x::ast_node_t type_node, size_t line, size_t column) : statement(type_node, line, column) {}
+	};
+
+	class binary_expression : public expression
+	{
+	public:
+		binary_expression(size_t line, size_t column) : expression(x::ast_node_t::binary_expression, line, column) {}
+		std::shared_ptr<ast_node> left;
+		x::operator_t op;
+		std::shared_ptr<ast_node> right;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class unary_expression : public expression
+	{
+	public:
+		unary_expression(size_t line, size_t column) : expression(x::ast_node_t::unary_expression, line, column) {}
+		x::operator_t op;
+		std::shared_ptr<ast_node> operand;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class assignment_expression : public expression
+	{
+	public:
+		assignment_expression(size_t line, size_t column) : expression(x::ast_node_t::assignment_expression, line, column) {}
+		std::shared_ptr<ast_node> target;
+		x::operator_t op;
+		std::shared_ptr<ast_node> value;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class ternary_expression : public expression
+	{
+	public:
+		ternary_expression(size_t line, size_t column) : expression(x::ast_node_t::ternary_expression, line, column) {}
+		std::shared_ptr<ast_node> condition;
+		std::shared_ptr<ast_node> true_expr;
+		std::shared_ptr<ast_node> false_expr;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class call_expression : public expression
+	{
+	public:
+		call_expression(size_t line, size_t column) : expression(x::ast_node_t::call_expression, line, column) {}
+		std::shared_ptr<ast_node> callee;
+		std::vector<std::shared_ptr<expression>> arguments;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class member_expression : public expression
+	{
+	public:
+		member_expression(size_t line, size_t column) : expression(x::ast_node_t::member_expression, line, column) {}
+		std::shared_ptr<ast_node> object;
+		std::string member;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class index_expression : public expression
+	{
+	public:
+		index_expression(size_t line, size_t column) : expression(x::ast_node_t::index_expression, line, column) {}
+		std::shared_ptr<ast_node> object;
+		std::shared_ptr<ast_node> index;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class array_expression : public expression
+	{
+	public:
+		array_expression(size_t line, size_t column) : expression(x::ast_node_t::array_expression, line, column) {}
+		std::shared_ptr<ast_node> element;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class object_expression : public expression
+	{
+	public:
+		object_expression(size_t line, size_t column) : expression(x::ast_node_t::object_expression, line, column) {}
+		std::vector<std::pair<std::string, std::shared_ptr<x::ast_node>>> members;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class identifier_expression : public expression
+	{
+	public:
+		identifier_expression(size_t line, size_t column) : expression(x::ast_node_t::identifier_expression, line, column) {}
+		std::string name;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class cast_expression : public expression
+	{
+	public:
+		cast_expression(size_t line, size_t column) : expression(x::ast_node_t::cast_expression, line, column) {}
+		std::shared_ptr<x::type_node> target_type;
+		std::shared_ptr<ast_node> operand;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class new_expression : public expression
+	{
+	public:
+		new_expression(size_t line, size_t column) : expression(x::ast_node_t::new_expression, line, column) {}
+		std::shared_ptr<x::type_node> type;
+		std::vector<std::shared_ptr<expression>> arguments;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class this_expression : public expression
+	{
+	public:
+		this_expression(size_t line, size_t column) : expression(x::ast_node_t::this_expression, line, column) {}
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class base_expression : public expression
+	{
+	public:
+		base_expression(size_t line, size_t column) : expression(x::ast_node_t::base_expression, line, column) {}
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class null_expression : public expression
+	{
+	public:
+		null_expression(size_t line, size_t column) : expression(x::ast_node_t::null_expression, line, column) {}
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class true_expression : public expression
+	{
+	public:
+		true_expression(size_t line, size_t column) : expression(x::ast_node_t::true_expression, line, column) {}
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class false_expression : public expression
+	{
+	public:
+		false_expression(size_t line, size_t column) : expression(x::ast_node_t::false_expression, line, column) {}
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class integer_literal : public expression
+	{
+	public:
+		integer_literal(size_t line, size_t column) : expression(x::ast_node_t::integer_literal, line, column) {}
+		int64_t value;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class unsigned_literal : public expression
+	{
+	public:
+		unsigned_literal(size_t line, size_t column) : expression(x::ast_node_t::unsigned_literal, line, column) {}
+		uint64_t value;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class floating_literal : public expression
+	{
+	public:
+		floating_literal(size_t line, size_t column) : expression(x::ast_node_t::floating_literal, line, column) {}
+		double value;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class string_literal : public expression
+	{
+	public:
+		string_literal(size_t line, size_t column) : expression(x::ast_node_t::string_literal, line, column) {}
+		std::string value;
+		void accept(ast_visitor &visitor) override;
+	};
+}
