@@ -10,8 +10,8 @@
 
 namespace x
 {
-	static constexpr int x_magic = "xlang";
-	static constexpr const char *x_version = "0.1.0";
+	static constexpr int magic = "xlang";
+	static constexpr const char *version = "0.1.0";
 
 	enum class arch_t
 	{
