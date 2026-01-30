@@ -1,0 +1,3 @@
+[submodule "3rd/libzip"]
+	path = 3rd/libzip
+	url = https://github.com/nih-at/libzip.git
