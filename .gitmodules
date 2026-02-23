@@ -4,3 +4,9 @@
 [submodule "3rd/CLI11"]
 	path = 3rd/CLI11
 	url = https://github.com/CLIUtils/CLI11.git
+[submodule "3rd/llvm-project"]
+	path = 3rd/llvm-project
+	url = https://github.com/llvm/llvm-project.git
+[submodule "3rd/toml11"]
+	path = 3rd/toml11
+	url = https://github.com/ToruNiina/toml11.git

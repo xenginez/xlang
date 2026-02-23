@@ -56,6 +56,7 @@ namespace x
 		data_ = 9,	   // 数据段（全局变量初始值）
 		string_ = 10,  // 字符串常量段
 		custom_ = 11,  // 自定义段
+		end_ = 0xFF,   // 结束
 	};
 
 	enum class keyword_t

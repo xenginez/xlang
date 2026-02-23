@@ -17,7 +17,7 @@
 
 namespace x
 {
-	class module
+	class module : public std::enable_shared_from_this<module>
 	{
 	public:
 		struct type_section
@@ -148,8 +148,9 @@ namespace x
 		{
 			struct entry
 			{
-				std::uint32_t type_index; // type_section 索引
+				bool is_thread = false;
 				bool is_mutable = false;
+				std::uint32_t type_index; // type_section 索引
 				std::uint32_t data_index; // data_section 索引
 			};
 
@@ -159,10 +160,11 @@ namespace x
 		{
 			struct entry
 			{
+				bool is_thread = false;
+				bool is_mutable = false;
 				std::uint32_t name;		  // string section index
 				std::uint32_t type_index; // type_section 索引
 				std::uint32_t offset = 0;
-				bool is_mutable = false;
 			};
 
 			std::vector<entry> entries;
@@ -221,21 +223,47 @@ namespace x
 		~module() = default;
 
 	public:
-		int version;
-		type_section type;
-		import_section import;
-		function_section function;
-		table_section table;
-		global_section global;
-		member_section member;
-		export_section export;
-		code_section code;
-		data_section data;
-		string_section string;
-		custom_section custom;
+		int _version;
+		type_section _type;
+		import_section _import;
+		function_section _function;
+		table_section _table;
+		global_section _global;
+		member_section _member;
+		export_section _export;
+		code_section _code;
+		data_section _data;
+		string_section _string;
+		custom_section _custom;
 
 	public:
 		static std::vector<std::byte> save_to_memory(const module &mod);
 		static std::shared_ptr<module> load_from_memory(const std::vector<std::byte> &data);
+
+	public:
+		static int write_i8(std::vector<std::byte> &bytes, std::int8_t value);
+		static int write_u8(std::vector<std::byte> &bytes, std::uint8_t value);
+		static int write_i16(std::vector<std::byte> &bytes, std::int16_t value);
+		static int write_u16(std::vector<std::byte> &bytes, std::uint16_t value);
+		static int write_i32(std::vector<std::byte> &bytes, std::int32_t value);
+		static int write_u32(std::vector<std::byte> &bytes, std::uint32_t value);
+		static int write_i64(std::vector<std::byte> &bytes, std::int64_t value);
+		static int write_u64(std::vector<std::byte> &bytes, std::uint64_t value);
+		static int write_f32(std::vector<std::byte> &bytes, float value);
+		static int write_f64(std::vector<std::byte> &bytes, double value);
+		static int write_str(std::vector<std::byte> &bytes, const std::string &value);
+
+	public:
+		static int read_i8(const std::vector<std::byte> &bytes, int offset, std::int8_t &value);
+		static int read_u8(const std::vector<std::byte> &bytes, int offset, std::uint8_t &value);
+		static int read_i16(const std::vector<std::byte> &bytes, int offset, std::int16_t &value);
+		static int read_u16(const std::vector<std::byte> &bytes, int offset, std::uint16_t &value);
+		static int read_i32(const std::vector<std::byte> &bytes, int offset, std::int32_t &value);
+		static int read_u32(const std::vector<std::byte> &bytes, int offset, std::uint32_t &value);
+		static int read_i64(const std::vector<std::byte> &bytes, int offset, std::int64_t &value);
+		static int read_u64(const std::vector<std::byte> &bytes, int offset, std::uint64_t &value);
+		static int read_f32(const std::vector<std::byte> &bytes, int offset, float &value);
+		static int read_f64(const std::vector<std::byte> &bytes, int offset, double &value);
+		static int read_str(const std::vector<std::byte> &bytes, int offset, std::string &value);
 	};
 }
