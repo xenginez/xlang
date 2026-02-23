@@ -38,7 +38,7 @@ void x::type_resolution::visit(x::class_declaration &node)
 	size_t size = 0;
 	for (auto &member : node.members)
 	{
-		if (member->ast_type() == x::ast_node_t::variable_declaration)
+		if (member->ast_type() == x::astnode_t::variable_declaration)
 		{
 			auto var_decl = std::static_pointer_cast<x::variable_declaration>(member);
 			auto var_type = _table->lookup_type_cache(var_decl->type);

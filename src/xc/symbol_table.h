@@ -160,7 +160,7 @@ namespace x
 		std::shared_ptr<x::symbol_info> create_interface(const std::shared_ptr<x::interface_declaration> &ast_node);
 		std::shared_ptr<x::symbol_info> create_namespace(const std::shared_ptr<x::namespace_declaration> &ast_node);
 		std::shared_ptr<x::symbol_info> create_local(const std::shared_ptr<x::local_statement> &ast_node);
-		std::shared_ptr<x::symbol_info> create_closure(const std::shared_ptr<x::closure_statement> &ast_node);
+		std::shared_ptr<x::symbol_info> create_closure(const std::shared_ptr<x::closure_expression> &ast_node);
 		std::shared_ptr<x::symbol_info> create_enumvalue(const std::shared_ptr<x::enumvalue_node> &ast_node, const std::shared_ptr<x::symbol_info> &enum_symbol);
 		std::shared_ptr<x::symbol_info> create_parameter(const std::shared_ptr<x::parameter_node> &ast_node, const std::shared_ptr<x::symbol_info> &function_symbol);
 

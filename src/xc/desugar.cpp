@@ -34,7 +34,7 @@ namespace x
 		}
 	}
 
-	void desugar::visit(closure_statement &node)
+	void desugar::visit(closure_expression &node)
 	{
 		// 闭包降级为结构体 + trait 实现
 		auto desugared = desugar_closure(node);
@@ -209,7 +209,7 @@ namespace x
 		index_id->name = index_name;
 		auto index_add = std::make_shared<x::binary_expression>(node.line(), node.column());
 		index_add->left = index_id;
-		index_add->op = x::operator_t::add;
+		index_add->op = x::operator_t::add_;
 		auto one_lit = std::make_shared<x::integer_literal>(node.line(), node.column());
 		one_lit->value = 1;
 		index_add->right = one_lit;
@@ -228,7 +228,7 @@ namespace x
 	std::shared_ptr<x::ast_node> desugar::desugar_defer(x::defer_statement &node)
 	{
 		// 创建一个闭包来包装 defer 语句
-		auto closure = std::make_shared<x::closure_statement>(node.line(), node.column());
+		auto closure = std::make_shared<x::closure_expression>(node.line(), node.column());
 		closure->body = node.body;
 		closure->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, node.line(), node.column());
 
@@ -246,7 +246,7 @@ namespace x
 	//     captured_vars...
 	//     fn call(&self) -> ReturnType { x + 1 }
 	// }
-	std::shared_ptr<x::ast_node> desugar::desugar_closure(x::closure_statement &node)
+	std::shared_ptr<x::ast_node> desugar::desugar_closure(x::closure_expression &node)
 	{
 		// 创建闭包类
 		auto closure_class = create_closure_class(node, node.capture_list);
@@ -315,7 +315,7 @@ namespace x
 		// 为每个元素创建赋值语句
 		for (size_t i = 0; i < node.elements.size(); ++i)
 		{
-			if (node.elements[i] && node.elements[i]->ast_type() == x::ast_node_t::identifier_expression)
+			if (node.elements[i] && node.elements[i]->ast_type() == x::astnode_t::identifier_expression)
 			{
 				auto id = std::dynamic_pointer_cast<x::identifier_expression>(node.elements[i]);
 				auto decl = std::make_shared<x::local_statement>(node.line(), node.column());
@@ -427,7 +427,7 @@ namespace x
 		// 创建 condition != null
 		auto not_null = std::make_shared<x::binary_expression>(node.line(), node.column());
 		not_null->left = node.condition;
-		not_null->op = x::operator_t::ne;
+		not_null->op = x::operator_t::notequal_;
 		auto null_expr = std::make_shared<x::null_expression>(node.line(), node.column());
 		not_null->right = null_expr;
 
@@ -446,7 +446,7 @@ namespace x
 	}
 
 	std::shared_ptr<x::class_declaration> desugar::create_closure_class(
-		x::closure_statement &node,
+		x::closure_expression &node,
 		const std::vector<std::string> &captures)
 	{
 		auto closure_class = std::make_shared<x::class_declaration>(node.line(), node.column());
@@ -492,7 +492,7 @@ namespace x
 		// 添加状态字段
 		auto state_field = std::make_shared<x::variable_declaration>(line, column);
 		state_field->name = "state";
-		state_field->type = std::make_shared<x::base_type>(x::basetype_t::i32, line, column);
+		state_field->type = std::make_shared<x::base_type>(x::basetype_t::int32_, line, column);
 		state_machine->members.push_back(state_field);
 
 		// 添加 resume 方法

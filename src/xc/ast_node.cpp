@@ -72,6 +72,11 @@ void x::class_declaration::accept(ast_visitor &visitor)
 	visitor.visit(*this);
 }
 
+void x::struct_declaration::accept(ast_visitor &visitor)
+{
+	visitor.visit(*this);
+}
+
 void x::variable_declaration::accept(ast_visitor &visitor)
 {
 	visitor.visit(*this);
@@ -112,7 +117,7 @@ void x::local_statement::accept(ast_visitor &visitor)
 	visitor.visit(*this);
 }
 
-void x::closure_statement::accept(ast_visitor &visitor)
+void x::closure_expression::accept(ast_visitor &visitor)
 {
 	visitor.visit(*this);
 }

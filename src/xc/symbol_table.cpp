@@ -441,7 +441,7 @@ std::shared_ptr<x::symbol_info> x::symbol_table::create_local(const std::shared_
 	return sym;
 }
 
-std::shared_ptr<x::symbol_info> x::symbol_table::create_closure(const std::shared_ptr<x::closure_statement> &ast_node)
+std::shared_ptr<x::symbol_info> x::symbol_table::create_closure(const std::shared_ptr<x::closure_expression> &ast_node)
 {
 	auto uuid = anonymous_name("closure", ast_node);
 	auto sym = std::make_shared<x::symbol_info>(uuid, x::symbol_kind_t::closure_);

@@ -980,7 +980,7 @@ std::shared_ptr<x::declaration> x::parser::parse_interface_declaration()
 		auto member = parse_declaration();
 		if (member)
 		{
-			if (member->ast_type() != x::ast_node_t::function_declaration)
+			if (member->ast_type() != x::astnode_t::function_declaration)
 			{
 				error("Interface members must be function declarations");
 				continue;
@@ -1061,10 +1061,6 @@ std::shared_ptr<x::statement> x::parser::parse_statement()
 	else if (check(x::keyword_t::var_))
 	{
 		statement = parse_local_statement();
-	}
-	else if (check(x::keyword_t::func_))
-	{
-		statement = parse_closure_statement();
 	}
 	else if (check(x::keyword_t::if_))
 	{
@@ -1216,82 +1212,6 @@ std::shared_ptr<x::statement> x::parser::parse_local_statement()
 	}
 
 	return local_node;
-}
-
-std::shared_ptr<x::statement> x::parser::parse_closure_statement()
-{
-	if (!match(x::keyword_t::func_))
-	{
-		return nullptr;
-	}
-
-	auto closure_node = std::make_shared<x::closure_statement>(prev().line(), prev().column());
-
-	if (!match(x::operator_t::leftparent_))
-	{
-		error("expected '(' after 'func' in closure declaration");
-		return closure_node;
-	}
-
-	if (match(x::operator_t::leftbracket_))
-	{
-		while (!check(x::operator_t::rightbracket_) && !is_at_end())
-		{
-			if (!match(x::token_t::identifier))
-			{
-				error("expected identifier in closure capture list");
-				break;
-			}
-
-			closure_node->capture_list.push_back(prev().value());
-
-			if (!match(x::operator_t::comma_))
-			{
-				break;
-			}
-		}
-
-		if (!match(x::operator_t::rightbracket_))
-		{
-			error("expected ']' at the end of closure capture list");
-			return closure_node;
-		}
-	}
-
-	closure_node->parameters = parse_parameters();
-
-	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
-	{
-		auto return_type = parse_type_node();
-		if (!return_type)
-		{
-			error("expected return type after '->' in closure declaration");
-			return closure_node;
-		}
-		closure_node->return_type = return_type;
-	}
-	else
-	{
-		closure_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
-	}
-
-	if (match(x::operator_t::leftbrace_))
-	{
-		auto body = parse_block_statement();
-		if (!body)
-		{
-			error("expected closure body after '{' in closure declaration");
-			return closure_node;
-		}
-		closure_node->body = body;
-	}
-	else
-	{
-		error("expected closure body in closure declaration");
-		return closure_node;
-	}
-
-	return closure_node;
 }
 
 std::shared_ptr<x::statement> x::parser::parse_if_statement()
@@ -2451,8 +2371,88 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 		identifier->name = prev().value();
 		return identifier;
 	}
+	else if (match(x::keyword_t::func_))
+	{
+		return parse_closure();
+	}
 
 	return nullptr;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_closure()
+{
+	if (!match(x::keyword_t::func_))
+	{
+		return nullptr;
+	}
+
+	auto closure_node = std::make_shared<x::closure_expression>(prev().line(), prev().column());
+
+	if (!match(x::operator_t::leftparent_))
+	{
+		error("expected '(' after 'func' in closure declaration");
+		return closure_node;
+	}
+
+	if (match(x::operator_t::leftbracket_))
+	{
+		while (!check(x::operator_t::rightbracket_) && !is_at_end())
+		{
+			if (!match(x::token_t::identifier))
+			{
+				error("expected identifier in closure capture list");
+				break;
+			}
+
+			closure_node->capture_list.push_back(prev().value());
+
+			if (!match(x::operator_t::comma_))
+			{
+				break;
+			}
+		}
+
+		if (!match(x::operator_t::rightbracket_))
+		{
+			error("expected ']' at the end of closure capture list");
+			return closure_node;
+		}
+	}
+
+	closure_node->parameters = parse_parameters();
+
+	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
+	{
+		auto return_type = parse_type_node();
+		if (!return_type)
+		{
+			error("expected return type after '->' in closure declaration");
+			return closure_node;
+		}
+		closure_node->return_type = return_type;
+	}
+	else
+	{
+		closure_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
+	}
+
+	if (match(x::operator_t::leftbrace_))
+	{
+		auto body = parse_block_statement();
+		if (!body)
+		{
+			error("expected closure body after '{' in closure declaration");
+			return closure_node;
+		}
+		closure_node->body = body;
+	}
+	else
+	{
+		error("expected closure body in closure declaration");
+		return closure_node;
+	}
+
+	return closure_node;
 }
 
 x::access_modifier_t x::parser::parse_access_modifier()

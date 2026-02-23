@@ -29,12 +29,9 @@ set(LLVM_ENABLE_TERMINFO OFF)
 set(LLVM_ENABLE_LIBXML2 OFF)
 add_subdirectory("llvm-project/llvm")
 
-set(TOML11_INSTALL OFF)
-add_subdirectory("toml11")
-
 set(THIRD_PARTY_INCLUDE_DIRS
 	${CMAKE_CURRENT_SOURCE_DIR}/zlib
 	${CMAKE_CURRENT_SOURCE_DIR}/CLI11/include
-	${CMAKE_CURRENT_SOURCE_DIR}/toml11/include
+	${CMAKE_CURRENT_SOURCE_DIR}/toml11/single_include
 	${CMAKE_CURRENT_SOURCE_DIR}/llvm-project/llvm/include
 )

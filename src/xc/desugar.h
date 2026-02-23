@@ -27,7 +27,6 @@ namespace x
 	public:
 		void visit(foreach_statement &node) override;
 		void visit(defer_statement &node) override;
-		void visit(closure_statement &node) override;
 		void visit(await_statement &node) override;
 		void visit(yield_statement &node) override;
 		void visit(tuple_statement &node) override;
@@ -35,12 +34,13 @@ namespace x
 		void visit(object_expression &node) override;
 		void visit(member_expression &node) override;
 		void visit(ternary_expression &node) override;
+		void visit(closure_expression &node) override;
 
 	private:
 		// 语法糖展开函数
 		std::shared_ptr<x::ast_node> desugar_foreach(x::foreach_statement &node);
 		std::shared_ptr<x::ast_node> desugar_defer(x::defer_statement &node);
-		std::shared_ptr<x::ast_node> desugar_closure(x::closure_statement &node);
+		std::shared_ptr<x::ast_node> desugar_closure(x::closure_expression &node);
 		std::shared_ptr<x::ast_node> desugar_async(x::await_statement &node);
 		std::shared_ptr<x::ast_node> desugar_yield(x::yield_statement &node);
 		std::shared_ptr<x::ast_node> desugar_tuple_destructure(x::tuple_statement &node);
@@ -59,7 +59,7 @@ namespace x
 			size_t line,
 			size_t column);
 		std::shared_ptr<x::class_declaration> create_closure_class(
-			x::closure_statement &node,
+			x::closure_expression &node,
 			const std::vector<std::string> &captures);
 		std::shared_ptr<x::class_declaration> create_state_machine_class(
 			const std::shared_ptr<x::type_node> &return_type,

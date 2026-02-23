@@ -143,7 +143,7 @@ namespace x
 		check_const_assignment(node.target, node.line(), node.column());
 
 		// 标记变量为已初始化
-		if (node.target && node.target->ast_type() == x::ast_node_t::identifier_expression)
+		if (node.target && node.target->ast_type() == x::astnode_t::identifier_expression)
 		{
 			auto id_expr = std::dynamic_pointer_cast<x::identifier_expression>(node.target);
 			if (id_expr)
@@ -158,7 +158,7 @@ namespace x
 		base_t::visit(node);
 
 		// 检查除零
-		if (node.op == x::operator_t::div || node.op == x::operator_t::mod)
+		if (node.op == x::operator_t::div_ || node.op == x::operator_t::mod_)
 		{
 			check_division_by_zero(node.right, node.line(), node.column());
 		}
@@ -201,15 +201,11 @@ namespace x
 			{
 				if (context.return_type->name == "void" && !node.expressions.empty())
 				{
-					logger::log_warning("semantic_analysis",
-										"void 函数不应该返回值",
-										{"", node.line(), node.column()});
+					logger::log_warning("semantic_analysis", "void 函数不应该返回值", {"", node.line(), node.column()});
 				}
 				else if (context.return_type->name != "void" && node.expressions.empty())
 				{
-					logger::log_warning("semantic_analysis",
-										"函数 '" + context.name + "' 应该返回 " + context.return_type->name + " 类型的值",
-										{"", node.line(), node.column()});
+					logger::log_warning("semantic_analysis", "函数 '" + context.name + "' 应该返回 " + context.return_type->name + " 类型的值", {"", node.line(), node.column()});
 				}
 			}
 		}
@@ -277,9 +273,7 @@ namespace x
 	{
 		if (!is_in_try_block())
 		{
-			logger::log_warning("semantic_analysis",
-								"抛出的异常未被 try-catch 块包围",
-								{"", node->line(), node->column()});
+			logger::log_warning("semantic_analysis", "抛出的异常未被 try-catch 块包围", {"", node->line(), node->column()});
 		}
 	}
 
@@ -338,9 +332,7 @@ namespace x
 		auto it = _variables.find(name);
 		if (it != _variables.end() && !it->second.is_initialized)
 		{
-			logger::log_warning("semantic_analysis",
-								"变量 '" + name + "' 可能在初始化之前使用",
-								{"", line, column});
+			logger::log_warning("semantic_analysis", "变量 '" + name + "' 可能在初始化之前使用", {"", line, column});
 		}
 	}
 
@@ -350,9 +342,7 @@ namespace x
 		{
 			if (!info.is_used)
 			{
-				logger::log_warning("semantic_analysis",
-									"变量 '" + name + "' 已声明但未使用",
-									{"", info.line, info.column});
+				logger::log_warning("semantic_analysis", "变量 '" + name + "' 已声明但未使用", {"", info.line, info.column});
 			}
 		}
 	}
@@ -366,7 +356,7 @@ namespace x
 			return;
 		}
 
-		if (target->ast_type() == x::ast_node_t::identifier_expression)
+		if (target->ast_type() == x::astnode_t::identifier_expression)
 		{
 			auto id_expr = std::dynamic_pointer_cast<x::identifier_expression>(target);
 			if (id_expr)
@@ -374,21 +364,17 @@ namespace x
 				auto it = _variables.find(id_expr->name);
 				if (it != _variables.end() && it->second.is_const && it->second.is_initialized)
 				{
-					logger::log_error("semantic_analysis",
-									  "不能对常量 '" + id_expr->name + "' 赋值",
-									  {"", line, column});
+					logger::log_error("semantic_analysis", "不能对常量 '" + id_expr->name + "' 赋值", {"", line, column});
 				}
 			}
 		}
-		else if (target->ast_type() == x::ast_node_t::member_expression)
+		else if (target->ast_type() == x::astnode_t::member_expression)
 		{
 			// 检查成员表达式的常量性
 			auto symbol = _table->lookup_symbol_cache(target);
 			if (symbol && symbol->type && is_const_qualified(symbol->type))
 			{
-				logger::log_error("semantic_analysis",
-								  "不能对常量成员赋值",
-								  {"", line, column});
+				logger::log_error("semantic_analysis", "不能对常量成员赋值", {"", line, column});
 			}
 		}
 	}
@@ -418,32 +404,26 @@ namespace x
 		}
 
 		// 检查是否是字面量 0
-		if (divisor->ast_type() == x::ast_node_t::integer_literal)
+		if (divisor->ast_type() == x::astnode_t::integer_literal)
 		{
 			auto int_lit = std::dynamic_pointer_cast<x::integer_literal>(divisor);
 			if (int_lit && int_lit->value == 0)
 			{
-				logger::log_error("semantic_analysis",
-								  "除零错误",
-								  {"", line, column});
+				logger::log_error("semantic_analysis", "除零错误", {"", line, column});
 			}
 		}
-		else if (divisor->ast_type() == x::ast_node_t::unsigned_literal)
+		else if (divisor->ast_type() == x::astnode_t::unsigned_literal)
 		{
 			auto uint_lit = std::dynamic_pointer_cast<x::unsigned_literal>(divisor);
 			if (uint_lit && uint_lit->value == 0)
 			{
-				logger::log_error("semantic_analysis",
-								  "除零错误",
-								  {"", line, column});
+				logger::log_error("semantic_analysis", "除零错误", {"", line, column});
 			}
 		}
 		else
 		{
 			// 对于非字面量，给出警告
-			logger::log_warning("semantic_analysis",
-								"请确保除数不为零",
-								{"", line, column});
+			logger::log_warning("semantic_analysis", "请确保除数不为零", {"", line, column});
 		}
 	}
 
@@ -455,15 +435,15 @@ namespace x
 		}
 
 		// 只对算术运算符进行检查
-		if (op != x::operator_t::add && op != x::operator_t::sub &&
-			op != x::operator_t::mul && op != x::operator_t::div)
+		if (op != x::operator_t::add_ && op != x::operator_t::sub_ &&
+			op != x::operator_t::mul_ && op != x::operator_t::div_)
 		{
 			return;
 		}
 
 		// 检查整数字面量溢出
-		bool is_left_int = (left->ast_type() == x::ast_node_t::integer_literal);
-		bool is_right_int = (right->ast_type() == x::ast_node_t::integer_literal);
+		bool is_left_int = (left->ast_type() == x::astnode_t::integer_literal);
+		bool is_right_int = (right->ast_type() == x::astnode_t::integer_literal);
 
 		if (is_left_int && is_right_int)
 		{
@@ -476,33 +456,27 @@ namespace x
 				int64_t result = 0;
 				switch (op)
 				{
-				case x::operator_t::add:
+				case x::operator_t::add_:
 					if ((right_lit->value > 0 && left_lit->value > INT64_MAX - right_lit->value) ||
 						(right_lit->value < 0 && left_lit->value < INT64_MIN - right_lit->value))
 					{
-						logger::log_warning("semantic_analysis",
-											"整数加法可能溢出",
-											{"", line, column});
+						logger::log_warning("semantic_analysis", "整数加法可能溢出", {"", line, column});
 					}
 					break;
-				case x::operator_t::sub:
+				case x::operator_t::sub_:
 					if ((right_lit->value > 0 && left_lit->value < INT64_MIN + right_lit->value) ||
 						(right_lit->value < 0 && left_lit->value > INT64_MAX + right_lit->value))
 					{
-						logger::log_warning("semantic_analysis",
-											"整数减法可能溢出",
-											{"", line, column});
+						logger::log_warning("semantic_analysis", "整数减法可能溢出", {"", line, column});
 					}
 					break;
-				case x::operator_t::mul:
+				case x::operator_t::mul_:
 					if (left_lit->value != 0 && right_lit->value != 0)
 					{
 						if ((left_lit->value > 0 && right_lit->value > 0 && left_lit->value > INT64_MAX / right_lit->value) ||
 							(left_lit->value < 0 && right_lit->value < 0 && left_lit->value < INT64_MAX / right_lit->value))
 						{
-							logger::log_warning("semantic_analysis",
-												"整数乘法可能溢出",
-												{"", line, column});
+							logger::log_warning("semantic_analysis", "整数乘法可能溢出", {"", line, column});
 						}
 					}
 					break;
@@ -524,9 +498,7 @@ namespace x
 
 		if (!all_paths_return(body))
 		{
-			logger::log_warning("semantic_analysis",
-								"函数 '" + function_name + "' 不是所有代码路径都有返回值",
-								{"", body->line(), body->column()});
+			logger::log_warning("semantic_analysis", "函数 '" + function_name + "' 不是所有代码路径都有返回值", {"", body->line(), body->column()});
 		}
 	}
 
@@ -539,10 +511,10 @@ namespace x
 
 		switch (node->ast_type())
 		{
-		case x::ast_node_t::return_statement:
+		case x::astnode_t::return_statement:
 			return true;
 
-		case x::ast_node_t::block_statement:
+		case x::astnode_t::block_statement:
 		{
 			auto block = std::dynamic_pointer_cast<x::block_statement>(node);
 			if (block)
@@ -558,7 +530,7 @@ namespace x
 			return false;
 		}
 
-		case x::ast_node_t::if_statement:
+		case x::astnode_t::if_statement:
 		{
 			auto if_stmt = std::dynamic_pointer_cast<x::if_statement>(node);
 			if (if_stmt && if_stmt->else_branch)
@@ -568,7 +540,7 @@ namespace x
 			return false;
 		}
 
-		case x::ast_node_t::switch_statement:
+		case x::astnode_t::switch_statement:
 		{
 			auto switch_stmt = std::dynamic_pointer_cast<x::switch_statement>(node);
 			if (switch_stmt)
@@ -609,12 +581,12 @@ namespace x
 			return false;
 		}
 
-		if (node->ast_type() == x::ast_node_t::return_statement)
+		if (node->ast_type() == x::astnode_t::return_statement)
 		{
 			return true;
 		}
 
-		if (node->ast_type() == x::ast_node_t::block_statement)
+		if (node->ast_type() == x::astnode_t::block_statement)
 		{
 			auto block = std::dynamic_pointer_cast<x::block_statement>(node);
 			if (block)

@@ -58,7 +58,6 @@ namespace x
 		std::shared_ptr<x::statement> parse_statement();
 		std::shared_ptr<x::statement> parse_block_statement();
 		std::shared_ptr<x::statement> parse_local_statement();
-		std::shared_ptr<x::statement> parse_closure_statement();
 		std::shared_ptr<x::statement> parse_if_statement();
 		std::shared_ptr<x::statement> parse_while_statement();
 		std::shared_ptr<x::statement> parse_do_while_statement();
@@ -94,6 +93,7 @@ namespace x
 		std::shared_ptr<x::expression> parse_multiplicative();
 		std::shared_ptr<x::expression> parse_unary();
 		std::shared_ptr<x::expression> parse_postfix();
+		std::shared_ptr<x::expression> parse_closure();
 		std::shared_ptr<x::expression> parse_primary();
 
 	private:

@@ -49,6 +49,7 @@ namespace x
 	public:
 		virtual void visit(enum_declaration &node);
 		virtual void visit(class_declaration &node);
+		virtual void visit(struct_declaration &node);
 		virtual void visit(variable_declaration &node);
 		virtual void visit(function_declaration &node);
 		virtual void visit(operator_declaration &node);
@@ -59,7 +60,7 @@ namespace x
 	public:
 		virtual void visit(block_statement &node);
 		virtual void visit(local_statement &node);
-		virtual void visit(closure_statement &node);
+		virtual void visit(closure_expression &node);
 		virtual void visit(if_statement &node);
 		virtual void visit(while_statement &node);
 		virtual void visit(do_while_statement &node);
@@ -107,6 +108,7 @@ namespace x
 	{
 	public:
 		using base_t = ast_visitor;
+		using base_t::visit;
 
 	public:
 		void visitor(const std::shared_ptr<x::symbol_table> &symbol_table);
@@ -117,6 +119,7 @@ namespace x
 	public:
 		void visit(enum_declaration &node) override;
 		void visit(class_declaration &node) override;
+		void visit(struct_declaration &node) override;
 		void visit(function_declaration &node) override;
 		void visit(operator_declaration &node) override;
 		void visit(template_declaration &node) override;
@@ -125,7 +128,7 @@ namespace x
 
 	public:
 		void visit(block_statement &node) override;
-		void visit(closure_statement &node) override;
+		void visit(closure_expression &node) override;
 
 	private:
 		std::shared_ptr<x::symbol_table> _table;
@@ -135,6 +138,7 @@ namespace x
 	{
 	public:
 		using base_t = ast_visitor;
+		using base_t::visit;
 
 	public:
 		std::shared_ptr<ast_node> copy(const std::shared_ptr<ast_node> &node);
@@ -164,6 +168,7 @@ namespace x
 	public:
 		void visit(enum_declaration &node) override;
 		void visit(class_declaration &node) override;
+		void visit(struct_declaration &node) override;
 		void visit(variable_declaration &node) override;
 		void visit(function_declaration &node) override;
 		void visit(operator_declaration &node) override;
@@ -174,7 +179,6 @@ namespace x
 	public:
 		void visit(block_statement &node) override;
 		void visit(local_statement &node) override;
-		void visit(closure_statement &node) override;
 		void visit(if_statement &node) override;
 		void visit(while_statement &node) override;
 		void visit(do_while_statement &node) override;
@@ -204,6 +208,7 @@ namespace x
 		void visit(index_expression &node) override;
 		void visit(array_expression &node) override;
 		void visit(object_expression &node) override;
+		void visit(closure_expression &node) override;
 		void visit(identifier_expression &node) override;
 		void visit(cast_expression &node) override;
 		void visit(new_expression &node) override;

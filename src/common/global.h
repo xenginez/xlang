@@ -10,7 +10,7 @@
 
 namespace x
 {
-	static constexpr int magic = "xlang";
+	static constexpr int magic = 'xlan';
 	static constexpr const char *version = "0.1.0";
 
 	enum class arch_t
@@ -43,12 +43,91 @@ namespace x
 		package_,
 	};
 
+	enum class astnode_t
+	{
+		program,
+		using_node,
+		import_node,
+
+		type_node,
+		base_type,
+		array_type,
+		scope_type,
+		tuple_type,
+		function_type,
+		template_type,
+		qualified_type,
+		identifier_type,
+
+		attribute_node,
+		enumvalue_node,
+		parameter_node,
+
+		enum_declaration,
+		class_declaration,
+		struct_declaration,
+		variable_declaration,
+		function_declaration,
+		operator_declaration,
+		template_declaration,
+		interface_declaration,
+		namespace_declaration,
+
+		statement,
+		block_statement,
+		local_statement,
+		if_statement,
+		while_statement,
+		do_while_statement,
+		for_statement,
+		foreach_statement,
+		switch_statement,
+		case_statement,
+		break_statement,
+		continue_statement,
+		return_statement,
+		throw_statement,
+		try_statement,
+		catch_statement,
+		finally_statement,
+		await_statement,
+		yield_statement,
+		defer_statement,
+		tuple_statement,
+
+		expression,
+		binary_expression,
+		unary_expression,
+		assignment_expression,
+		ternary_expression,
+		call_expression,
+		member_expression,
+		index_expression,
+		array_expression,
+		object_expression,
+		closure_expression,
+		identifier_expression,
+		literal_expression,
+		cast_expression,
+		new_expression,
+		this_expression,
+		base_expression,
+		null_expression,
+		true_expression,
+		false_expression,
+
+		integer_literal,
+		unsigned_literal,
+		floating_literal,
+		string_literal,
+	};
+
 	enum class section_t
 	{
 		type_ = 1,	   // enum class interface namespace 类型
 		import_ = 2,   // dynamic library xmodule library 导入
 		function_ = 3, // 函数定义
-		table_ = 4,	   // 虚函数表
+		vtable_ = 4,   // 虚函数表
 		global_ = 5,   // 全局变量
 		member_ = 6,   // 类成员变量
 		export_ = 7,   // 导出
@@ -177,84 +256,6 @@ namespace x
 		rightbrace_,   // right brace '}'
 	};
 
-	enum class ast_node_t
-	{
-		program,
-		using_node,
-		import_node,
-
-		type_node,
-		base_type,
-		array_type,
-		scope_type,
-		tuple_type,
-		function_type,
-		template_type,
-		qualified_type,
-		identifier_type,
-
-		attribute_node,
-		enumvalue_node,
-		parameter_node,
-
-		enum_declaration,
-		class_declaration,
-		variable_declaration,
-		function_declaration,
-		operator_declaration,
-		template_declaration,
-		interface_declaration,
-		namespace_declaration,
-
-		statement,
-		block_statement,
-		local_statement,
-		closure_statement,
-		if_statement,
-		while_statement,
-		do_while_statement,
-		for_statement,
-		foreach_statement,
-		switch_statement,
-		case_statement,
-		break_statement,
-		continue_statement,
-		return_statement,
-		throw_statement,
-		try_statement,
-		catch_statement,
-		finally_statement,
-		await_statement,
-		yield_statement,
-		defer_statement,
-		tuple_statement,
-
-		expression,
-		binary_expression,
-		unary_expression,
-		assignment_expression,
-		ternary_expression,
-		call_expression,
-		member_expression,
-		index_expression,
-		array_expression,
-		object_expression,
-		identifier_expression,
-		literal_expression,
-		cast_expression,
-		new_expression,
-		this_expression,
-		base_expression,
-		null_expression,
-		true_expression,
-		false_expression,
-
-		integer_literal,
-		unsigned_literal,
-		floating_literal,
-		string_literal,
-	};
-
 	enum class platform_t
 	{
 		none = 0,
@@ -289,8 +290,8 @@ namespace x
 
 		// 常量加载指令
 		ldc_null_,	// 加载 null
-		ldc_0,		// 加载 0
-		ldc_1,		// 加载 1
+		ldc_0_,		// 加载 0
+		ldc_1_,		// 加载 1
 		ldc_true_,	// 加载 true
 		ldc_false_, // 加载 false
 		ldc_i8_,	// 加载 int8 常量
@@ -326,9 +327,15 @@ namespace x
 
 		// 数组操作
 		newarr_, // 创建数组
+		apparr_, // 追加数组
+		sliarr_, // 切片数组
 		arrlen_, // 数组长度
 		ldelem_, // 加载数组元素
 		stelem_, // 存储数组元素
+
+		// 字符串操作
+
+		// object操作
 
 		// 算术运算指令
 		add_i8_,  // int8 加法
@@ -434,20 +441,15 @@ namespace x
 		cast_,	   // 类型强制转换
 
 		// 对象操作指令
-		newobj_,	  // 创建对象
+		newobj_,	  // 在堆上创建对象
 		newstackobj_, // 在栈上创建对象
-		isnull_,	  // 判断是否为 null
+		isnull_,	  // 判断是否为null
 		typeof_,	  // 获取类型信息
-		sizeof_,	  // 获取大小
+		sizeof_,	  // 获取大小信息
 
 		// 异常处理指令
 		throw_,	  // 抛出异常
 		rethrow_, // 重新抛出异常
-
-		// 协程/异步指令
-		yield_,	 // yield 返回
-		await_,	 // await 等待
-		resume_, // 恢复协程
 	};
 
 	enum class basetype_t

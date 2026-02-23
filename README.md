@@ -1,14 +1,15 @@
 # xlang
 
 1. 概述
-x 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态运行的灵活性。它设计为堆栈式运行时，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。Nexus 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。
+xlang 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态类型的灵活性。它设计为堆栈式虚拟机，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。xlang 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。
 
 2. 核心特性
 	1. 类型系统
 		* 静态类型：所有变量、函数参数和返回值在编译时类型已知
 		* 类型推断：不设置类型时可自动推断类型
 		* 类与接口：支持单继承、多接口实现
-		* 泛型：通过模板（template）支持编译时多态
+		* 泛型：支持编译时多态，通过模板参数实现泛型编程
+		* 动态类型（object）：支持 object 动态类型，可存储任意类型值，运行时解析类型信息
 
 	2. 运行时设计
 		* 堆栈式虚拟机：基于栈的操作指令集，高效执行自定义字节码
@@ -16,10 +17,11 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 		* 双模执行：
 			* 解释执行：直接运行字节码，适合开发调试
 			* JIT 编译：通过 LLVM 将热点代码编译为本地机器码，提升性能
+		* 协程支持：内置 async/await 语法，基于用户级协程实现非阻塞异步编程
 
 	3. 编译与链接
 		* LLVM 集成：利用 LLVM 进行中间优化和代码生成
-		* 字节码格式：自定义紧凑二进制格式（.xb），包含元数据与指令流
+		* 字节码格式：自定义可扩展二进制格式，包含元数据与指令流
 		* C 互操作：
 			* 导入静态库（import lib "static:libname" as alias）
 			* 导入动态库（import lib "dynamic:libname" version ">=7.68.0" as alias）
@@ -32,7 +34,7 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 
 3. 语法示例
 	1. Hello World
-	```cpp
+	```x
 	import "std.io" as io;
 
 	namespace hello {
@@ -44,7 +46,7 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 	```
 
 	2. 类与接口
-	```cpp
+	```x
 	import "std.math" as math;
 
 	namespace shapes {
@@ -77,14 +79,14 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 			}
 			
 			function override draw() {
-				io.println("Drawing circle at (" + x + ", " + y + ")");
+				io.println(f"Drawing circle at ({x}, {y})");
 			}
 		}
 	}
 	```
 
 	3. 枚举
-	```cpp
+	```x
 	namespace result {
 		enum T {
 			None,
@@ -95,7 +97,7 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 	```
 
 	4. 模板函数
-	```cpp
+	```x
 	namespace collections {
 		template list<T> {
 			function push(item: T) {
@@ -112,92 +114,378 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 	```
 
 	5. 导入
-	```cpp
+	```x
+	import "std"
 	import "std.io" as io
-	import "std.list" as list
 	import lib "static:libname" as cslib
 	import lib "dynamic:libname" version ">=7.68.0" as cdlib
 	```
+
+	6. object 动态类型
+	```x
+	namespace dynamic {
+		function test_object() -> void {
+			// 声明动态类型变量，可赋值任意类型
+			var obj: object;
+			obj = 42;
+			io.println(f"obj (int): {obj}, type: {typeof(obj)}"); // 输出: obj (int): 42, type: int
+			
+			obj = "hello dynamic";
+			io.println(f"obj (string): {obj}, type: {typeof(obj)}"); // 输出: obj (string): hello dynamic, type: string
+			
+			obj = shapes.Circle(10, 20, 15.5);
+			io.println(f"obj (Circle): {obj.x}, {obj.y}, type: {typeof(obj)}"); // 输出: obj (Circle): 10, 20, type: shapes.Circle
+			
+			// 类型断言：安全转换为指定类型
+			if (obj is shapes.Circle) {
+				var circle = cast<shapes.Circle>(obj);
+				circle.draw(); // 调用 Circle 的 draw 方法
+			}
+			
+			// 类型检查与强制转换
+			try {
+				var num = cast<int>(obj); // 类型不匹配，抛出类型转换异常
+			} catch (TypeError e) {
+				io.println(f"Type error: {e.message}");
+			}
+		}
+	}
+	```
+
+	7. async/await 协程
+	```x
+	import "std.io" as io;
+	import "std.time" as time;
+	import "std.async" as async;
+
+	namespace coroutine {
+		// 定义异步函数
+		function async fetch_data(url: string) -> string {
+			// 模拟异步IO操作（如网络请求）
+			await coroutines.sleep(1000); // 非阻塞休眠1秒
+			return f"Data from {url}";
+		}
+
+		function async process_data() -> void {
+			io.println("Start processing...");
+			
+			// 并发执行多个异步任务
+			var task1 = fetch_data("https://example.com/1");
+			var task2 = fetch_data("https://example.com/2");
+			
+			// 等待所有任务完成
+			var [res1, res2] = await coroutines.all([task1, task2]);
+			io.println(f"Task1 result: {res1}");
+			io.println(f"Task2 result: {res2}");
+			
+			// 按顺序执行异步任务
+			var res3 = await fetch_data("https://example.com/3");
+			io.println(f"Task3 result: {res3}");
+		}
+
+		function main() -> int {
+			// 启动协程调度器并运行异步函数
+			coroutines.run(process_data());
+			io.println("Main thread continues...");
+			return 0;
+		}
+	}
+	```
+
+
 
 4. 编译与执行模型
 	1. 编译流程
 	```text
 	源代码 (.x) 
-		→ 词法分析/语法分析 
+		→ 词法分析
+		→ tokens 
+		→ 语法分析 
 		→ AST 
-		→ 语义分析/类型检查 
-		→ HIR (High-Level IR) 
+		→ 语义分析 
+		→ 类型检查 
+		→ LLVM IR 生成 
 		→ LLVM IR 优化 
-		→ 字节码生成器 
-		→ 自定义字节码 (.xb)
+		→ 自定义字节码生成 
 	```
 
 	2. 执行模式
 		1. 解释执行
-			* 运行时加载 .xb 文件
+			* 运行时加载模块文件
 			* 基于栈的虚拟机逐条解释指令
 			* 支持断点调试和热重载
 		2. JIT 编译
-			* 运行时分析热点代码（方法/循环）
+			* 运行时分析热点代码
 			* 将字节码翻译为 LLVM IR
 			* 通过 LLVM 优化并生成机器码
 			* 缓存编译后的代码供后续调用
+		3. 协程执行
+			* 编译期识别 async/await 语法，生成协程状态机
+			* 运行时通过协程调度器管理非阻塞任务
+			* 协程切换基于栈复用，无内核态切换开销
 
 	3. 链接策略
-	```text
-	模块 A       ─┐
-	模块 B       ─┼-> 运行时加载器 -> 内存中组合 -> 执行
-	C 动态库 ─────┘
-	C 静态库 -> 链接到运行时可执行文件 -> 加载到FFI
-	```
+		```text
+		模块 A       ─┐
+		模块 B       ─┼-> 运行时加载器 -> 内存中组合 -> 执行
+		动态库 C ─────┘
+		静态库 C -> 链接到运行时可执行文件 -> 运行初始化时加载到FFI
+		```
 
 5. 字节码设计
 	1. 指令集架构
-	基于栈的虚拟机，定长指令（4字节）：
+	基于栈的虚拟机，不定长指令：
+		* 控制流指令
 
-	| 指令码 | 助记符 | 操作数 | 描述 |
-	| :--- | :--- | :--- | :--- |
-	| **0x01** | PUSH | 4字节常量索引 | 压入常量 |
-	| **0x02** | POP | - | 弹出栈顶 |
-	| **0x03** | ADD | - | 加法 |
-	| **0x04** | CALL | 4字节方法索引 | 调用方法 |
-	| **0x05** | RET | - | 返回 |
-	| **0x06** | JMP |  4字节偏移量 | 无条件跳转 |
-	| **0x07** | JMP_IF |  4字节偏移量 | 条件跳转 |
-	| **0x08** | LOAD |  2字节局部变量 | 加载局部变量到栈 |
-	| **0x09** | STORE |  2字节局部变量 | 栈顶存储到局部变量 |
-	| **0x0A** | NEW |  4字节类型索引 | 创建对象 |
-	| **0x0B** | GC_ALLOC |  4字节大小 | 分配GC内存 |
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| nop_ | - | 空操作 |
+			| halt_ | - | 停机 |
+			| ret_ | - | 函数返回 |
+			| jmp_ | - | 无条件跳转 |
+			| jz_ | - | 为零跳转 |
+			| jnz_ | - | 非零跳转 |
+			| call_ | - | 函数调用 |
+			| callvirt_ | - | 虚函数调用 |
+			| callnative_ | - | 原生函数调用 |
+			| callinterface_ | - | 接口调用 |
+
+		* 栈操作指令
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| pop_ | - | 弹出栈顶 |
+			| dup_ | - | 复制栈顶 |
+			| dup2_ | - | 复制栈顶两个元素 |
+			| swap_ | - | 交换栈顶两个元素 |
+
+		* 常量加载指令
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| ldc_null_ | - | 加载 null |
+			| ldc_0_ | - | 加载 0 |
+			| ldc_1_ | - | 加载 1 |
+			| ldc_true_ | - | 加载 true |
+			| ldc_false_ | - | 加载 false |
+			| ldc_i8_ | - | 加载 int8 常量 |
+			| ldc_i16_ | - | 加载 int16 常量 |
+			| ldc_i32_ | - | 加载 int32 常量 |
+			| ldc_i64_ | - | 加载 int64 常量 |
+			| ldc_u8_ | - | 加载 uint8 常量 |
+			| ldc_u16_ | - | 加载 uint16 常量 |
+			| ldc_u32_ | - | 加载 uint32 常量 |
+			| ldc_u64_ | - | 加载 uint64 常量 |
+			| ldc_f16_ | - | 加载 float16 常量 |
+			| ldc_f32_ | - | 加载 float32 常量 |
+			| ldc_f64_ | - | 加载 float64 常量 |
+			| ldc_str_ | - | 加载字符串常量 |
+
+		* 局部变量操作
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| ldloc_ | - | 加载局部变量 |
+			| stloc_ | - | 存储局部变量 |
+			| ldarg_ | - | 加载参数 |
+			| starg_ | - | 存储参数 |
+
+		* 线程变量操作
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| ldthread_ | - | 加载线程变量 |
+			| stthread_ | - | 存储线程变量 |
+
+		* 全局变量操作
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| ldglobal_ | - | 加载全局变量 |
+			| stglobal_ | - | 存储全局变量 |
+
+		* 字段操作
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| ldfield_ | - | 加载字段变量 |
+			| stfield_ | - | 存储字段变量 |
+
+		* 数组操作
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| newarr_ | - | 创建数组 |
+			| arrlen_ | - | 数组长度 |
+			| ldelem_ | - | 加载数组元素 |
+			| stelem_ | - | 存储数组元素 |
+
+		* 算术运算指令
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| add_i8_ | - | int8 加法 |
+			| add_i16_ | - | int16 加法 |
+			| add_i32_ | - | int32 加法 |
+			| add_i64_ | - | int64 加法 |
+			| add_u8_ | - | uint8 加法 |
+			| add_u16_ | - | uint16 加法 |
+			| add_u32_ | - | uint32 加法 |
+			| add_u64_ | - | uint64 加法 |
+			| add_f16_ | - | float16 加法 |
+			| add_f32_ | - | float32 加法 |
+			| add_f64_ | - | float64 加法 |
+			| sub_i8_ | - | int8 减法 |
+			| sub_i16_ | - | int16 减法 |
+			| sub_i32_ | - | int32 减法 |
+			| sub_i64_ | - | int64 减法 |
+			| sub_u8_ | - | uint8 减法 |
+			| sub_u16_ | - | uint16 减法 |
+			| sub_u32_ | - | uint32 减法 |
+			| sub_u64_ | - | uint64 减法 |
+			| sub_f16_ | - | float16 减法 |
+			| sub_f32_ | - | float32 减法 |
+			| sub_f64_ | - | float64 减法 |
+			| mul_i8_ | - | int8 乘法 |
+			| mul_i16_ | - | int16 乘法 |
+			| mul_i32_ | - | int32 乘法 |
+			| mul_i64_ | - | int64 乘法 |
+			| mul_u8_ | - | uint8 乘法 |
+			| mul_u16_ | - | uint16 乘法 |
+			| mul_u32_ | - | uint32 乘法 |
+			| mul_u64_ | - | uint64 乘法 |
+			| mul_f16_ | - | float16 乘法 |
+			| mul_f32_ | - | float32 乘法 |
+			| mul_f64_ | - | float64 乘法 |
+			| div_i8_ | - | int8 除法 |
+			| div_i16_ | - | int16 除法 |
+			| div_i32_ | - | int32 除法 |
+			| div_i64_ | - | int64 除法 |
+			| div_u8_ | - | uint8 除法 |
+			| div_u16_ | - | uint16 除法 |
+			| div_u32_ | - | uint32 除法 |
+			| div_u64_ | - | uint64 除法 |
+			| div_f16_ | - | float16 除法 |
+			| div_f32_ | - | float32 除法 |
+			| div_f64_ | - | float64 除法 |
+			| mod_i8_ | - | int8 取模 |
+			| mod_i16_ | - | int16 取模 |
+			| mod_i32_ | - | int32 取模 |
+			| mod_i64_ | - | int64 取模 |
+			| mod_u8_ | - | uint8 取模 |
+			| mod_u16_ | - | uint16 取模 |
+			| mod_u32_ | - | uint32 取模 |
+			| mod_u64_ | - | uint64 取模 |
+			| neg_i8_ | - | int8 取负 |
+			| neg_i16_ | - | int16 取负 |
+			| neg_i32_ | - | int32 取负 |
+			| neg_i64_ | - | int64 取负 |
+			| neg_f16_ | - | float16 取负 |
+			| neg_f32_ | - | float32 取负 |
+			| neg_f64_ | - | float64 取负 |
+
+		* 位运算指令
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| and_ | - | 按位与 |
+			| or_ | - | 按位或 |
+			| xor_ | - | 按位异或 |
+			| not_ | - | 按位非 |
+			| shl_ | - | 左移 |
+			| shr_ | - | 算术右移 |
+			| ushr_ | - | 逻辑右移 |
+
+		* 比较指令
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| cmp_i8_ | - | int8 比较 |
+			| cmp_i16_ | - | int16 比较 |
+			| cmp_i32_ | - | int32 比较 |
+			| cmp_i64_ | - | int64 比较 |
+			| cmp_u8_ | - | uint8 比较 |
+			| cmp_u16_ | - | uint16 比较 |
+			| cmp_u32_ | - | uint32 比较 |
+			| cmp_u64_ | - | uint64 比较 |
+			| cmp_f16_ | - | float16 比较 |
+			| cmp_f32_ | - | float32 比较 |
+			| cmp_f64_ | - | float64 比较 |
+			| eq_ | - | 相等 |
+			| ne_ | - | 不相等 |
+			| lt_ | - | 小于 |
+			| le_ | - | 小于等于 |
+			| gt_ | - | 大于 |
+			| ge_ | - | 大于等于 |
+
+		* 类型转换指令
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| conv_i8_ | - | 转换为 int8 |
+			| conv_i16_ | - | 转换为 int16 |
+			| conv_i32_ | - | 转换为 int32 |
+			| conv_i64_ | - | 转换为 int64 |
+			| conv_u8_ | - | 转换为 uint8 |
+			| conv_u16_ | - | 转换为 uint16 |
+			| conv_u32_ | - | 转换为 uint32 |
+			| conv_u64_ | - | 转换为 uint64 |
+			| conv_f16_ | - | 转换为 float16 |
+			| conv_f32_ | - | 转换为 float32 |
+			| conv_f64_ | - | 转换为 float64 |
+			| cast_ | - | 类型强制转换 |
+
+		* 对象操作指令
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| newobj_ | - | 在堆上创建对象 |
+			| newstackobj_ | - | 在栈上创建对象 |
+			| isnull_ | - | 判断是否为null |
+			| typeof_ | - | 获取类型信息 |
+			| sizeof_ | - | 获取大小信息 |
+
+		* 异常处理指令
+
+			| 助记符 | 操作数 | 描述 |
+			| :--- | :--- | :--- |
+			| throw_ | - | 抛出异常 |
+			| rethrow_ | - | 重新抛出异常 |
 
 	2. 字节码文件格式
 	```text
-	NEXB header (4字节魔数: 0x4E455842)
+	header (4字节魔数: 0x4E455842)
 	版本号 (4字节)
-	标志位 (4字节)
-	常量池大小 (4字节)
-	常量池数据
-	类型表大小 (4字节)
-	类型表数据
-	方法表大小 (4字节)
-	方法表数据
-	代码段偏移 (4字节)
-	代码段大小 (4字节)
-	代码段数据
-	调试信息段 (可选)
+	类型段
+	导入段
+	函数段
+	虚表段
+	全局段
+	成员段
+	导出段
+	代码段
+	数据段
+	字符串段
+	自定义段（可选）
 	```
 
 6. 运行时设计
 	1. 运行时组件
-		* 字节码加载器：验证并加载 .xb 模块
+		* 字节码加载器：验证并加载模块
 		* 内存管理器：分代式 GC，包含年轻代和老年代
 		* 解释器：执行字节码的主循环
 		* JIT 编译器：基于 LLVM 的动态编译模块
 		* FFI 桥接层：封装 C 函数调用约定
+		* META 反射层：维护动态类型的运行时信息，处理类型检查、转换和断言
+		* 协程调度器：
+			* 基于 M:N 模型实现用户级协程调度
+			* 支持协程挂起 / 恢复、任务队列管理
+			* 集成事件循环，处理异步 IO 事件
+			* 支持协程间通信（通道、信号量）
 
 	2. 垃圾回收
 		采用分代收集算法：
-		* 年轻代：复制收集器（Survivor 空间）
-		* 老年代：标记-压缩收集器
+		* 年轻代：复制收集器
+		* 老年代：标记压缩收集器
 		* 写屏障：记录跨代引用
 		* GC 根：栈引用、全局变量、寄存器
 
@@ -212,7 +500,7 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 		void draw_point(Point* p);
 		```
 
-		```cpp
+		```x
 		// x 绑定
 		import lib "static:graphics" as graphics;
 
@@ -226,42 +514,64 @@ x 是一门面向系统与应用的通用编程语言，结合了静态类型的
 		}
 		```
 
+	4. 动态类型（object）运行时实现
+		* object 类型底层存储结构：包含类型标识（TypeID）+ 数据指针
+		* 类型信息表：维护 TypeID 到具体类型元信息的映射
+		* 类型转换规则：
+			* 隐式转换：基础类型间兼容转换（如 int → float）
+			* 显式转换：通过 cast 关键字触发，失败抛出 TypeError
+			* 类型检查：通过 is 关键字快速判断类型兼容性
+			* 性能优化：常用类型的类型检查/转换路径内联优化
+
+	5. 协程运行时实现
+		* 状态机生成：async 函数编译为状态机，包含挂起点、恢复点信息
+		* 调度策略：
+			* 抢占式调度：防止单个协程长时间占用线程
+			* 工作窃取：多线程调度器间负载均衡
+		* 异步 IO 集成：
+			* 封装 epoll/kqueue/iocp 等系统调用
+			* 异步任务完成后自动唤醒等待的协程
+
 7. 项目配置
 	1. .xproj
 		```toml
 		[project]
-		name = "my-app"
-		version = "0.1.0"
-		sources = "./src/"
+		name = "my-app" # 项目名称
+		version = "0.1.0" # 项目版本
+		sources = "./src/" # 源代码路径
+		entry = "namespace.mainfunc" # 执行入口函数
 
 		[build]
-		type = "module"  # 或 "executable"
-		arch = ["x86_64", "arm64"]
-		platform= ["linux", "windows", "macos", "android", "ios"]
+		type = "module" # 或者是 "executable"
+		arch = ["x86_64", "arm64"] # 目标支持的架构
+		platform = ["linux", "windows", "macos", "android", "ios"] # 目标支持的平台
 
 		[dependencies]
-		directories = ["", ""]
-		std = { git = "https://github.com/x-lang/std", tag = "v1.0" }
-		http = { url = "https://example.com/modules/http" hash = "a7f3c8e2b9d1f4e6a2c5b8d0e3f1a4c7b9e2d5f8a1c4e7b0d3f6a9c2e5f8b1" }
+		directories = ["", ""] # 本地 C 库查找路径
+		std = { git = "https://github.com/x-lang/std", tag = "v1.0" } # git 引入工程
+		http = { url = "https://example.com/modules/http" hash = "a7f3c8e2b9d1f4e6a2c5b8d0e3f1a4c7b9e2d5f8a1c4e7b0d3f6a9c2e5f8b1" } # url 引入模块
 		```
 
 8. 工具链
-	* xcompiler：编译器, 将.x源文件编译为.xb字节码模块
-	* xbuild: 项目构建，处理依赖和链接
-	* xdbg: 调试器，支持断点、单步执行和变量查看
-	* xfmt: 代码格式化工具
-	* xlsp：语言服务器协议支持
+	* xc: 编译器, 将.x源文件编译为字节码模块
+	* xb: 项目构建，处理依赖和链接
+	* xd: 调试器，支持断点、单步执行和变量查看
+	* xf: 代码格式化工具
+	* xl: 语言服务器协议支持
 
 9. 设计哲学
 	* 可预测性：静态类型确保编译时捕获错误
+	* 可扩展性：动态类型提供灵活扩展
 	* 灵活性：解释执行便于快速迭代，JIT 编译保证性能
 	* 模块化：本地与远程导入支持生态系统发展
 	* 互操作性：与 C 生态无缝集成
 	* 渐进优化：从解释到 JIT 的平滑过渡
+	* 易用性：async/await 语法简化异步编程，降低并发编程门槛
 
 10. 未来发展
-	* 添加异步/await 支持
 	* 实现增量编译
-	* 支持 WebAssembly 后端
 	* 添加更丰富的标准库
-	* 集成包管理仓库
+	* 可导入C/C++头文件进行混合编程
+	* 根据build参数直接编译成本地机器码
+	* 兼容动态语言（如 Lua、Python）的互操作
+	* 运行时移除对 LLVM 的依赖使用自定义 JIT 编译

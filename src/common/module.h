@@ -113,7 +113,7 @@ namespace x
 			{
 				import_t type;
 				std::uint32_t name;		 // string section index
-				std::uint32_t index = 0; // type_section|table_section|global_section|function_section 索引
+				std::uint32_t index = 0; // type_section|vtable_section|global_section|function_section 索引
 			};
 			struct module
 			{
@@ -134,7 +134,7 @@ namespace x
 
 			std::vector<entry> entries;
 		};
-		struct table_section
+		struct vtable_section
 		{
 			struct entry
 			{
@@ -227,7 +227,7 @@ namespace x
 		type_section _type;
 		import_section _import;
 		function_section _function;
-		table_section _table;
+		vtable_section _vtable;
 		global_section _global;
 		member_section _member;
 		export_section _export;

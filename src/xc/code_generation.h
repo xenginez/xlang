@@ -73,7 +73,6 @@ namespace x
 	public:
 		void visit(block_statement &node) override;
 		void visit(local_statement &node) override;
-		void visit(closure_statement &node) override;
 		void visit(if_statement &node) override;
 		void visit(while_statement &node) override;
 		void visit(do_while_statement &node) override;
@@ -103,6 +102,7 @@ namespace x
 		void visit(index_expression &node) override;
 		void visit(array_expression &node) override;
 		void visit(object_expression &node) override;
+		void visit(closure_expression &node) override;
 		void visit(identifier_expression &node) override;
 		void visit(cast_expression &node) override;
 		void visit(new_expression &node) override;

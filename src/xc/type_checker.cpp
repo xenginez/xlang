@@ -7,7 +7,6 @@
 void x::type_checker::check(const std::shared_ptr<x::ast_node> &ast, const std::shared_ptr<x::symbol_table> &symbol_table)
 {
 	_table = symbol_table;
-	visitor(_table);
 	ast->accept(*this);
 }
 
@@ -579,5 +578,5 @@ bool x::type_checker::is_cast_valid(const std::shared_ptr<x::type_info> &from, c
 
 void x::type_checker::error(const std::string &message, std::string_view path, size_t line, size_t column)
 {
-	x::logger::error(message, path, line, column);
+	x::logger::log_error("type_checker", message, path, line, column);
 }

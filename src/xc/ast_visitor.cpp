@@ -161,6 +161,17 @@ void x::ast_visitor::visit(class_declaration &node)
 	}
 }
 
+void x::ast_visitor::visit(struct_declaration &node)
+{
+	for (auto &variable : node.variables)
+	{
+		if (variable)
+		{
+			variable->accept(*this);
+		}
+	}
+}
+
 void x::ast_visitor::visit(variable_declaration &node)
 {
 	if (node.type)
@@ -260,7 +271,7 @@ void x::ast_visitor::visit(local_statement &node)
 	}
 }
 
-void x::ast_visitor::visit(closure_statement &node)
+void x::ast_visitor::visit(closure_expression &node)
 {
 	if (node.return_type)
 	{
@@ -680,6 +691,13 @@ void x::scope_visitor::visit(class_declaration &node)
 	_table->exit_scope();
 }
 
+void x::scope_visitor::visit(struct_declaration &node)
+{
+	_table->enter_scope(node.name);
+	base_t::visit(node);
+	_table->exit_scope();
+}
+
 void x::scope_visitor::visit(function_declaration &node)
 {
 	_table->enter_scope(node.name);
@@ -722,7 +740,7 @@ void x::scope_visitor::visit(block_statement &node)
 	_table->exit_scope();
 }
 
-void x::scope_visitor::visit(closure_statement &node)
+void x::scope_visitor::visit(closure_expression &node)
 {
 	_table->enter_scope(_table->anonymous_name("closure_", node.shared_from_this()));
 	base_t::visit(node);
@@ -955,6 +973,21 @@ void x::copy_visitor::visit(class_declaration &node)
 	push(_node);
 }
 
+void x::copy_visitor::visit(struct_declaration &node)
+{
+	auto _node = std::make_shared<struct_declaration>(node.line(), node.column());
+	_node->name = node.name;
+	for (auto &variable : node.variables)
+	{
+		if (variable)
+		{
+			variable->accept(*this);
+			_node->variables.push_back(std::dynamic_pointer_cast<x::variable_declaration>(pop()));
+		}
+	}
+	push(_node);
+}
+
 void x::copy_visitor::visit(variable_declaration &node)
 {
 	auto _node = std::make_shared<variable_declaration>(node.line(), node.column());
@@ -1113,9 +1146,9 @@ void x::copy_visitor::visit(local_statement &node)
 	push(_node);
 }
 
-void x::copy_visitor::visit(closure_statement &node)
+void x::copy_visitor::visit(closure_expression &node)
 {
-	auto _node = std::make_shared<closure_statement>(node.line(), node.column());
+	auto _node = std::make_shared<closure_expression>(node.line(), node.column());
 	if (node.return_type)
 	{
 		node.return_type->accept(*this);

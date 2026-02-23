@@ -278,11 +278,11 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 			write_u32(bytes, entry.code_index);
 		}
 	}
-	if (!mod._table.entries.empty())
+	if (!mod._vtable.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::table_);
-		write_u32(bytes, (std::uint32_t)mod._table.entries.size());
-		for (const auto &entry : mod._table.entries)
+		write_u32(bytes, (std::uint32_t)mod._vtable.entries.size());
+		for (const auto &entry : mod._vtable.entries)
 		{
 			write_u32(bytes, entry.type_index);
 			write_u32(bytes, static_cast<std::uint32_t>(entry.function_indices.size()));
@@ -501,8 +501,8 @@ std::shared_ptr<module> x::module::load_from_memory(const std::vector<std::byte>
 				}
 				break;
 			case section_t::table_:
-				mod->_table.entries.resize(section_size);
-				for (auto &entry : mod->_table.entries)
+				mod->_vtable.entries.resize(section_size);
+				for (auto &entry : mod->_vtable.entries)
 				{
 					offset += read_u32(decompressed, offset, entry.type_index);
 					std::uint32_t func_count = 0;

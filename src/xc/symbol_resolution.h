@@ -35,7 +35,7 @@ namespace x
 		void visit(interface_declaration &node) override;
 		void visit(namespace_declaration &node) override;
 		void visit(local_statement &node) override;
-		void visit(closure_statement &node) override;
+		void visit(closure_expression &node) override;
 
 	private:
 		std::shared_ptr<x::symbol_table> _table;

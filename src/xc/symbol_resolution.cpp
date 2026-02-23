@@ -81,9 +81,9 @@ void x::symbol_resolution::visit(local_statement &node)
 	_table->create_local(std::static_pointer_cast<x::local_statement>(node.shared_from_this()));
 }
 
-void x::symbol_resolution::visit(closure_statement &node)
+void x::symbol_resolution::visit(closure_expression &node)
 {
-	auto sym = _table->create_closure(std::static_pointer_cast<x::closure_statement>(node.shared_from_this()));
+	auto sym = _table->create_closure(std::static_pointer_cast<x::closure_expression>(node.shared_from_this()));
 
 	base_t::visit(node);
 
