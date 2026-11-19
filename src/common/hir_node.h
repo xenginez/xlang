@@ -283,7 +283,7 @@ namespace x
 		bool is_abstract = false;
 		x::access_modifier_t access = x::access_modifier_t::public_;
 		std::shared_ptr<hir_type> type;
-		hir_function *constructor = nullptr;
+		std::vector<hir_function *> constructors;
 
 		std::shared_ptr<hir_type> base_class;
 		std::vector<std::shared_ptr<hir_type>> interfaces;

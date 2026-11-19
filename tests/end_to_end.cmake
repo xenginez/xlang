@@ -777,3 +777,83 @@ class B : A { public func override run() { base.run(); } }
 func main() {}
 ]=])
 expect_command(1 "" "cannot call an abstract method through 'base'" "${XC}" abstract_base_call.x)
+
+file(WRITE "${work}/dependencies/overload_helpers.x" [=[
+public func choose(flag: bool) -> int32 { return flag ? 1 : 0; }
+public func choose(text: string) -> int32 { return text == "ok" ? 2 : 0; }
+func choose(value: int32) -> int32 { return value; }
+]=])
+file(WRITE "${work}/overloads.x" [=[
+import "./dependencies/overload_helpers.x" as helpers;
+
+interface Scoring { func score(value: int32) -> int32; func score(value: bool) -> int32; }
+class Base : Scoring {
+	protected var bias: int32;
+	protected construct() { this.bias = 3; }
+	protected construct(value: int32) { this.bias = value; }
+	public func virtual score(value: int32) -> int32 { return this.bias + value; }
+	public func score(value: bool) -> int32 { return value ? 4 : 0; }
+	public func static score(value: string) -> int32 { return value == "ok" ? 5 : 0; }
+}
+class Derived : Base {
+	construct(value: bool) {}
+	construct(value: int32) { super(value); }
+	public func override score(value: int32) -> int32 { return base.score(value) + 1; }
+	public func score() -> int32 { return this.bias; }
+}
+func select(value: Base) -> int32 { return 1; }
+func select(value: Derived) -> int32 { return 2; }
+func size(values: int32[]) -> int32 { return len(values); }
+func size(values: bool[]) -> int32 { return len(values); }
+func main(value: int32) -> int32 { return value; }
+func main() -> int32 {
+	var item = new Derived(34);
+	var base_view: Base = item;
+	var interface_view: Scoring = item;
+	var default_object = Derived(true);
+	if (select(base_view) != 1 || select(item) != 2 || select(null) != 2 ||
+		select(true ? item : null) != 2 || default_object.score() != 3 ||
+		Base.score("ok") != 5 || size([true]) != 1 || size([1, 2]) != 2 ||
+		helpers.choose(true) != 1 || helpers.choose("ok") != 2 ||
+		base_view.score(3) != 38) {
+		return 99;
+	}
+	return main(interface_view.score(3) + interface_view.score(true));
+}
+]=])
+expect_command(0 "" "^$" "${XC}" overloads.x)
+expect_command(42 "" "^$" "${X}" run overloads.xmod)
+
+file(WRITE "${work}/ambiguous_overload.x" [=[
+interface A {}
+interface B {}
+class Both : A, B {}
+func pick(item: A) {}
+func pick(item: B) {}
+func main() { pick(Both()); }
+]=])
+expect_command(1 "" "ambiguous overload for 'pick'" "${XC}" ambiguous_overload.x)
+
+file(WRITE "${work}/ambiguous_empty_array.x" [=[
+func size(items: int32[]) {}
+func size(items: bool[]) {}
+func main() { size([]); }
+]=])
+expect_command(1 "" "ambiguous overload for 'size'" "${XC}" ambiguous_empty_array.x)
+
+file(WRITE "${work}/missing_overload.x" [=[
+func f(value: bool) {}
+func f(value: int32) {}
+func main() { f("text"); }
+]=])
+expect_command(1 "" "no matching overload for 'f'" "${XC}" missing_overload.x)
+
+file(WRITE "${work}/duplicate_overload.x" [=[
+func f(value: int32) -> int32 { return value; }
+func f(value: int) -> bool { return true; }
+func main() {}
+]=])
+expect_command(1 "" "duplicate function signature 'f'" "${XC}" duplicate_overload.x)
+
+file(WRITE "${work}/duplicate_ctor_overload.x" "class C { construct(x: int32) {} construct(y: int32) {} } func main() {}")
+expect_command(1 "" "duplicate constructor signature" "${XC}" duplicate_ctor_overload.x)

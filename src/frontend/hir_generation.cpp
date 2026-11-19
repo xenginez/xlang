@@ -16,6 +16,14 @@ namespace
 {
 	using namespace x;
 
+	using overload_set = std::vector<hir_function *>;
+
+	class diagnostic_error : public std::runtime_error
+	{
+	public:
+		using std::runtime_error::runtime_error;
+	};
+
 	class hir_lowering
 	{
 	public:
@@ -99,7 +107,7 @@ namespace
 
 		[[noreturn]] void fail(const ast_node &node, std::string_view message) const
 		{
-			throw std::runtime_error(std::format("{}({}:{}): {}",
+			throw diagnostic_error(std::format("{}({}:{}): {}",
 				_sources[_source_index].program->path(), node.line(), node.column(), message));
 		}
 
@@ -375,9 +383,12 @@ namespace
 				fail(node, "'construct' is only allowed inside a class");
 
 			const auto fullname = scope + source->name;
-			if (_functions[_source_index].contains(fullname))
-				fail(node, std::format("duplicate function '{}'", fullname));
-			_functions[_source_index].emplace(fullname, declare_function(*source, scope, fullname).get());
+			const auto function = declare_function(*source, scope, fullname);
+			auto &overloads = _functions[_source_index][fullname];
+			if (std::any_of(overloads.begin(), overloads.end(),
+				[&](auto *other) { return same_parameters(*other, *function); }))
+				fail(node, std::format("duplicate function signature '{}'", fullname));
+			overloads.push_back(function.get());
 		}
 
 		std::shared_ptr<hir_function> declare_function(const function_declaration &source, const std::string &scope,
@@ -409,7 +420,6 @@ namespace
 				fail(source, "static methods cannot be virtual or override an instance method");
 			auto function = std::make_shared<hir_function>(source.name);
 			function->source_path = _sources[_source_index].program->path();
-			function->set_fullname(_source_index == 0 ? fullname : function->source_path + ":" + fullname);
 			function->set_location(source.line(), source.column());
 			function->access = source.access_modifier;
 			function->is_constructor = source.is_constructor;
@@ -442,6 +452,14 @@ namespace
 				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (function->receiver ? 1 : 0);
 				function->parameters.push_back(std::move(parameter));
 			}
+			auto qualified = (_source_index == 0 ? fullname : function->source_path + ":" + fullname) + "(";
+			for (std::size_t i = 0; i < function->parameters.size(); ++i)
+			{
+				if (i)
+					qualified += ",";
+				qualified += function->parameters[i]->type->fullname;
+			}
+			function->set_fullname(qualified + ")");
 			if (!function->is_abstract)
 				_definitions.push_back({&source, function.get(), _source_index, scope, class_source});
 			_module->add_function(function);
@@ -453,14 +471,15 @@ namespace
 			_source_index = definition.source_index;
 			_namespace = definition.scope;
 			auto &contract = *definition.declaration;
-			std::set<std::string> names;
 			for (const auto &input : definition.source->members)
 			{
 				const auto &method = static_cast<const function_declaration &>(*input);
-				if (!names.insert(method.name).second)
-					fail(method, std::format("duplicate interface method '{}'", method.name));
-				contract.methods.push_back(declare_function(method, definition.scope,
-					contract.fullname() + "." + method.name, &contract));
+				auto signature = declare_function(method, definition.scope,
+					contract.fullname() + "." + method.name, &contract);
+				if (std::any_of(contract.methods.begin(), contract.methods.end(),
+					[&](const auto &other) { return other->name() == method.name && same_parameters(*other, *signature); }))
+					fail(method, std::format("duplicate interface method signature '{}'", method.name));
+				contract.methods.push_back(std::move(signature));
 			}
 		}
 
@@ -517,7 +536,6 @@ namespace
 					owner.interfaces.push_back(contract);
 			owner.type->interfaces = owner.interfaces;
 
-			std::set<std::string> members;
 			for (const auto &input : source.members)
 			{
 				if (const auto *field = dynamic_cast<const variable_declaration *>(input.get()))
@@ -526,8 +544,7 @@ namespace
 						fail(*field, "fields require an explicit type and no attributes");
 					if (field->is_const && !field->initializer)
 						fail(*field, "a const field requires an initializer");
-					if (!members.insert(field->name).second ||
-						std::any_of(owner.fields.begin(), owner.fields.end(), [&](const auto &other) { return other->name == field->name; }) ||
+					if (std::any_of(owner.fields.begin(), owner.fields.end(), [&](const auto &other) { return other->name == field->name; }) ||
 						std::any_of(owner.methods.begin(), owner.methods.end(), [&](const auto &other) { return other->name() == field->name; }))
 						fail(*field, std::format("duplicate class member '{}'", field->name));
 					auto declaration = at<hir_local_stmt>(*field);
@@ -540,18 +557,22 @@ namespace
 				}
 				else if (const auto *method = dynamic_cast<const function_declaration *>(input.get()))
 				{
-					if (!members.insert(method->name).second)
-						fail(*method, std::format("duplicate class member '{}'", method->name));
-					auto lowered = declare_function(*method, definition.scope, owner.fullname() + "." + method->name, &owner, &source);
+					const auto member_name = method->is_constructor ? "<construct>" : method->name;
+					auto lowered = declare_function(*method, definition.scope, owner.fullname() + "." + member_name, &owner, &source);
 					if (method->is_constructor)
-						owner.constructor = lowered.get();
+					{
+						if (std::any_of(owner.constructors.begin(), owner.constructors.end(),
+							[&](auto *other) { return same_parameters(*other, *lowered); }))
+							fail(*method, "duplicate constructor signature");
+						owner.constructors.push_back(lowered.get());
+					}
 					else
 						add_method(*method, owner, std::move(lowered));
 				}
 				else
 					fail(*input, "class members must be fields, methods or one constructor");
 			}
-			if (!owner.constructor)
+			if (owner.constructors.empty())
 			{
 				auto ctor = std::make_shared<function_declaration>(source.line(), source.column());
 				ctor->name = "construct";
@@ -560,7 +581,8 @@ namespace
 				ctor->return_type = std::make_shared<base_type>(basetype_t::void_, source.line(), source.column());
 				ctor->body = std::make_shared<block_statement>(source.line(), source.column());
 				definition.default_constructor = ctor;
-				owner.constructor = declare_function(*ctor, definition.scope, owner.fullname() + ".<construct>", &owner, &source).get();
+				owner.constructors.push_back(
+					declare_function(*ctor, definition.scope, owner.fullname() + ".<construct>", &owner, &source).get());
 			}
 			if (!owner.is_abstract)
 				for (auto *method : owner.virtual_methods)
@@ -575,7 +597,7 @@ namespace
 				for (const auto &signature : contract.methods)
 				{
 					const auto implementation = std::find_if(owner.methods.begin(), owner.methods.end(),
-						[&](const auto &method) { return method->name() == signature->name(); });
+						[&](const auto &method) { return method->name() == signature->name() && same_parameters(*method, *signature); });
 					if (implementation == owner.methods.end() && owner.is_abstract)
 					{
 						binding.methods.push_back(signature.get());
@@ -594,11 +616,15 @@ namespace
 			definition.complete = true;
 		}
 
+		static bool same_parameters(const hir_function &lhs, const hir_function &rhs)
+		{
+			return std::equal(lhs.parameters.begin(), lhs.parameters.end(), rhs.parameters.begin(), rhs.parameters.end(),
+				[](const auto &a, const auto &b) { return a->type == b->type; });
+		}
+
 		static bool same_signature(const hir_function &lhs, const hir_function &rhs)
 		{
-			return lhs.return_type == rhs.return_type &&
-				std::equal(lhs.parameters.begin(), lhs.parameters.end(), rhs.parameters.begin(), rhs.parameters.end(),
-					[](const auto &a, const auto &b) { return a->type == b->type; });
+			return lhs.return_type == rhs.return_type && same_parameters(lhs, rhs);
 		}
 
 		void add_method(const function_declaration &source, hir_class_decl &owner, std::shared_ptr<hir_function> method)
@@ -606,11 +632,16 @@ namespace
 			if (std::any_of(owner.fields.begin(), owner.fields.end(), [&](const auto &field) { return field->name == method->name(); }))
 				fail(source, std::format("duplicate class member '{}'", method->name()));
 			const auto inherited = std::find_if(owner.methods.begin(), owner.methods.end(),
-				[&](const auto &other) { return other->name() == method->name(); });
+				[&](const auto &other) { return other->name() == method->name() && same_parameters(*other, *method); });
+			if (inherited != owner.methods.end() && (*inherited)->parent == &owner)
+				fail(source, std::format("duplicate method signature '{}'", method->name()));
 			if (method->is_virtual && method->access == access_modifier_t::private_)
 				fail(source, "virtual methods must be public or protected");
 			if (method->is_override)
 			{
+				if (inherited == owner.methods.end() && std::any_of(owner.methods.begin(), owner.methods.end(),
+					[&](const auto &other) { return other->name() == method->name() && other->is_virtual; }))
+					fail(source, "override must match the inherited method's signature");
 				if (inherited == owner.methods.end() || !(*inherited)->is_virtual)
 					fail(source, "override requires an inherited virtual method");
 				if ((*inherited)->qualified & qualified_t::final_)
@@ -635,25 +666,29 @@ namespace
 		{
 			const auto &root = _functions.front();
 			const definition *entry = nullptr;
+			const definition *invalid_entry = nullptr;
 			const auto top = root.find("main");
 			for (const auto &candidate : _definitions)
 			{
 				if (candidate.source_index != 0 || candidate.function->parent || candidate.function->name() != "main")
 					continue;
-				if (top != root.end() && candidate.function != top->second)
+				if (top != root.end() && std::find(top->second.begin(), top->second.end(), candidate.function) == top->second.end())
 					continue;
+				if (!candidate.function->parameters.empty() ||
+					(candidate.function->return_type != _module->type_int32 && candidate.function->return_type != _module->type_void))
+				{
+					invalid_entry = &candidate;
+					continue;
+				}
 				if (entry)
 					fail(*candidate.source, "multiple namespace functions named main; add a top-level main");
 				entry = &candidate;
 			}
-			if (!entry)
-				throw std::runtime_error(std::format("{}: missing entry function 'main'", _module->path()));
-
-			auto *function = entry->function;
-			if (!function->parameters.empty() ||
-				(function->return_type != _module->type_int32 && function->return_type != _module->type_void))
-				fail(*entry->source, "entry function must take no arguments and return int32 or void");
-			return function;
+			if (entry)
+				return entry->function;
+			if (invalid_entry)
+				fail(*invalid_entry->source, "entry function must take no arguments and return int32 or void");
+			throw std::runtime_error(std::format("{}: missing entry function 'main'", _module->path()));
 		}
 
 		const binding *lookup(const std::string &name) const
@@ -667,15 +702,15 @@ namespace
 		}
 
 		template<typename T>
-		T *find_declaration(const ast_node &node, const std::string &name,
-			const std::vector<std::map<std::string, T *>> &declarations, std::string_view kind) const
+		std::pair<const T *, bool> find_name(const std::string &name,
+			const std::vector<std::map<std::string, T>> &declarations) const
 		{
 			const auto &local = declarations[_source_index];
 			auto scope = _namespace;
 			for (;;)
 			{
 				if (const auto target = local.find(scope + name); target != local.end())
-					return target->second;
+					return {&target->second, false};
 				if (scope.empty())
 					break;
 				scope.pop_back();
@@ -685,18 +720,44 @@ namespace
 
 			const auto dot = name.find('.');
 			if (dot == std::string::npos)
-				return nullptr;
+				return {};
 			const auto &dependencies = _sources[_source_index].dependencies;
 			const auto dependency = dependencies.find(name.substr(0, dot));
 			if (dependency == dependencies.end())
-				return nullptr;
+				return {};
 			const auto &imported = declarations[dependency->second];
 			const auto target = imported.find(name.substr(dot + 1));
 			if (target == imported.end())
+				return {};
+			return {&target->second, true};
+		}
+
+		template<typename T>
+		T *find_declaration(const ast_node &node, const std::string &name,
+			const std::vector<std::map<std::string, T *>> &declarations, std::string_view kind) const
+		{
+			const auto [entry, imported] = find_name(name, declarations);
+			if (!entry)
 				return nullptr;
-			if (target->second->access != access_modifier_t::public_)
+			if (imported && (*entry)->access != access_modifier_t::public_)
 				fail(node, std::format("{} '{}' is private to its source module", kind, name));
-			return target->second;
+			return *entry;
+		}
+
+		overload_set find_functions(const ast_node &node, const std::string &name) const
+		{
+			const auto [entry, imported] = find_name(name, _functions);
+			if (!entry)
+				return {};
+			if (!imported)
+				return *entry;
+			overload_set visible;
+			for (auto *function : *entry)
+				if (function->access == access_modifier_t::public_)
+					visible.push_back(function);
+			if (visible.empty())
+				fail(node, std::format("function '{}' is private to its source module", name));
+			return visible;
 		}
 
 		std::string qualified_name(const ast_node &node)
@@ -790,26 +851,22 @@ namespace
 			{
 				const auto *base = _class_types.at(owner->base_class.get());
 				const auto &site = explicit_base ? static_cast<const ast_node &>(*call) : static_cast<const ast_node &>(source);
-				check_member_access(site, *base, base->constructor->access, "construct");
+				std::span<const std::shared_ptr<x::expression>> arguments;
+				if (explicit_base)
+					arguments = call->arguments;
+				else if (std::none_of(base->constructors.begin(), base->constructors.end(),
+					[](auto *ctor) { return ctor->parameters.empty(); }))
+					fail(site, "base constructor requires an explicit first super(...) or base(...) call");
+				auto selected = resolve_overload(site, base->fullname(), base->constructors, arguments);
+				check_member_access(site, *base, selected.function->access, "construct");
 				auto invoke = at<hir_call_expr>(site);
 				invoke->receiver = receiver(site);
 				invoke->direct_dispatch = true;
-				invoke->resolved_function = base->constructor;
+				invoke->resolved_function = selected.function;
+				invoke->arguments = std::move(selected.arguments);
 				invoke->result_type = _module->type_void;
-				const auto &parameters = base->constructor->parameters;
-				if (!explicit_base && !parameters.empty())
-					fail(site, "base constructor requires an explicit first super(...) or base(...) call");
 				if (explicit_base)
-				{
-					check_argument_count(site, base->fullname(), call->arguments.size(), parameters.size());
-					for (std::size_t i = 0; i < parameters.size(); ++i)
-					{
-						auto argument = expression(*call->arguments[i], parameters[i]->type);
-						require_type(*call->arguments[i], argument->result_type, parameters[i]->type);
-						invoke->arguments.push_back(std::move(argument));
-					}
 					++body;
-				}
 				auto statement = at<hir_expr_stmt>(site);
 				statement->expression = std::move(invoke);
 				result->statements.push_back(std::move(statement));
@@ -1050,56 +1107,145 @@ namespace
 				fail(source, std::format("'{}' expects {} argument(s), got {}", name, expected, actual));
 		}
 
+		struct resolved_overload
+		{
+			hir_function *function;
+			std::vector<std::shared_ptr<hir_expression>> arguments;
+		};
+
+		static bool more_specific(const hir_function &left, const hir_function &right)
+		{
+			bool strict = false;
+			for (std::size_t i = 0; i < left.parameters.size(); ++i)
+			{
+				const auto &a = left.parameters[i]->type;
+				const auto &b = right.parameters[i]->type;
+				if (!assignable(a, b))
+					return false;
+				strict |= a != b;
+			}
+			return strict;
+		}
+
+		resolved_overload resolve_overload(const ast_node &source, std::string_view name, const overload_set &functions,
+			std::span<const std::shared_ptr<x::expression>> arguments)
+		{
+			overload_set candidates;
+			for (auto *function : functions)
+				if (function->parameters.size() == arguments.size())
+					candidates.push_back(function);
+			if (functions.size() == 1)
+				check_argument_count(source, name, arguments.size(), functions.front()->parameters.size());
+			if (candidates.empty())
+				fail(source, std::format("no overload of '{}' takes {} argument(s)", name, arguments.size()));
+			if (candidates.size() == 1)
+			{
+				resolved_overload result{candidates.front(), {}};
+				for (std::size_t i = 0; i < arguments.size(); ++i)
+				{
+					const auto &expected = result.function->parameters[i]->type;
+					auto argument = expression(*arguments[i], expected);
+					require_type(*arguments[i], argument->result_type, expected);
+					result.arguments.push_back(std::move(argument));
+				}
+				return result;
+			}
+
+			// Context-dependent arguments such as null and [] are lowered once
+			// for each distinct parameter type in the overload set.
+			std::vector<std::shared_ptr<hir_expression>> inferred(arguments.size());
+			std::vector<std::map<const hir_type *, std::shared_ptr<hir_expression>>> contextual(arguments.size());
+			for (std::size_t i = 0; i < arguments.size(); ++i)
+			{
+				try { inferred[i] = expression(*arguments[i]); }
+				catch (const diagnostic_error &) {}
+			}
+
+			std::vector<resolved_overload> matches;
+			for (auto *function : candidates)
+			{
+				resolved_overload possible{function, {}};
+				for (std::size_t i = 0; i < arguments.size(); ++i)
+				{
+					const auto &expected = function->parameters[i]->type;
+					auto argument = inferred[i];
+					if (!argument)
+					{
+						auto [entry, inserted] = contextual[i].try_emplace(expected.get());
+						if (inserted)
+						{
+							try { entry->second = expression(*arguments[i], expected); }
+							catch (const diagnostic_error &) {}
+						}
+						argument = entry->second;
+					}
+					if (!argument || !assignable(argument->result_type, expected))
+						break;
+					possible.arguments.push_back(std::move(argument));
+				}
+				if (possible.arguments.size() == arguments.size())
+					matches.push_back(std::move(possible));
+			}
+			if (matches.empty())
+				fail(source, std::format("no matching overload for '{}'", name));
+			for (auto &match : matches)
+			{
+				if (std::all_of(matches.begin(), matches.end(), [&](const auto &other)
+					{ return &match == &other || more_specific(*match.function, *other.function); }))
+					return std::move(match);
+			}
+			fail(source, std::format("ambiguous overload for '{}'", name));
+		}
+
+		static void set_call_target(hir_call_expr &call, resolved_overload selected)
+		{
+			call.resolved_function = selected.function;
+			call.result_type = selected.function->return_type;
+			call.arguments = std::move(selected.arguments);
+		}
+
 		std::shared_ptr<hir_new_expr> construct(const ast_node &source, hir_class_decl &owner,
 			const std::vector<std::shared_ptr<x::expression>> &arguments)
 		{
 			if (owner.is_abstract)
 				fail(source, std::format("cannot instantiate abstract class '{}'", owner.fullname()));
-			const auto &ctor = *owner.constructor;
-			check_member_access(source, owner, ctor.access, "construct");
-			check_argument_count(source, owner.fullname(), arguments.size(), ctor.parameters.size());
+			auto selected = resolve_overload(source, owner.fullname(), owner.constructors, arguments);
+			check_member_access(source, owner, selected.function->access, "construct");
 			auto node = at<hir_new_expr>(source);
 			node->target_type = owner.type;
 			node->result_type = owner.type;
-			node->constructor = owner.constructor;
-			for (std::size_t i = 0; i < arguments.size(); ++i)
-			{
-				const auto &expected = ctor.parameters[i]->type;
-				auto argument = expression(*arguments[i], expected);
-				require_type(*arguments[i], argument->result_type, expected);
-				node->arguments.push_back(std::move(argument));
-			}
+			node->constructor = selected.function;
+			node->arguments = std::move(selected.arguments);
 			return node;
 		}
 
 		std::shared_ptr<hir_expression> lower_call(const call_expression &input)
 		{
-			auto name = qualified_name(*input.callee);
+			const auto name = qualified_name(*input.callee);
 			auto node = at<hir_call_expr>(input);
 			const auto *member = dynamic_cast<const member_expression *>(input.callee.get());
 			if (!name.empty())
 			{
-				node->resolved_function = find_declaration(input, name, _functions, "function");
-				if (!node->resolved_function)
+				if (const auto functions = find_functions(input, name); !functions.empty())
 				{
-					if (auto *object = find_declaration(input, name, _classes, "class"))
-						return construct(input, *object, input.arguments);
-					if (find_declaration(input, name, _interfaces, "interface"))
-						fail(input, "cannot instantiate an interface");
-					if (member)
+					set_call_target(*node, resolve_overload(input, name, functions, input.arguments));
+					return node;
+				}
+				if (auto *object = find_declaration(input, name, _classes, "class"))
+					return construct(input, *object, input.arguments);
+				if (find_declaration(input, name, _interfaces, "interface"))
+					fail(input, "cannot instantiate an interface");
+				if (member)
+				{
+					const auto class_name = qualified_name(*member->object);
+					if (const auto *owner = find_declaration(*member, class_name, _classes, "class"))
 					{
-						const auto class_name = qualified_name(*member->object);
-						if (const auto *owner = find_declaration(*member, class_name, _classes, "class"))
-						{
-							node->resolved_function = find_method(*member, owner->type, owner->methods);
-							if (!node->resolved_function->is_static)
-								fail(*member, "instance method requires an object receiver");
-							name = member->member;
-						}
+						set_call_target(*node, resolve_method(*member, owner->type, owner->methods, input.arguments, true));
+						return node;
 					}
 				}
 			}
-			if (!node->resolved_function && name == array_length_name)
+			if (name == array_length_name)
 			{
 				if (input.arguments.size() != 1)
 					fail(input, "len expects exactly one array argument");
@@ -1113,22 +1259,20 @@ namespace
 				node->arguments.push_back(std::move(argument));
 				return node;
 			}
-			std::size_t parameter_count;
-			if (node->resolved_function)
-			{
-				parameter_count = node->resolved_function->parameters.size();
-				node->result_type = node->resolved_function->return_type;
-			}
-			else if (const auto dot = name.find('.'); dot != std::string::npos &&
+			if (const auto dot = name.find('.'); dot != std::string::npos &&
 				name.substr(dot + 1) == "println" && _io_aliases[_source_index].contains(name.substr(0, dot)))
 			{
+				check_argument_count(input, name, input.arguments.size(), 1);
+				auto argument = expression(*input.arguments.front(), _module->type_string);
+				require_type(*input.arguments.front(), argument->result_type, _module->type_string);
 				auto callee = at<hir_identifier_expr>(*input.callee);
 				callee->fullname = println_name;
 				node->callee = std::move(callee);
 				node->result_type = _module->type_void;
-				parameter_count = 1;
+				node->arguments.push_back(std::move(argument));
+				return node;
 			}
-			else if (member)
+			if (member)
 			{
 				node->receiver = expression(*member->object);
 				node->direct_dispatch = member->object->ast_type() == astnode_t::base_expression;
@@ -1136,44 +1280,36 @@ namespace
 				const auto contract = _interface_types.find(type.get());
 				const auto &methods = contract != _interface_types.end() ? contract->second->methods
 					: object_class(*member->object, type)->methods;
-				node->resolved_function = find_method(*member, type, methods);
+				set_call_target(*node, resolve_method(*member, type, methods, input.arguments, false));
 				if (node->direct_dispatch && node->resolved_function->is_abstract)
 					fail(*member, "cannot call an abstract method through 'base'");
-				if (node->resolved_function->is_static)
-					fail(*member, "static method must be called on a class name");
-				name = member->member;
-				parameter_count = node->resolved_function->parameters.size();
-				node->result_type = node->resolved_function->return_type;
+				return node;
 			}
-			else
-			{
-				fail(input, name.empty() ? "expression cannot be called" : std::format("unknown function '{}'", name));
-			}
-
-			check_argument_count(input, name, input.arguments.size(), parameter_count);
-			for (std::size_t i = 0; i < parameter_count; ++i)
-			{
-				const auto &expected = node->resolved_function
-					? node->resolved_function->parameters[i]->type : _module->type_string;
-				auto argument = expression(*input.arguments[i], expected);
-				require_type(*input.arguments[i], argument->result_type, expected);
-				node->arguments.push_back(std::move(argument));
-			}
-			return node;
+			fail(input, name.empty() ? "expression cannot be called" : std::format("unknown function '{}'", name));
 		}
 
-		hir_function *find_method(const member_expression &source, const std::shared_ptr<hir_type> &type,
-			const std::vector<std::shared_ptr<hir_function>> &methods)
+		resolved_overload resolve_method(const member_expression &source, const std::shared_ptr<hir_type> &type,
+			const std::vector<std::shared_ptr<hir_function>> &methods,
+			std::span<const std::shared_ptr<x::expression>> arguments, bool static_call)
 		{
+			bool has_name = false;
+			overload_set candidates;
 			for (const auto &method : methods)
 			{
 				if (method->name() != source.member)
 					continue;
-				if (const auto *owner = dynamic_cast<const hir_class_decl *>(method->parent))
-					check_member_access(source, *owner, method->access, method->name());
-				return method.get();
+				has_name = true;
+				if (method->is_static == static_call)
+					candidates.push_back(method.get());
 			}
-			fail(source, std::format("type '{}' has no method '{}'", type->name, source.member));
+			if (!has_name)
+				fail(source, std::format("type '{}' has no method '{}'", type->name, source.member));
+			if (candidates.empty())
+				fail(source, static_call ? "instance method requires an object receiver" : "static method must be called on a class name");
+			auto selected = resolve_overload(source, source.member, candidates, arguments);
+			if (const auto *owner = dynamic_cast<const hir_class_decl *>(selected.function->parent))
+				check_member_access(source, *owner, selected.function->access, selected.function->name());
+			return selected;
 		}
 
 		hir_class_decl *object_class(const ast_node &source, const std::shared_ptr<hir_type> &type)
@@ -1453,7 +1589,7 @@ namespace
 		std::span<const source_module> _sources;
 		std::shared_ptr<hir_module> _module;
 		std::vector<definition> _definitions;
-		std::vector<std::map<std::string, hir_function *>> _functions;
+		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, hir_enum_decl *>> _enums;
 		std::vector<std::map<std::string, hir_class_decl *>> _classes;
 		std::vector<std::map<std::string, hir_interface_decl *>> _interfaces;
