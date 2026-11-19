@@ -343,6 +343,7 @@ namespace x
 	public:
 		interface_declaration(size_t line, size_t column) : declaration(x::astnode_t::interface_declaration, line, column) {}
 		std::string name;
+		std::vector<std::shared_ptr<x::type_node>> bases;
 		std::vector<std::shared_ptr<ast_node>> members;
 		void accept(ast_visitor &visitor) override;
 	};

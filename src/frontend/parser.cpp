@@ -1068,6 +1068,20 @@ std::shared_ptr<x::declaration> x::parser::parse_interface_declaration()
 
 	interface_node->name = prev().value();
 
+	if (match(x::operator_t::colon_))
+	{
+		do
+		{
+			auto base = parse_type_node();
+			if (!base)
+			{
+				error("expected base interface type in interface declaration");
+				return interface_node;
+			}
+			interface_node->bases.push_back(std::move(base));
+		} while (match(x::operator_t::comma_));
+	}
+
 	if (!match(x::operator_t::leftbrace_))
 	{
 		error("expected '{' after interface name");

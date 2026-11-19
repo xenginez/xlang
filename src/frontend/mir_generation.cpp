@@ -626,7 +626,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &contract : hir.interfaces)
 	{
 		auto type = result->find_type(contract->type->fullname);
-		for (const auto &signature : contract->methods)
+		for (const auto &signature : contract->declared_methods)
 			type->interface_methods.push_back(functions.at(signature.get()));
 	}
 

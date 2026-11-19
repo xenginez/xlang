@@ -233,6 +233,8 @@ void x::ast_visitor::visit(template_declaration &node)
 
 void x::ast_visitor::visit(interface_declaration &node)
 {
+	for (auto &base : node.bases)
+		base->accept(*this);
 	for (auto &member : node.members)
 	{
 		if (member)
@@ -1100,6 +1102,12 @@ void x::copy_visitor::visit(interface_declaration &node)
 {
 	auto _node = std::make_shared<interface_declaration>(node.line(), node.column());
 	_node->name = node.name;
+	_node->access_modifier = node.access_modifier;
+	for (auto &base : node.bases)
+	{
+		base->accept(*this);
+		_node->bases.push_back(std::dynamic_pointer_cast<x::type_node>(pop()));
+	}
 	for (auto &member : node.members)
 	{
 		if (member)

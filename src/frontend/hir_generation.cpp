@@ -43,7 +43,7 @@ namespace
 				for (const auto &node : sources[_source_index].program->nodes)
 					declare(*node, "");
 			}
-			for (const auto &definition : _interface_definitions)
+			for (auto &definition : _interface_definitions)
 				declare_interface_members(definition);
 			for (auto &definition : _class_definitions)
 				declare_members(definition);
@@ -97,6 +97,9 @@ namespace
 			hir_interface_decl *declaration;
 			std::size_t source_index;
 			std::string scope;
+			std::size_t depth = 0;
+			bool visiting = false;
+			bool complete = false;
 		};
 
 		struct binding
@@ -289,6 +292,7 @@ namespace
 				declaration->type->fullname = std::format("{}:{}", _source_index, name);
 				_interfaces[_source_index].emplace(name, declaration.get());
 				_interface_types.emplace(declaration->type.get(), declaration.get());
+				_interface_indices.emplace(declaration.get(), _interface_definitions.size());
 				_interface_definitions.push_back({contract, declaration.get(), _source_index, scope});
 				_module->add_type(declaration->type);
 				_module->interfaces.push_back(std::move(declaration));
@@ -466,21 +470,79 @@ namespace
 			return function;
 		}
 
-		void declare_interface_members(const interface_definition &definition)
+		static void include_interface(std::vector<std::shared_ptr<hir_type>> &interfaces,
+			const std::shared_ptr<hir_type> &contract)
 		{
+			if (std::find(interfaces.begin(), interfaces.end(), contract) == interfaces.end())
+				interfaces.push_back(contract);
+			for (const auto &ancestor : contract->interfaces)
+				if (std::find(interfaces.begin(), interfaces.end(), ancestor) == interfaces.end())
+					interfaces.push_back(ancestor);
+		}
+
+		void merge_interface_method(const ast_node &source, hir_interface_decl &contract,
+			const std::shared_ptr<hir_function> &signature)
+		{
+			const auto inherited = std::find_if(contract.methods.begin(), contract.methods.end(),
+				[&](const auto &other) { return other->name() == signature->name() && same_parameters(*other, *signature); });
+			if (inherited == contract.methods.end())
+				contract.methods.push_back(signature);
+			else if ((*inherited)->return_type != signature->return_type)
+				fail(source, std::format("conflicting return types for inherited interface method '{}.{}'",
+					contract.fullname(), signature->name()));
+			else if (signature->parent == &contract)
+				*inherited = signature;
+		}
+
+		void declare_interface_members(interface_definition &definition, std::size_t visiting_depth = 1)
+		{
+			if (definition.complete)
+				return;
 			_source_index = definition.source_index;
 			_namespace = definition.scope;
+			const auto &source = *definition.source;
 			auto &contract = *definition.declaration;
-			for (const auto &input : definition.source->members)
+			if (definition.visiting)
+				fail(source, "cyclic interface inheritance");
+			if (visiting_depth > max_inheritance_depth)
+				fail(source, "interface inheritance depth exceeded");
+			definition.visiting = true;
+			definition.depth = 1;
+
+			for (const auto &input : source.bases)
+			{
+				const auto base = type(*input, false);
+				if (base->kind != type_kind_t::interface_)
+					fail(*input, "an interface may only inherit other interfaces");
+				if (std::find(contract.base_interfaces.begin(), contract.base_interfaces.end(), base) != contract.base_interfaces.end())
+					fail(*input, "duplicate base interface");
+				const auto *base_contract = _interface_types.at(base.get());
+				auto &base_definition = _interface_definitions[_interface_indices.at(base_contract)];
+				declare_interface_members(base_definition, visiting_depth + 1);
+				_source_index = definition.source_index;
+				_namespace = definition.scope;
+				definition.depth = std::max(definition.depth, base_definition.depth + 1);
+				if (definition.depth > max_inheritance_depth)
+					fail(*input, "interface inheritance depth exceeded");
+				contract.base_interfaces.push_back(base);
+				include_interface(contract.type->interfaces, base);
+				for (const auto &signature : base_contract->methods)
+					merge_interface_method(*input, contract, signature);
+			}
+
+			for (const auto &input : source.members)
 			{
 				const auto &method = static_cast<const function_declaration &>(*input);
 				auto signature = declare_function(method, definition.scope,
 					contract.fullname() + "." + method.name, &contract);
-				if (std::any_of(contract.methods.begin(), contract.methods.end(),
+				if (std::any_of(contract.declared_methods.begin(), contract.declared_methods.end(),
 					[&](const auto &other) { return other->name() == method.name && same_parameters(*other, *signature); }))
 					fail(method, std::format("duplicate interface method signature '{}'", method.name));
-				contract.methods.push_back(std::move(signature));
+				merge_interface_method(method, contract, signature);
+				contract.declared_methods.push_back(std::move(signature));
 			}
+			definition.visiting = false;
+			definition.complete = true;
 		}
 
 		void declare_members(class_definition &definition, std::size_t visiting_depth = 1)
@@ -532,8 +594,7 @@ namespace
 				declared_interfaces.push_back(std::move(contract_type));
 			}
 			for (const auto &contract : declared_interfaces)
-				if (std::find(owner.interfaces.begin(), owner.interfaces.end(), contract) == owner.interfaces.end())
-					owner.interfaces.push_back(contract);
+				include_interface(owner.interfaces, contract);
 			owner.type->interfaces = owner.interfaces;
 
 			for (const auto &input : source.members)
@@ -594,7 +655,7 @@ namespace
 			{
 				const auto &contract = *_interface_types.at(contract_type.get());
 				hir_interface_binding binding{contract_type, {}};
-				for (const auto &signature : contract.methods)
+				for (const auto &signature : contract.declared_methods)
 				{
 					const auto implementation = std::find_if(owner.methods.begin(), owner.methods.end(),
 						[&](const auto &method) { return method->name() == signature->name() && same_parameters(*method, *signature); });
@@ -1598,6 +1659,7 @@ namespace
 		std::map<const hir_type *, hir_class_decl *> _class_types;
 		std::map<const hir_type *, hir_interface_decl *> _interface_types;
 		std::map<const hir_class_decl *, std::size_t> _class_indices;
+		std::map<const hir_interface_decl *, std::size_t> _interface_indices;
 		std::vector<std::set<std::string>> _io_aliases;
 		std::vector<std::map<std::string, binding>> _scopes;
 		hir_function *_function = nullptr;

@@ -46,6 +46,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `interface Measurable { func measure() -> int32; }` 声明公开的方法签名。`class Item : Base, Measurable, Printable` 可以同时继承一个基类并实现多个接口，也可以从接口直接开始。每个接口方法都需要签名匹配的 `public func`，可以由基类提供。接口可用作参数、返回值和字段，通过接口调用时会选择实际对象的实现。
 
+`interface Combined : Measurable, Printable` 可继承多个接口。子接口可隐式转换为任意祖先接口，实现子接口的类也必须实现所有继承的方法。菱形继承中相同的签名会合并，子接口可以原样重声明继承的签名。名称和参数相同但返回类型不同的继承签名会报错。
+
 `func static` 声明类方法，使用 `Factory.make(...)` 调用。静态方法遵守成员访问权限，可由派生类继承。`this` 和 `base` 需要实例接收者。
 
 `var const name = value;` 声明初始化后不能重新赋值的局部变量，仍可推断类型。若值是数组或对象，`const` 限定该变量本身，针对可变元素或成员的写入仍然有效。

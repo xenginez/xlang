@@ -352,7 +352,8 @@ namespace x
 
 		std::vector<std::shared_ptr<hir_type>> base_interfaces;
 		std::vector<std::shared_ptr<hir_type_ref>> template_params;
-		std::vector<std::shared_ptr<hir_function>> methods;
+		std::vector<std::shared_ptr<hir_function>> declared_methods;
+		std::vector<std::shared_ptr<hir_function>> methods; // Includes inherited signatures for member lookup.
 
 		hir_node *parent = nullptr;
 

@@ -857,3 +857,99 @@ expect_command(1 "" "duplicate function signature 'f'" "${XC}" duplicate_overloa
 
 file(WRITE "${work}/duplicate_ctor_overload.x" "class C { construct(x: int32) {} construct(y: int32) {} } func main() {}")
 expect_command(1 "" "duplicate constructor signature" "${XC}" duplicate_ctor_overload.x)
+
+file(WRITE "${work}/dependencies/inherited_contracts.x" [=[
+namespace shapes {
+	public interface Root {
+		func score(value: int32) -> int32;
+		func tag() -> int32;
+	}
+	public interface Parallel { func tag() -> int32; }
+}
+]=])
+file(WRITE "${work}/interface_inheritance.x" [=[
+import "./dependencies/inherited_contracts.x" as contracts;
+
+interface Joined : Left, Right { func score(value: int32) -> int32; }
+interface Left : contracts.shapes.Root { func score(value: bool) -> int32; }
+interface Right : contracts.shapes.Root, contracts.shapes.Parallel {
+	func score(value: string) -> int32;
+}
+interface Leaf : Joined {}
+
+abstract class Base : Leaf, contracts.shapes.Root {
+	public func abstract score(value: int32) -> int32;
+	public func score(value: bool) -> int32 { return value ? 4 : 0; }
+	public func score(value: string) -> int32 { return value == "ok" ? 8 : 0; }
+}
+class Item : Base {
+	public func override score(value: int32) -> int32 { return value * 3; }
+	public func tag() -> int32 { return 7; }
+}
+class RootOnly : contracts.shapes.Root {
+	public func score(value: int32) -> int32 { return value; }
+	public func tag() -> int32 { return 0; }
+}
+
+func select(view: contracts.shapes.Root) -> int32 { return 1; }
+func select(view: Leaf) -> int32 { return 2; }
+func read(view: contracts.shapes.Root) -> int32 { return view.score(10); }
+func main() -> int32 {
+	var leaf: Leaf = Item();
+	var root: contracts.shapes.Root = leaf;
+	var right: Right = leaf;
+	var parallel: contracts.shapes.Parallel = leaf;
+	var root_only: contracts.shapes.Root = RootOnly();
+	if (leaf.score(10) != 30 || read(root) != 30 || read(leaf) != 30 ||
+		leaf.tag() != 7 || right.tag() != 7 || parallel.tag() != 7 ||
+		select(leaf) != 2 || select(root) != 1 ||
+		!(root is Joined) || !(leaf is contracts.shapes.Root) ||
+		root_only is Leaf || (root_only as Leaf) != null) {
+		return 99;
+	}
+	var downcast = root as Leaf;
+	var other_root = cast<contracts.shapes.Root>(downcast);
+	return other_root.score(10) + downcast.score(true) + downcast.score("ok");
+}
+]=])
+expect_command(0 "" "^$" "${XC}" interface_inheritance.x)
+expect_command(42 "" "^$" "${X}" run interface_inheritance.xmod)
+
+file(WRITE "${work}/cyclic_interfaces.x" "interface A : B {} interface B : A {} func main() {}")
+expect_command(1 "" "cyclic interface inheritance" "${XC}" cyclic_interfaces.x)
+
+file(WRITE "${work}/noninterface_base.x" "class A {} interface B : A {} func main() {}")
+expect_command(1 "" "an interface may only inherit other interfaces" "${XC}" noninterface_base.x)
+
+file(WRITE "${work}/duplicate_base_interface.x" "interface A {} interface B : A, A {} func main() {}")
+expect_command(1 "" "duplicate base interface" "${XC}" duplicate_base_interface.x)
+
+file(WRITE "${work}/inherited_contract_conflict.x" [=[
+interface A { func run(value: int32) -> int32; }
+interface B { func run(value: int32) -> bool; }
+interface C : A, B {}
+func main() {}
+]=])
+expect_command(1 "" "conflicting return types for inherited interface method 'C.run'" "${XC}" inherited_contract_conflict.x)
+
+file(WRITE "${work}/redeclared_contract_conflict.x" [=[
+interface A { func run() -> int32; }
+interface B : A { func run() -> bool; }
+func main() {}
+]=])
+expect_command(1 "" "conflicting return types for inherited interface method 'B.run'" "${XC}" redeclared_contract_conflict.x)
+
+file(WRITE "${work}/missing_inherited_interface_method.x" [=[
+interface A { func run(value: int32); }
+interface B : A { func run(value: bool); }
+class C : B { public func run(value: bool) {} }
+func main() {}
+]=])
+expect_command(1 "" "must implement public method 'A.run'" "${XC}" missing_inherited_interface_method.x)
+
+file(WRITE "${work}/implicit_interface_downcast.x" [=[
+interface A {}
+interface B : A {}
+func main() { var parent: A = null; var child: B = parent; }
+]=])
+expect_command(1 "" "expected B, got A" "${XC}" implicit_interface_downcast.x)
