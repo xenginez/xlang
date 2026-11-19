@@ -995,6 +995,8 @@ void x::copy_visitor::visit(variable_declaration &node)
 {
 	auto _node = std::make_shared<variable_declaration>(node.line(), node.column());
 	_node->name = node.name;
+	_node->access_modifier = node.access_modifier;
+	_node->is_const = node.is_const;
 	if (node.type)
 	{
 		node.type->accept(*this);
@@ -1012,6 +1014,9 @@ void x::copy_visitor::visit(function_declaration &node)
 {
 	auto _node = std::make_shared<function_declaration>(node.line(), node.column());
 	_node->name = node.name;
+	_node->access_modifier = node.access_modifier;
+	_node->is_constructor = node.is_constructor;
+	_node->qualifiers = node.qualifiers;
 	if (node.return_type)
 	{
 		node.return_type->accept(*this);

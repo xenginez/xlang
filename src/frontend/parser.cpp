@@ -567,6 +567,8 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration()
 {
 	const nesting_guard nesting(*this);
 	auto attributes = parse_attributes();
+	const bool explicit_access = check(x::keyword_t::public_) || check(x::keyword_t::private_) ||
+		check(x::keyword_t::protected_);
 	auto access_modifier = parse_access_modifier();
 
 	std::shared_ptr<x::declaration> declaration;
@@ -586,6 +588,12 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration()
 	else if (check(x::keyword_t::func_))
 	{
 		declaration = parse_function_declaration();
+	}
+	else if (peek().is_identifier() && peek().value() == "construct")
+	{
+		declaration = parse_function_declaration(true);
+		if (!explicit_access)
+			access_modifier = access_modifier_t::public_;
 	}
 	else if (check(x::keyword_t::operator_))
 	{
@@ -753,6 +761,7 @@ std::shared_ptr<x::declaration> x::parser::parse_variable_declaration()
 	}
 
 	auto variable_node = std::make_shared<x::variable_declaration>(prev().line(), prev().column());
+	variable_node->is_const = match(x::keyword_t::const_);
 
 	if (!match(x::token_t::identifier))
 	{
@@ -793,22 +802,40 @@ std::shared_ptr<x::declaration> x::parser::parse_variable_declaration()
 	return variable_node;
 }
 
-std::shared_ptr<x::declaration> x::parser::parse_function_declaration()
+std::shared_ptr<x::declaration> x::parser::parse_function_declaration(bool constructor)
 {
-	if (!match(x::keyword_t::func_))
-	{
-		return nullptr;
-	}
+	get();
 
 	auto function_node = std::make_shared<x::function_declaration>(prev().line(), prev().column());
-
-	if (!match(x::token_t::identifier))
+	function_node->is_constructor = constructor;
+	if (constructor)
+		function_node->name = "construct";
+	else
 	{
-		error("expected identifier after 'func'");
-		return function_node;
+		for (;;)
+		{
+			x::qualified_t qualifier;
+			if (match(x::keyword_t::virtual_)) qualifier = x::qualified_t::virtual_;
+			else if (match(x::keyword_t::override_)) qualifier = x::qualified_t::override_;
+			else if (match(x::keyword_t::static_)) qualifier = x::qualified_t::static_;
+			else if (match(x::keyword_t::const_)) qualifier = x::qualified_t::const_;
+			else if (match(x::keyword_t::final_)) qualifier = x::qualified_t::final_;
+			else if (match(x::keyword_t::async_)) qualifier = x::qualified_t::async_;
+			else break;
+			if (function_node->qualifiers & qualifier)
+			{
+				error("duplicate function modifier");
+				return function_node;
+			}
+			function_node->qualifiers = function_node->qualifiers | qualifier;
+		}
+		if (!match(x::token_t::identifier))
+		{
+			error("expected identifier after 'func'");
+			return function_node;
+		}
+		function_node->name = prev().value();
 	}
-
-	function_node->name = prev().value();
 
 	if (!match(x::operator_t::leftparent_))
 	{
@@ -820,6 +847,8 @@ std::shared_ptr<x::declaration> x::parser::parse_function_declaration()
 
 	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
 	{
+		if (constructor)
+			error("constructors do not declare a return type");
 		auto return_type = parse_type_node();
 		if (!return_type)
 		{

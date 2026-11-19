@@ -988,7 +988,7 @@ std::shared_ptr<x::mir_instruction> x::mir_builder::create_ldfield(std::shared_p
 	auto obj_type = object->type();
 	if (obj_type && field_index < obj_type->fields.size())
 	{
-		create_result(inst, obj_type->fields[field_index].second);
+		create_result(inst, obj_type->fields[field_index].type.lock());
 	}
 	return insert_instruction(inst);
 }

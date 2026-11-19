@@ -293,6 +293,7 @@ namespace x
 	public:
 		variable_declaration(size_t line, size_t column) : declaration(x::astnode_t::variable_declaration, line, column) {}
 		std::string name;
+		bool is_const = false;
 		std::shared_ptr<x::type_node> type;
 		std::shared_ptr<x::expression> initializer;
 		void accept(ast_visitor &visitor) override;
@@ -303,6 +304,8 @@ namespace x
 	public:
 		function_declaration(size_t line, size_t column) : declaration(x::astnode_t::function_declaration, line, column) {}
 		std::string name;
+		bool is_constructor = false;
+		qualified_t qualifiers = qualified_t::none_;
 		std::shared_ptr<x::type_node> return_type;
 		std::vector<std::shared_ptr<x::parameter_node>> parameters;
 		std::shared_ptr<x::ast_node> body;

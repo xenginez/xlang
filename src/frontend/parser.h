@@ -48,7 +48,7 @@ namespace x
 		std::shared_ptr<x::declaration> parse_enum_declaration();
 		std::shared_ptr<x::declaration> parse_class_declaration();
 		std::shared_ptr<x::declaration> parse_variable_declaration();
-		std::shared_ptr<x::declaration> parse_function_declaration();
+		std::shared_ptr<x::declaration> parse_function_declaration(bool constructor = false);
 		std::shared_ptr<x::declaration> parse_operator_declaration();
 		std::shared_ptr<x::declaration> parse_template_declaration();
 		std::shared_ptr<x::declaration> parse_interface_declaration();

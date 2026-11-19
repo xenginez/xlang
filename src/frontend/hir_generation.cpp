@@ -20,19 +20,21 @@ namespace
 	public:
 		explicit hir_lowering(std::span<const source_module> sources)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _enums(sources.size()), _io_aliases(sources.size())
+			  _functions(sources.size()), _enums(sources.size()), _classes(sources.size()), _io_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
 			{
 				for (const auto &node : sources[_source_index].program->nodes)
-					declare_enums(*node, "");
+					declare_types(*node, "");
 			}
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
 			{
 				for (const auto &node : sources[_source_index].program->nodes)
 					declare(*node, "");
 			}
+			for (auto &definition : _class_definitions)
+				declare_members(definition);
 			_source_index = 0;
 			_module->entry = select_entry();
 
@@ -42,10 +44,19 @@ namespace
 				_function = definition.function;
 				_namespace = definition.scope;
 				_scopes.emplace_back();
+				std::shared_ptr<hir_block_stmt> initializers;
+				if (_function->is_constructor)
+					initializers = initialize_fields(*definition.class_source);
 				for (const auto &parameter : _function->parameters)
 					_scopes.back().emplace(parameter->name, binding{parameter.get(), parameter->type});
 				const auto &body = static_cast<const block_statement &>(*definition.source->body);
 				_function->body = block(body);
+				if (initializers)
+				{
+					for (auto &statement : _function->body->statements)
+						initializers->statements.push_back(std::move(statement));
+					_function->body = std::move(initializers);
+				}
 				_scopes.pop_back();
 			}
 		}
@@ -59,6 +70,16 @@ namespace
 			hir_function *function;
 			std::size_t source_index;
 			std::string scope;
+			const class_declaration *class_source = nullptr;
+		};
+
+		struct class_definition
+		{
+			const class_declaration *source;
+			hir_class_decl *declaration;
+			std::size_t source_index;
+			std::string scope;
+			std::shared_ptr<function_declaration> default_constructor;
 		};
 
 		struct binding
@@ -123,9 +144,11 @@ namespace
 					return _module->type_int32;
 				if (const auto *enumeration = find_declaration(node, name, _enums, "enum"))
 					return enumeration->type;
+				if (const auto *object = find_declaration(node, name, _classes, "class"))
+					return object->type;
 				fail(node, std::format("unknown type '{}'", name));
 			}
-			fail(node, "supported types are int32, bool, string, their array types, enum types and void");
+			fail(node, "unsupported type");
 		}
 
 		std::shared_ptr<hir_type> array_type_for(const ast_node &source, const std::shared_ptr<hir_type> &element)
@@ -212,12 +235,32 @@ namespace
 			fail(source, "enum value requires an integer constant expression");
 		}
 
-		void declare_enums(const ast_node &node, const std::string &scope)
+		void declare_types(const ast_node &node, const std::string &scope)
 		{
 			if (const auto *ns = dynamic_cast<const namespace_declaration *>(&node))
 			{
 				for (const auto &member : ns->members)
-					declare_enums(*member, scope + ns->name + ".");
+					declare_types(*member, scope + ns->name + ".");
+				return;
+			}
+			if (const auto *object = dynamic_cast<const class_declaration *>(&node))
+			{
+				const auto name = scope + object->name;
+				if (object->name == "int" || _classes[_source_index].contains(name) || _enums[_source_index].contains(name))
+					fail(node, std::format("duplicate type '{}'", name));
+				if (!object->attributes.empty())
+					fail(node, "class attributes are not supported");
+				auto declaration = std::make_shared<hir_class_decl>(object->name);
+				declaration->set_fullname(name);
+				declaration->set_location(node.line(), node.column());
+				declaration->access = object->access_modifier;
+				declaration->type = std::make_shared<hir_type>(name, type_kind_t::class_);
+				declaration->type->fullname = std::format("{}:{}", _source_index, name);
+				_classes[_source_index].emplace(name, declaration.get());
+				_class_types.emplace(declaration->type.get(), declaration.get());
+				_class_definitions.push_back({object, declaration.get(), _source_index, scope, {}});
+				_module->add_type(declaration->type);
+				_module->classes.push_back(std::move(declaration));
 				return;
 			}
 			const auto *source = dynamic_cast<const enum_declaration *>(&node);
@@ -228,7 +271,7 @@ namespace
 			if (source->name == "int")
 				fail(node, "enum names cannot use the built-in type alias 'int'");
 			const auto name = scope + source->name;
-			if (_enums[_source_index].contains(name))
+			if (_enums[_source_index].contains(name) || _classes[_source_index].contains(name))
 				fail(node, std::format("duplicate enum '{}'", name));
 			if (source->values.empty())
 				fail(node, "enum requires at least one member");
@@ -271,42 +314,112 @@ namespace
 				return;
 			}
 
-			if (node.ast_type() == astnode_t::enum_declaration)
+			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration)
 				return;
 			const auto *source = dynamic_cast<const function_declaration *>(&node);
 			if (!source)
-				fail(node, "only functions, enums, namespaces and imports are supported at module scope");
-			if (!source->body || source->body->ast_type() != astnode_t::block_statement)
-				fail(node, "function declarations must have a body");
-			if (!source->attributes.empty())
-				fail(node, "function attributes are not supported");
+				fail(node, "only functions, classes, enums, namespaces and imports are supported at module scope");
+			if (source->is_constructor)
+				fail(node, "'construct' is only allowed inside a class");
 
 			const auto fullname = scope + source->name;
 			if (_functions[_source_index].contains(fullname))
 				fail(node, std::format("duplicate function '{}'", fullname));
+			_functions[_source_index].emplace(fullname, declare_function(*source, scope, fullname).get());
+		}
 
-			auto function = std::make_shared<hir_function>(source->name);
+		std::shared_ptr<hir_function> declare_function(const function_declaration &source, const std::string &scope,
+			const std::string &fullname, hir_class_decl *owner = nullptr, const class_declaration *class_source = nullptr)
+		{
+			if (!source.body || source.body->ast_type() != astnode_t::block_statement)
+				fail(source, "function declarations must have a body");
+			if (!source.attributes.empty())
+				fail(source, "function attributes are not supported");
+			if (source.qualifiers != qualified_t::none_)
+				fail(source, "this function modifier is not supported");
+			auto function = std::make_shared<hir_function>(source.name);
 			function->source_path = _sources[_source_index].program->path();
 			function->set_fullname(_source_index == 0 ? fullname : function->source_path + ":" + fullname);
-			function->set_location(node.line(), node.column());
-			function->access = source->access_modifier;
+			function->set_location(source.line(), source.column());
+			function->access = source.access_modifier;
+			function->is_constructor = source.is_constructor;
+			if (owner)
+			{
+				function->parent = owner;
+				function->receiver = at<hir_parameter>(source);
+				function->receiver->name = "this";
+				function->receiver->type = owner->type;
+			}
 			_namespace = scope;
-			function->return_type = type(*source->return_type, true);
+			function->return_type = type(*source.return_type, true);
 
 			std::set<std::string> names;
-			for (const auto &input : source->parameters)
+			for (const auto &input : source.parameters)
 			{
 				if (!names.insert(input->name).second)
 					fail(*input, std::format("duplicate parameter '{}'", input->name));
 				auto parameter = at<hir_parameter>(*input);
 				parameter->name = input->name;
 				parameter->type = type(*input->type, false);
-				parameter->index = static_cast<std::uint32_t>(function->parameters.size());
+				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (owner ? 1 : 0);
 				function->parameters.push_back(std::move(parameter));
 			}
-			_definitions.push_back({source, function.get(), _source_index, scope});
-			_functions[_source_index].emplace(fullname, function.get());
-			_module->add_function(std::move(function));
+			_definitions.push_back({&source, function.get(), _source_index, scope, class_source});
+			_module->add_function(function);
+			return function;
+		}
+
+		void declare_members(class_definition &definition)
+		{
+			_source_index = definition.source_index;
+			_namespace = definition.scope;
+			const auto &source = *definition.source;
+			auto &owner = *definition.declaration;
+			if (source.base_class || !source.interfaces.empty())
+				fail(source, "base classes and interfaces are not supported yet");
+
+			std::set<std::string> members;
+			for (const auto &input : source.members)
+			{
+				if (const auto *field = dynamic_cast<const variable_declaration *>(input.get()))
+				{
+					if (!field->type || !field->attributes.empty())
+						fail(*field, "fields require an explicit type and no attributes");
+					if (field->is_const && !field->initializer)
+						fail(*field, "a const field requires an initializer");
+					if (!members.insert(field->name).second)
+						fail(*field, std::format("duplicate class member '{}'", field->name));
+					auto declaration = at<hir_local_stmt>(*field);
+					declaration->name = field->name;
+					declaration->access = field->access_modifier;
+					declaration->qualified = field->is_const ? qualified_t::const_ : qualified_t::none_;
+					declaration->type = type(*field->type, false);
+					owner.fields.push_back(std::move(declaration));
+				}
+				else if (const auto *method = dynamic_cast<const function_declaration *>(input.get()))
+				{
+					if (!members.insert(method->name).second)
+						fail(*method, std::format("duplicate class member '{}'", method->name));
+					auto lowered = declare_function(*method, definition.scope, owner.fullname() + "." + method->name, &owner, &source);
+					if (method->is_constructor)
+						owner.constructor = lowered.get();
+					else
+						owner.methods.push_back(std::move(lowered));
+				}
+				else
+					fail(*input, "class members must be fields, methods or one constructor");
+			}
+			if (!owner.constructor)
+			{
+				auto ctor = std::make_shared<function_declaration>(source.line(), source.column());
+				ctor->name = "construct";
+				ctor->is_constructor = true;
+				ctor->access_modifier = access_modifier_t::public_;
+				ctor->return_type = std::make_shared<base_type>(basetype_t::void_, source.line(), source.column());
+				ctor->body = std::make_shared<block_statement>(source.line(), source.column());
+				definition.default_constructor = ctor;
+				owner.constructor = declare_function(*ctor, definition.scope, owner.fullname() + ".<construct>", &owner, &source).get();
+			}
 		}
 
 		hir_function *select_entry() const
@@ -316,7 +429,7 @@ namespace
 			const auto top = root.find("main");
 			for (const auto &candidate : _definitions)
 			{
-				if (candidate.source_index != 0 || candidate.function->name() != "main")
+				if (candidate.source_index != 0 || candidate.function->parent || candidate.function->name() != "main")
 					continue;
 				if (top != root.end() && candidate.function != top->second)
 					continue;
@@ -377,17 +490,78 @@ namespace
 			return target->second;
 		}
 
-		std::string qualified_name(const ast_node &node, std::string_view expected)
+		std::string qualified_name(const ast_node &node)
 		{
 			if (const auto *name = dynamic_cast<const identifier_expression *>(&node))
-			{
-				if (lookup(name->name))
-					fail(node, std::format("'{}' is a local value; expected {}", name->name, expected));
-				return name->name;
-			}
+				return lookup(name->name) ? std::string{} : name->name;
 			if (const auto *member = dynamic_cast<const member_expression *>(&node))
-				return qualified_name(*member->object, expected) + "." + member->member;
-			fail(node, std::format("expected {}", expected));
+			{
+				auto owner = qualified_name(*member->object);
+				if (!owner.empty())
+					return owner + "." + member->member;
+			}
+			return {};
+		}
+
+		hir_class_decl *current_class() const
+		{
+			return dynamic_cast<hir_class_decl *>(_function->parent);
+		}
+
+		void check_member_access(const ast_node &node, const hir_class_decl &owner, access_modifier_t access, std::string_view name)
+		{
+			if (access != access_modifier_t::public_ && current_class() != &owner)
+				fail(node, std::format("member '{}.{}' is not accessible here", owner.fullname(), name));
+		}
+
+		std::shared_ptr<hir_this_expr> receiver(const ast_node &source)
+		{
+			if (!_function->receiver)
+				fail(source, "'this' requires an instance method or constructor");
+			auto node = at<hir_this_expr>(source);
+			node->result_type = _function->receiver->type;
+			node->resolved_class = _function->parent;
+			return node;
+		}
+
+		std::shared_ptr<hir_member_expr> field_reference(const ast_node &source,
+			std::shared_ptr<hir_expression> object, const hir_class_decl &owner, std::size_t index)
+		{
+			const auto &field = owner.fields[index];
+			check_member_access(source, owner, field->access, field->name);
+			auto node = at<hir_member_expr>(source);
+			node->object = std::move(object);
+			node->member_name = field->name;
+			node->resolved_member = field.get();
+			node->field_index = static_cast<std::uint32_t>(index);
+			node->result_type = field->type;
+			node->is_lvalue = !(field->qualified & qualified_t::const_);
+			return node;
+		}
+
+		std::shared_ptr<hir_block_stmt> initialize_fields(const class_declaration &source)
+		{
+			auto body = at<hir_block_stmt>(source);
+			std::size_t index = 0;
+			for (const auto &member : source.members)
+			{
+				const auto *field = dynamic_cast<const variable_declaration *>(member.get());
+				if (!field)
+					continue;
+				if (field->initializer)
+				{
+					auto assign = at<hir_assign_expr>(*field);
+					assign->target = field_reference(*field, receiver(*field), *current_class(), index);
+					assign->result_type = assign->target->result_type;
+					assign->value = expression(*field->initializer, assign->result_type);
+					require_type(*field->initializer, assign->value->result_type, assign->result_type);
+					auto statement = at<hir_expr_stmt>(*field);
+					statement->expression = std::move(assign);
+					body->statements.push_back(std::move(statement));
+				}
+				++index;
+			}
+			return body;
 		}
 
 		std::shared_ptr<hir_block_stmt> block(const block_statement &source)
@@ -610,18 +784,46 @@ namespace
 			return result;
 		}
 
+		void check_argument_count(const ast_node &source, std::string_view name, std::size_t actual, std::size_t expected)
+		{
+			if (actual != expected)
+				fail(source, std::format("'{}' expects {} argument(s), got {}", name, expected, actual));
+		}
+
+		std::shared_ptr<hir_new_expr> construct(const ast_node &source, hir_class_decl &owner,
+			const std::vector<std::shared_ptr<x::expression>> &arguments)
+		{
+			const auto &ctor = *owner.constructor;
+			check_member_access(source, owner, ctor.access, "construct");
+			check_argument_count(source, owner.fullname(), arguments.size(), ctor.parameters.size());
+			auto node = at<hir_new_expr>(source);
+			node->target_type = owner.type;
+			node->result_type = owner.type;
+			node->constructor = owner.constructor;
+			for (std::size_t i = 0; i < arguments.size(); ++i)
+			{
+				const auto &expected = ctor.parameters[i]->type;
+				auto argument = expression(*arguments[i], expected);
+				require_type(*arguments[i], argument->result_type, expected);
+				node->arguments.push_back(std::move(argument));
+			}
+			return node;
+		}
+
 		std::shared_ptr<hir_expression> lower_call(const call_expression &input)
 		{
-			auto name = qualified_name(*input.callee, "a function name");
+			auto name = qualified_name(*input.callee);
 			auto node = at<hir_call_expr>(input);
-			node->resolved_function = find_declaration(input, name, _functions, "function");
-			std::size_t parameter_count;
-			if (node->resolved_function)
+			if (!name.empty())
 			{
-				parameter_count = node->resolved_function->parameters.size();
-				node->result_type = node->resolved_function->return_type;
+				node->resolved_function = find_declaration(input, name, _functions, "function");
+				if (!node->resolved_function)
+				{
+					if (auto *object = find_declaration(input, name, _classes, "class"))
+						return construct(input, *object, input.arguments);
+				}
 			}
-			else if (name == array_length_name)
+			if (!node->resolved_function && name == array_length_name)
 			{
 				if (input.arguments.size() != 1)
 					fail(input, "len expects exactly one array argument");
@@ -635,8 +837,14 @@ namespace
 				node->arguments.push_back(std::move(argument));
 				return node;
 			}
-			else if (const auto dot = name.find('.'); dot != std::string::npos
-				&& name.substr(dot + 1) == "println" && _io_aliases[_source_index].contains(name.substr(0, dot)))
+			std::size_t parameter_count;
+			if (node->resolved_function)
+			{
+				parameter_count = node->resolved_function->parameters.size();
+				node->result_type = node->resolved_function->return_type;
+			}
+			else if (const auto dot = name.find('.'); dot != std::string::npos &&
+				name.substr(dot + 1) == "println" && _io_aliases[_source_index].contains(name.substr(0, dot)))
 			{
 				auto callee = at<hir_identifier_expr>(*input.callee);
 				callee->fullname = println_name;
@@ -644,13 +852,30 @@ namespace
 				node->result_type = _module->type_void;
 				parameter_count = 1;
 			}
+			else if (const auto *member = dynamic_cast<const member_expression *>(input.callee.get()))
+			{
+				node->receiver = expression(*member->object);
+				const auto *owner = object_class(*member->object, node->receiver->result_type);
+				for (const auto &method : owner->methods)
+				{
+					if (method->name() != member->member)
+						continue;
+					check_member_access(*member, *owner, method->access, method->name());
+					node->resolved_function = method.get();
+					break;
+				}
+				if (!node->resolved_function)
+					fail(*member, std::format("class '{}' has no method '{}'", owner->fullname(), member->member));
+				name = member->member;
+				parameter_count = node->resolved_function->parameters.size();
+				node->result_type = node->resolved_function->return_type;
+			}
 			else
 			{
-				fail(input, std::format("unknown function '{}'", name));
+				fail(input, name.empty() ? "expression cannot be called" : std::format("unknown function '{}'", name));
 			}
 
-			if (input.arguments.size() != parameter_count)
-				fail(input, std::format("'{}' expects {} argument(s), got {}", name, parameter_count, input.arguments.size()));
+			check_argument_count(input, name, input.arguments.size(), parameter_count);
 			for (std::size_t i = 0; i < parameter_count; ++i)
 			{
 				const auto &expected = node->resolved_function
@@ -660,6 +885,14 @@ namespace
 				node->arguments.push_back(std::move(argument));
 			}
 			return node;
+		}
+
+		hir_class_decl *object_class(const ast_node &source, const std::shared_ptr<hir_type> &type)
+		{
+			const auto owner = _class_types.find(type.get());
+			if (owner == _class_types.end())
+				fail(source, "instance members require a class value");
+			return owner->second;
 		}
 
 		std::shared_ptr<hir_expression> array_literal(const array_expression &input, const std::shared_ptr<hir_type> &expected)
@@ -723,16 +956,32 @@ namespace
 			case astnode_t::member_expression:
 			{
 				const auto &input = static_cast<const member_expression &>(source);
-				const auto name = qualified_name(*input.object, "an enum type name");
-				const auto *enumeration = find_declaration(input, name, _enums, "enum");
-				if (!enumeration)
-					fail(input, std::format("unknown enum '{}'", name));
-				const auto member = enumeration->values.find(input.member);
-				if (member == enumeration->values.end())
-					fail(input, std::format("enum '{}' has no member '{}'", name, input.member));
-				auto node = at<hir_literal_expr>(input);
-				node->value = std::int64_t{member->second};
-				node->result_type = enumeration->type;
+				const auto name = qualified_name(*input.object);
+				if (const auto *enumeration = find_declaration(input, name, _enums, "enum"))
+				{
+					const auto member = enumeration->values.find(input.member);
+					if (member == enumeration->values.end())
+						fail(input, std::format("enum '{}' has no member '{}'", name, input.member));
+					auto node = at<hir_literal_expr>(input);
+					node->value = std::int64_t{member->second};
+					node->result_type = enumeration->type;
+					return node;
+				}
+				auto object = expression(*input.object);
+				const auto *owner = object_class(*input.object, object->result_type);
+				for (std::size_t i = 0; i < owner->fields.size(); ++i)
+					if (owner->fields[i]->name == input.member)
+						return field_reference(input, std::move(object), *owner, i);
+				fail(input, std::format("class '{}' has no field '{}'", owner->fullname(), input.member));
+			}
+			case astnode_t::this_expression:
+				return receiver(source);
+			case astnode_t::null_expression:
+			{
+				if (!expected || expected->kind != type_kind_t::class_)
+					fail(source, "'null' requires an expected class type");
+				auto node = at<hir_null_expr>(source);
+				node->result_type = expected;
 				return node;
 			}
 			case astnode_t::cast_expression:
@@ -767,6 +1016,8 @@ namespace
 				const auto &input = static_cast<const new_expression &>(source);
 				auto node = at<hir_new_expr>(input);
 				node->target_type = type(*input.type, false);
+				if (node->target_type->kind == type_kind_t::class_)
+					return construct(input, *object_class(input, node->target_type), input.arguments);
 				if (node->target_type->kind != type_kind_t::array_ || input.arguments.size() != 1)
 					fail(input, "allocate an array with new T[](length)");
 				node->is_array = true;
@@ -787,7 +1038,7 @@ namespace
 				node->value = expression(*input.value, node->target->result_type);
 				node->op = input.op;
 				if (!node->target->is_lvalue)
-					fail(source, "assignment target must be a variable, parameter or array element");
+					fail(source, "assignment target must be a mutable variable, field or array element");
 				node->result_type = node->target->result_type;
 				require_type(source, node->value->result_type, node->result_type);
 				switch (input.op)
@@ -835,7 +1086,7 @@ namespace
 			case operator_t::not_: node->result_type = _module->type_bool; break;
 			case operator_t::inc_: case operator_t::dec_:
 				if (!node->operand->is_lvalue)
-					fail(input, "increment or decrement requires a variable, parameter or array element");
+					fail(input, "increment or decrement requires a mutable variable, field or array element");
 				[[fallthrough]];
 			case operator_t::add_: case operator_t::sub_:
 				node->result_type = _module->type_int32;
@@ -850,8 +1101,16 @@ namespace
 		std::shared_ptr<hir_expression> lower_binary(const binary_expression &input)
 		{
 			auto node = at<hir_binary_expr>(input);
-			node->left = expression(*input.left);
-			node->right = expression(*input.right);
+			if (input.left->ast_type() == astnode_t::null_expression)
+			{
+				node->right = expression(*input.right);
+				node->left = expression(*input.left, node->right->result_type);
+			}
+			else
+			{
+				node->left = expression(*input.left);
+				node->right = expression(*input.right, node->left->result_type);
+			}
 			node->op = input.op;
 			auto type = node->left->result_type;
 			require_type(input, node->right->result_type, type);
@@ -885,6 +1144,9 @@ namespace
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, hir_function *>> _functions;
 		std::vector<std::map<std::string, hir_enum_decl *>> _enums;
+		std::vector<std::map<std::string, hir_class_decl *>> _classes;
+		std::vector<class_definition> _class_definitions;
+		std::map<const hir_type *, hir_class_decl *> _class_types;
 		std::vector<std::set<std::string>> _io_aliases;
 		std::vector<std::map<std::string, binding>> _scopes;
 		hir_function *_function = nullptr;

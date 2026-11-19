@@ -202,11 +202,13 @@ namespace x
 		bool is_static = false;
 		bool is_async = false;
 		bool is_operator = false;
+		bool is_constructor = false;
 		x::access_modifier_t access = x::access_modifier_t::public_;
 		x::qualified_t qualified = x::qualified_t::none_;
 		x::operator_t operator_kind = x::operator_t::add_;
 
 		std::shared_ptr<hir_type> return_type;
+		std::shared_ptr<hir_parameter> receiver;
 		std::vector<std::shared_ptr<hir_parameter>> parameters;
 		std::shared_ptr<hir_block_stmt> body;
 		std::string source_path;
@@ -273,6 +275,8 @@ namespace x
 		bool is_final = false;
 		bool is_abstract = false;
 		x::access_modifier_t access = x::access_modifier_t::public_;
+		std::shared_ptr<hir_type> type;
+		hir_function *constructor = nullptr;
 
 		std::shared_ptr<hir_type> base_class;
 		std::vector<std::shared_ptr<hir_type>> interfaces;
@@ -791,6 +795,7 @@ namespace x
 
 	public:
 		std::shared_ptr<hir_expression> callee;
+		std::shared_ptr<hir_expression> receiver;
 		std::vector<std::shared_ptr<hir_expression>> arguments;
 		std::vector<std::shared_ptr<hir_type>> template_args;
 		hir_function *resolved_function = nullptr;
@@ -807,6 +812,7 @@ namespace x
 		std::shared_ptr<hir_expression> object;
 		std::string member_name;
 		hir_node *resolved_member = nullptr;
+		std::uint32_t field_index = 0;
 	};
 
 	// HIR index expression
@@ -882,6 +888,7 @@ namespace x
 		std::shared_ptr<hir_object_expr> initializer;
 		bool is_array = false;
 		std::shared_ptr<hir_expression> array_size;
+		hir_function *constructor = nullptr;
 	};
 
 	// HIR this expression

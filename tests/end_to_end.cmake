@@ -451,3 +451,56 @@ expect_command(1 "" "'continue' requires a loop" "${XC}" switch_continue.x)
 
 file(WRITE "${work}/switch_return.x" "func main() -> int32 { switch (0) { case 0: return 1; } }")
 expect_command(1 "" "may finish without returning int32" "${XC}" switch_return.x)
+
+file(WRITE "${work}/dependencies/objects.x" [=[
+namespace model {
+	public class Counter {
+		var value: int32;
+		public var const offset: int32 = 2;
+		public var next: Counter;
+		construct(value: int32) { this.value = value; }
+		public func add(amount: int32) { this.value += amount; }
+		public func total() -> int32 { return this.value + this.offset; }
+		public func self() -> Counter { return this; }
+	}
+
+	public class Settings {
+		public var enabled: bool;
+		public var name: string = "default";
+	}
+}
+]=])
+file(WRITE "${work}/classes.x" [=[
+import "./dependencies/objects.x" as objects;
+
+func adjust(counter: objects.model.Counter) -> objects.model.Counter {
+	counter.add(4);
+	return counter.self();
+}
+
+func main() -> int32 {
+	var settings = new objects.model.Settings();
+	var counter = objects.model.Counter(35);
+	var alias = adjust(counter);
+	if (settings.enabled || settings.name != "default" || null != counter.next || alias != counter) {
+		return 99;
+	}
+	counter.next = alias;
+	return counter.next.total() + counter.offset - 1;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" classes.x)
+expect_command(42 "" "^$" "${X}" run classes.xmod)
+
+file(WRITE "${work}/class_private_field.x" "class C { var item: int32; } func main() { var c = C(); c.item = 1; }")
+expect_command(1 "" "member 'C.item' is not accessible" "${XC}" class_private_field.x)
+
+file(WRITE "${work}/class_private_constructor.x" "class C { private construct() {} } func main() { var c = new C(); }")
+expect_command(1 "" "member 'C.construct' is not accessible" "${XC}" class_private_constructor.x)
+
+file(WRITE "${work}/class_const_field.x" "class C { public var const item: int32 = 2; } func main() { var c = C(); c.item++; }")
+expect_command(1 "" "requires a mutable variable, field or array element" "${XC}" class_const_field.x)
+
+file(WRITE "${work}/class_null_method.x" "class C { public func test() -> bool { return true; } } func main() { var c: C = null; c.test(); }")
+expect_command(0 "" "^$" "${XC}" class_null_method.x)
+expect_command(1 "" "method call requires a non-null object" "${X}" run class_null_method.xmod)

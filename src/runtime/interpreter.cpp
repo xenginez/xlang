@@ -14,20 +14,29 @@ namespace
 	using namespace x;
 	using opcode = bytecode_t;
 	struct array_storage;
+	struct object_storage;
 	using array_ref = std::shared_ptr<array_storage>;
+	using object_ref = object_storage *;
 	struct enum_value
 	{
 		std::uint32_t type_index;
 		std::int32_t number;
 		bool operator==(const enum_value &) const = default;
 	};
-	using value = std::variant<std::monostate, std::int32_t, bool, std::string_view, array_ref, enum_value>;
+	using value = std::variant<std::monostate, std::int32_t, bool, std::string_view, array_ref, enum_value, object_ref>;
+
+	struct object_storage
+	{
+		std::uint32_t type_index;
+		std::vector<value> fields;
+	};
 
 	struct value_type
 	{
 		basetype_t base = basetype_t::void_;
 		bool is_array = false;
 		std::optional<std::uint32_t> enum_index;
+		std::optional<std::uint32_t> object_index;
 		bool operator==(const value_type &) const = default;
 	};
 
@@ -87,10 +96,10 @@ namespace
 		{
 		case opcode::ldc_i32_: case opcode::ldc_str_:
 		case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
-		case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callnative_:
-		case opcode::newarr_: case opcode::cast_:
+		case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callvirt_: case opcode::callnative_:
+		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
 			return {op, read_u32(code, offset)};
-		case opcode::ret_: case opcode::ldc_true_: case opcode::ldc_false_:
+		case opcode::ret_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
 		case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
 		case opcode::div_i32_: case opcode::mod_i32_: case opcode::neg_i32_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
@@ -124,6 +133,8 @@ namespace
 		const auto &entry = mod._type.entries[index];
 		if (std::holds_alternative<module::type_section::enum_type>(entry.info))
 			return {basetype_t::int32_, false, index};
+		if (std::holds_alternative<module::type_section::class_type>(entry.info))
+			return {basetype_t::object_, false, {}, index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
 			if (array->dimensions != 1)
@@ -131,6 +142,14 @@ namespace
 			return {scalar_type(mod, array->type_index), true};
 		}
 		return {scalar_type(mod, index)};
+	}
+
+	const module::type_section::class_type &class_type(const module &mod, std::uint32_t index)
+	{
+		if (index < mod._type.entries.size())
+			if (const auto *type = std::get_if<module::type_section::class_type>(&mod._type.entries[index].info))
+				return *type;
+		invalid("invalid class type index");
 	}
 
 	function read_function(const module &mod, const module::function_section::entry &entry, std::size_t remaining_parameters)
@@ -182,7 +201,7 @@ namespace
 				if (arg >= mod._string.strings.size())
 					invalid("invalid string index");
 				break;
-			case opcode::call_:
+			case opcode::call_: case opcode::callvirt_:
 				if (arg >= mod._function.entries.size())
 					invalid("invalid call target");
 				break;
@@ -197,6 +216,13 @@ namespace
 			case opcode::cast_:
 				if (!read_type(mod, arg).enum_index)
 					invalid("cast requires an enum type");
+				break;
+			case opcode::newobj_:
+				class_type(mod, arg);
+				break;
+			case opcode::ldfield_: case opcode::stfield_:
+				if (arg >= mod._member.entries.size())
+					invalid("invalid field index");
 				break;
 			case opcode::jmp_: case opcode::jz_:
 				jumps.push_back(arg);
@@ -241,11 +267,16 @@ namespace
 			return {(*array)->element_type, true};
 		if (const auto *enumeration = std::get_if<enum_value>(&input))
 			return {basetype_t::int32_, false, enumeration->type_index};
+		if (const auto *object = std::get_if<object_ref>(&input))
+			return *object ? value_type{basetype_t::object_, false, {}, (*object)->type_index}
+				: value_type{basetype_t::object_};
 		invalid("unexpected uninitialized value");
 	}
 
 	void expect_type(const value &input, value_type type)
 	{
+		if (const auto *object = std::get_if<object_ref>(&input); object && !*object && type.object_index)
+			return;
 		if (type_of(input) != type)
 			invalid("unexpected value type in bytecode");
 	}
@@ -283,7 +314,7 @@ namespace
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
 			if (!mod._import.modules.empty() || !mod._vtable.entries.empty() || !mod._global.entries.empty()
-				|| !mod._member.entries.empty() || !mod._data.entries.empty())
+				|| !mod._data.entries.empty())
 				invalid("unsupported module section in the interpreter");
 			if (mod._function.entries.size() != mod._code.entries.size())
 				invalid("function and code section sizes differ");
@@ -293,6 +324,8 @@ namespace
 					type && (type->name >= mod._string.strings.size() || type->values.empty()
 					|| !std::is_sorted(type->values.begin(), type->values.end())))
 					invalid("invalid enum type in module");
+				if (const auto *object = std::get_if<module::type_section::class_type>(&entry.info))
+					validate_class(*object);
 			}
 			std::vector<bool> seen_code(mod._code.entries.size());
 			std::size_t remaining_parameters = max_values;
@@ -308,7 +341,7 @@ namespace
 			}
 
 			const auto &entry = _functions[entry_index(mod)];
-			if (!entry.parameters.empty() || entry.result.is_array || entry.result.enum_index
+			if (!entry.parameters.empty() || entry.result.is_array || entry.result.enum_index || entry.result.object_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
 			call(entry);
@@ -324,6 +357,7 @@ namespace
 				{
 				case opcode::ldc_true_: push(true); break;
 				case opcode::ldc_false_: push(false); break;
+				case opcode::ldc_null_: push(static_cast<object_ref>(nullptr)); break;
 				case opcode::ldc_i32_: push(std::bit_cast<std::int32_t>(arg)); break;
 				case opcode::ldc_str_: push(std::string_view(_module._string.strings[arg])); break;
 				case opcode::ldloc_:
@@ -346,6 +380,18 @@ namespace
 						frame.pc = static_cast<int>(arg);
 					break;
 				case opcode::call_: call(_functions[arg]); break;
+				case opcode::callvirt_:
+				{
+					const auto &target = _functions[arg];
+					const auto count = target.parameters.size();
+					if (count == 0 || !target.parameters[0].object_index || count > _stack.size() - frame.stack_base)
+						invalid("invalid instance call");
+					const auto *object = std::get_if<object_ref>(&_stack[_stack.size() - count]);
+					if (!object || !*object)
+						invalid("method call requires a non-null object");
+					call(target);
+					break;
+				}
 				case opcode::callnative_:
 					_output << pop_as<std::string_view>() << '\n';
 					if (!_output)
@@ -354,6 +400,28 @@ namespace
 				case opcode::newarr_:
 					allocate_array(read_type(_module, arg).base);
 					break;
+				case opcode::newobj_:
+					push(allocate_object(arg));
+					break;
+				case opcode::ldfield_:
+				{
+					auto &field = field_at(pop_as<object_ref>(), arg);
+					if (std::holds_alternative<std::monostate>(field))
+						invalid("read of uninitialized field");
+					push(field);
+					break;
+				}
+				case opcode::stfield_:
+				{
+					const auto input = pop();
+					auto &field = field_at(pop_as<object_ref>(), arg);
+					const auto &declaration = _module._member.entries[arg];
+					expect_type(input, read_type(_module, declaration.type_index));
+					if (!declaration.is_mutable && !std::holds_alternative<std::monostate>(field))
+						invalid("cannot overwrite a const field");
+					field = input;
+					break;
+				}
 				case opcode::cast_:
 				{
 					const auto number = pop_as<std::int32_t>();
@@ -409,7 +477,8 @@ namespace
 				{
 					const auto right = pop();
 					const auto left = pop();
-					if (type_of(left) != type_of(right))
+					if (!(std::holds_alternative<object_ref>(left) && std::holds_alternative<object_ref>(right))
+						&& type_of(left) != type_of(right))
 						invalid("cannot compare different types");
 					push(op == opcode::eq_ ? left == right : left != right);
 					break;
@@ -421,6 +490,59 @@ namespace
 		}
 
 	private:
+		void validate_class(const module::type_section::class_type &object)
+		{
+			if (object.name >= _module._string.strings.size() || object.vtable != no_module_index ||
+				object.base_index != no_module_index || !object.interface_indices.empty() || !object.global_indices.empty())
+				invalid("unsupported class metadata");
+			for (std::size_t offset = 0; offset < object.member_indices.size(); ++offset)
+			{
+				const auto index = object.member_indices[offset];
+				if (index >= _module._member.entries.size())
+					invalid("invalid class field index");
+				const auto &field = _module._member.entries[index];
+				if (field.offset != offset || field.name >= _module._string.strings.size() || field.is_thread)
+					invalid("invalid class field layout");
+				read_type(_module, field.type_index);
+			}
+		}
+
+		object_ref allocate_object(std::uint32_t index)
+		{
+			const auto &layout = class_type(_module, index).member_indices;
+			const auto slots = layout.size() + 1;
+			if (slots > max_values - _object_slots)
+				invalid("object allocation limit exceeded");
+			auto object = std::make_unique<object_storage>();
+			object->type_index = index;
+			for (auto member : layout)
+			{
+				const auto &field = _module._member.entries[member];
+				const auto type = read_type(_module, field.type_index);
+				if (!field.is_mutable || type.is_array || type.enum_index)
+					object->fields.emplace_back(std::monostate{});
+				else if (type.object_index)
+					object->fields.emplace_back(static_cast<object_ref>(nullptr));
+				else
+					object->fields.push_back(default_value(type.base));
+			}
+			auto *result = object.get();
+			_objects.push_back(std::move(object));
+			_object_slots += slots;
+			return result;
+		}
+
+		value &field_at(object_ref object, std::uint32_t index)
+		{
+			if (!object)
+				invalid("field access requires a non-null object");
+			const auto &layout = class_type(_module, object->type_index).member_indices;
+			const auto offset = _module._member.entries[index].offset;
+			if (offset >= layout.size() || layout[offset] != index)
+				invalid("field does not belong to the object's class");
+			return object->fields[offset];
+		}
+
 		struct frame
 		{
 			const function *target;
@@ -514,8 +636,10 @@ namespace
 		const module &_module;
 		std::ostream &_output;
 		std::vector<function> _functions;
+		std::size_t _object_slots = 0;
 		// Storage records update this counter when the last array reference is released.
 		std::size_t _array_slots = 0;
+		std::vector<std::unique_ptr<object_storage>> _objects;
 		std::vector<frame> _frames;
 		std::vector<value> _stack;
 		std::size_t _slot_count = 0;

@@ -28,6 +28,13 @@ namespace x
 	class mir_instruction;
 	class mir_operand;
 
+	struct mir_field
+	{
+		std::string name;
+		std::weak_ptr<mir_type> type;
+		bool is_mutable;
+	};
+
 	// MIR type system
 	class mir_type : public std::enable_shared_from_this<mir_type>
 	{
@@ -67,7 +74,7 @@ namespace x
 		// for class/struct type
 		std::shared_ptr<mir_type> base_class;
 		std::vector<std::shared_ptr<mir_type>> interfaces;
-		std::vector<std::pair<std::string, std::shared_ptr<mir_type>>> fields;
+		std::vector<mir_field> fields;
 	};
 
 	// MIR operand - represents values in MIR
@@ -98,7 +105,7 @@ namespace x
 		void accept(mir_visitor &visitor) override;
 
 	public:
-		std::variant<bool, int64_t, uint64_t, double, std::string> value;
+		std::variant<std::monostate, bool, int64_t, uint64_t, double, std::string> value;
 	};
 
 	// Local variable operand

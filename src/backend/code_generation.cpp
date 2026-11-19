@@ -51,16 +51,30 @@ namespace
 				return existing->second;
 
 			using types = module::type_section;
+			const auto index = static_cast<std::uint32_t>(_module._type.entries.size());
+			_types.emplace(type.name, index);
+			_module._type.entries.emplace_back();
 			types::entry item;
 			if (type.kind == type_kind_t::array_)
 				item = {types::type_t::array_, types::array_type{type_index(*type.element_type), 1}};
 			else if (type.kind == type_kind_t::enum_)
 				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
+			else if (type.kind == type_kind_t::class_)
+			{
+				types::class_type object{no_module_index, string_index(type.name), no_module_index, {}, {}, {}};
+				for (std::uint32_t offset = 0; offset < type.fields.size(); ++offset)
+				{
+					const auto &field = type.fields[offset];
+					const auto field_type = type_index(*field.type.lock());
+					const auto field_index = static_cast<std::uint32_t>(_module._member.entries.size());
+					_module._member.entries.push_back({false, field.is_mutable, string_index(field.name), field_type, offset});
+					object.member_indices.push_back(field_index);
+				}
+				item = {types::type_t::class_, std::move(object)};
+			}
 			else
 				item = {types::type_t::base_, types::base_type{string_index(type.name)}};
-			const auto index = static_cast<std::uint32_t>(_module._type.entries.size());
-			_module._type.entries.push_back(std::move(item));
-			_types.emplace(type.name, index);
+			_module._type.entries[index] = std::move(item);
 			return index;
 		}
 
@@ -147,7 +161,9 @@ namespace
 				case instruction::operand_const:
 				{
 					const auto &constant = static_cast<const mir_const_operand &>(operand).value;
-					if (const auto *boolean = std::get_if<bool>(&constant))
+					if (std::holds_alternative<std::monostate>(constant))
+						write(opcode::ldc_null_);
+					else if (const auto *boolean = std::get_if<bool>(&constant))
 						write(*boolean ? opcode::ldc_true_ : opcode::ldc_false_);
 					else if (const auto *integer = std::get_if<std::int64_t>(&constant))
 					{
@@ -183,6 +199,15 @@ namespace
 
 			void emit_call(const mir_instruction &inst)
 			{
+				if (inst.opcode() == instruction::inst_callvirt)
+				{
+					load(*inst.operands[0]);
+					const auto &callee = static_cast<const mir_function_operand &>(*inst.operands[1]);
+					for (std::size_t i = 2; i < inst.operands.size(); ++i)
+						load(*inst.operands[i]);
+					write(opcode::callvirt_, _owner._functions.at(callee.function));
+					return;
+				}
 				const auto &callee = static_cast<const mir_function_operand &>(*inst.operands[0]);
 				for (std::size_t i = 1; i < inst.operands.size(); ++i)
 					load(*inst.operands[i]);
@@ -243,13 +268,32 @@ namespace
 				case instruction::inst_load:
 					load(*args[0]);
 					break;
-				case instruction::inst_call: case instruction::inst_callnative:
+				case instruction::inst_call: case instruction::inst_callnative: case instruction::inst_callvirt:
 					emit_call(inst);
 					break;
 				case instruction::inst_newarr:
 					load(*args[0]);
 					write(opcode::newarr_, _owner.type_index(*inst.result_type));
 					break;
+				case instruction::inst_newobj:
+					write(opcode::newobj_, _owner.type_index(*inst.result_type));
+					break;
+				case instruction::inst_ldfield: case instruction::inst_stfield:
+				{
+					const auto class_index = _owner.type_index(*args[0]->type());
+					const auto &type = std::get<module::type_section::class_type>(_owner._module._type.entries[class_index].info);
+					const auto offset = std::get<std::int64_t>(static_cast<const mir_const_operand &>(*args[1]).value);
+					const auto field = type.member_indices.at(static_cast<std::size_t>(offset));
+					load(*args[0]);
+					if (inst.opcode() == instruction::inst_ldfield)
+						write(opcode::ldfield_, field);
+					else
+					{
+						load(*args[2]);
+						write(opcode::stfield_, field);
+					}
+					break;
+				}
 				case instruction::inst_cast:
 					load(*args[0]);
 					write(opcode::cast_, _owner.type_index(*inst.result_type));

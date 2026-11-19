@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -21,8 +22,8 @@ namespace
 			const std::unordered_map<const hir_function *, mir_function *> &functions)
 			: _builder(&target), _target(target), _functions(functions)
 		{
-			for (std::size_t i = 0; i < source.parameters.size(); ++i)
-				_variables.emplace(source.parameters[i].get(), target.parameters[i]);
+			for (const auto &parameter : source.parameters)
+				_variables.emplace(parameter.get(), target.parameters[parameter->index]);
 
 			_builder.set_insert_point(target.create_basic_block("entry"));
 			statement(*source.body);
@@ -347,6 +348,7 @@ namespace
 		{
 			operand base;
 			operand index;
+			std::optional<std::uint32_t> field;
 		};
 
 		address location(const hir_expression &value)
@@ -356,6 +358,11 @@ namespace
 				const auto &element = static_cast<const hir_index_expr &>(value);
 				return {expression(*element.object), expression(*element.index)};
 			}
+			if (value.kind() == hirnode_t::expr_member)
+			{
+				const auto &member = static_cast<const hir_member_expr &>(value);
+				return {expression(*member.object), {}, member.field_index};
+			}
 			return {_variables.at(static_cast<const hir_identifier_expr &>(value).resolved), {}};
 		}
 
@@ -363,6 +370,8 @@ namespace
 		{
 			if (target.index)
 				return _builder.create_ldelem(target.base, target.index)->result;
+			if (target.field)
+				return _builder.create_ldfield(target.base, *target.field)->result;
 			return _builder.create_load(target.base)->result;
 		}
 
@@ -370,6 +379,8 @@ namespace
 		{
 			if (target.index)
 				_builder.create_stelem(target.base, target.index, value);
+			else if (target.field)
+				_builder.create_stfield(target.base, *target.field, value);
 			else
 				_builder.create_store(target.base, value);
 		}
@@ -395,7 +406,16 @@ namespace
 			}
 			case hirnode_t::expr_identifier:
 			case hirnode_t::expr_index:
+			case hirnode_t::expr_member:
 				return load(location(node));
+			case hirnode_t::expr_this:
+				return _builder.create_load(_target.parameters.front())->result;
+			case hirnode_t::expr_null:
+			{
+				auto null = std::make_shared<mir_const_operand>();
+				null->set_type(_target.parent()->find_type(node.result_type->fullname));
+				return null;
+			}
 			case hirnode_t::expr_array:
 			{
 				const auto &literal = static_cast<const hir_array_expr &>(node);
@@ -413,7 +433,15 @@ namespace
 			{
 				const auto &allocation = static_cast<const hir_new_expr &>(node);
 				const auto type = _target.parent()->find_type(allocation.target_type->fullname);
-				return _builder.create_newarr(type, expression(*allocation.array_size))->result;
+				if (allocation.is_array)
+					return _builder.create_newarr(type, expression(*allocation.array_size))->result;
+				std::vector<operand> arguments(1);
+				for (const auto &argument : allocation.arguments)
+					arguments.push_back(expression(*argument));
+				auto object = _builder.create_newobj(type, {})->result;
+				arguments[0] = object;
+				_builder.create_call(_functions.at(allocation.constructor), arguments);
+				return object;
 			}
 			case hirnode_t::expr_cast:
 			{
@@ -483,9 +511,12 @@ namespace
 			case hirnode_t::expr_call:
 			{
 				const auto &call = static_cast<const hir_call_expr &>(node);
+				auto receiver = call.receiver ? expression(*call.receiver) : operand{};
 				std::vector<operand> arguments;
 				for (const auto &arg : call.arguments)
 					arguments.push_back(expression(*arg));
+				if (receiver)
+					return _builder.create_callvirt(receiver, _functions.at(call.resolved_function), arguments)->result;
 				if (call.resolved_function)
 					return _builder.create_call(_functions.at(call.resolved_function), arguments)->result;
 				const auto &native = static_cast<const hir_identifier_expr &>(*call.callee);
@@ -533,6 +564,14 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		array->dimensions = type->dimensions;
 		result->add_type(std::move(array));
 	}
+	for (const auto &object : hir.classes)
+		result->add_type(std::make_shared<mir_type>(object->type->fullname, type_kind_t::class_));
+	for (const auto &object : hir.classes)
+	{
+		auto type = result->find_type(object->type->fullname);
+		for (const auto &field : object->fields)
+			type->fields.push_back({field->name, result->find_type(field->type->fullname), !(field->qualified & qualified_t::const_)});
+	}
 	std::unordered_map<const hir_function *, mir_function *> functions;
 	for (const auto &source : hir.functions)
 	{
@@ -541,6 +580,13 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		target->set_location(source->line(), source->column());
 		target->return_type = result->find_type(source->return_type->fullname);
 		target->access = source->access;
+		if (source->receiver)
+		{
+			auto receiver = std::make_shared<mir_param_operand>(0);
+			receiver->name = source->receiver->name;
+			receiver->set_type(result->find_type(source->receiver->type->fullname));
+			target->parameters.push_back(std::move(receiver));
+		}
 		for (const auto &param : source->parameters)
 		{
 			auto argument = std::make_shared<mir_param_operand>(param->index);
