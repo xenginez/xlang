@@ -563,13 +563,13 @@ std::shared_ptr<x::type_node> x::parser::parse_tuple_type()
 	return type_node;
 }
 
-std::shared_ptr<x::declaration> x::parser::parse_declaration()
+std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t default_access)
 {
 	const nesting_guard nesting(*this);
 	auto attributes = parse_attributes();
 	const bool explicit_access = check(x::keyword_t::public_) || check(x::keyword_t::private_) ||
 		check(x::keyword_t::protected_);
-	auto access_modifier = parse_access_modifier();
+	auto access_modifier = explicit_access ? parse_access_modifier() : default_access;
 
 	std::shared_ptr<x::declaration> declaration;
 
@@ -1066,7 +1066,7 @@ std::shared_ptr<x::declaration> x::parser::parse_interface_declaration()
 
 	while (!check(x::operator_t::rightbrace_) && !is_at_end())
 	{
-		auto member = parse_declaration();
+		auto member = parse_declaration(access_modifier_t::public_);
 		if (member)
 		{
 			if (member->ast_type() != x::astnode_t::function_declaration)

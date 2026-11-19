@@ -35,6 +35,12 @@ namespace x
 		bool is_mutable;
 	};
 
+	struct mir_interface_binding
+	{
+		std::shared_ptr<mir_type> type;
+		std::vector<mir_function *> methods;
+	};
+
 	// MIR type system
 	class mir_type : public std::enable_shared_from_this<mir_type>
 	{
@@ -76,6 +82,8 @@ namespace x
 		std::vector<std::shared_ptr<mir_type>> interfaces;
 		std::vector<mir_field> fields;
 		std::vector<mir_function *> virtual_methods;
+		std::vector<mir_function *> interface_methods;
+		std::vector<mir_interface_binding> interface_bindings;
 	};
 
 	// MIR operand - represents values in MIR
@@ -312,6 +320,7 @@ namespace x
 
 	public:
 		bool is_external = false;
+		bool is_abstract = false;
 		bool is_native = false;
 		bool is_virtual = false;
 		bool is_static = false;

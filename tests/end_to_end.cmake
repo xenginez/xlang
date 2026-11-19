@@ -574,3 +574,68 @@ expect_command(1 "" "base constructor requires an explicit first" "${XC}" missin
 
 file(WRITE "${work}/protected_field.x" "class A { protected var value: int32; } class B : A {} func main() { var b = B(); b.value = 0; }")
 expect_command(1 "" "member 'A.value' is not accessible" "${XC}" protected_field.x)
+
+file(WRITE "${work}/dependencies/contracts.x" [=[
+namespace api {
+	public interface Measure { func score(scale: int32) -> int32; }
+	public interface Label { func name() -> string; }
+	public interface Marker {}
+}
+]=])
+file(WRITE "${work}/interfaces.x" [=[
+import "./dependencies/contracts.x" as contracts;
+
+class Shape : contracts.api.Measure, contracts.api.Label {
+	protected var value: int32;
+	construct(value: int32) { this.value = value; }
+	public func virtual score(scale: int32) -> int32 { return this.value * scale; }
+	public func name() -> string { return "shape"; }
+}
+
+class Circle : Shape, contracts.api.Marker {
+	public var related: contracts.api.Measure;
+	construct(value: int32) { super(value); }
+	public func override score(scale: int32) -> int32 { return base.score(scale) + 2; }
+}
+
+func provide(circle: Circle) -> contracts.api.Measure { return circle; }
+func present(marker: contracts.api.Marker) -> bool { return marker != null; }
+func measure(value: contracts.api.Measure) -> int32 { return value.score(2); }
+
+func main() -> int32 {
+	var circle = Circle(20);
+	var shape: Shape = circle;
+	var label: contracts.api.Label = shape;
+	var plain: contracts.api.Measure = Shape(20);
+	if (!present(circle) || label.name() != "shape" || circle.related != null || measure(plain) != 40) {
+		return 99;
+	}
+	circle.related = provide(circle);
+	return measure(circle.related);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" interfaces.x)
+expect_command(42 "" "^$" "${X}" run interfaces.xmod)
+
+file(WRITE "${work}/missing_interface_method.x" "interface I { func run(); } class C : I {} func main() {}")
+expect_command(1 "" "must implement public method 'I.run'" "${XC}" missing_interface_method.x)
+
+file(WRITE "${work}/wrong_interface_signature.x" [=[
+interface I { func run(n: int32) -> int32; }
+class C : I { public func run(n: bool) -> int32 { return 0; } }
+func main() {}
+]=])
+expect_command(1 "" "must implement public method 'I.run' with a matching signature" "${XC}" wrong_interface_signature.x)
+
+file(WRITE "${work}/private_interface_method.x" "interface I { func run(); } class C : I { func run() {} } func main() {}")
+expect_command(1 "" "must implement public method 'I.run'" "${XC}" private_interface_method.x)
+
+file(WRITE "${work}/interface_body.x" "interface I { func run() {} } func main() {}")
+expect_command(1 "" "interface members must be public method signatures" "${XC}" interface_body.x)
+
+file(WRITE "${work}/construct_interface.x" "interface I {} func main() { var i = new I(); }")
+expect_command(1 "" "cannot instantiate an interface" "${XC}" construct_interface.x)
+
+file(WRITE "${work}/interface_null.x" "interface I { func run(); } func main() { var i: I = null; i.run(); }")
+expect_command(0 "" "^$" "${XC}" interface_null.x)
+expect_command(1 "" "method call requires a non-null object" "${X}" run interface_null.xmod)

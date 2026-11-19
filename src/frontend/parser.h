@@ -44,7 +44,7 @@ namespace x
 		std::shared_ptr<x::type_node> parse_tuple_type();
 
 	private:
-		std::shared_ptr<x::declaration> parse_declaration();
+		std::shared_ptr<x::declaration> parse_declaration(access_modifier_t default_access = access_modifier_t::private_);
 		std::shared_ptr<x::declaration> parse_enum_declaration();
 		std::shared_ptr<x::declaration> parse_class_declaration();
 		std::shared_ptr<x::declaration> parse_variable_declaration();

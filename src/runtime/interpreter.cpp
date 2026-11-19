@@ -98,9 +98,10 @@ namespace
 		case opcode::ldc_i32_: case opcode::ldc_str_:
 		case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
 		case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callvirt_: case opcode::callnative_:
+		case opcode::callinterface_:
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
 			return {op, read_u32(code, offset)};
-		case opcode::ret_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
+		case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
 		case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
 		case opcode::div_i32_: case opcode::mod_i32_: case opcode::neg_i32_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
@@ -134,7 +135,8 @@ namespace
 		const auto &entry = mod._type.entries[index];
 		if (std::holds_alternative<module::type_section::enum_type>(entry.info))
 			return {basetype_t::int32_, false, index};
-		if (std::holds_alternative<module::type_section::class_type>(entry.info))
+		if (std::holds_alternative<module::type_section::class_type>(entry.info) ||
+			std::holds_alternative<module::type_section::interface_type>(entry.info))
 			return {basetype_t::object_, false, {}, index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
@@ -153,13 +155,24 @@ namespace
 		invalid("invalid class type index");
 	}
 
+	const module::type_section::interface_type &interface_type(const module &mod, std::uint32_t index)
+	{
+		if (index < mod._type.entries.size())
+			if (const auto *type = std::get_if<module::type_section::interface_type>(&mod._type.entries[index].info))
+				return *type;
+		invalid("invalid interface type index");
+	}
+
 	bool class_is_a(const module &mod, std::uint32_t actual, std::uint32_t expected)
 	{
 		while (actual != no_module_index)
 		{
 			if (actual == expected)
 				return true;
-			actual = class_type(mod, actual).base_index;
+			const auto &layout = class_type(mod, actual);
+			if (std::find(layout.interface_indices.begin(), layout.interface_indices.end(), expected) != layout.interface_indices.end())
+				return true;
+			actual = layout.base_index;
 		}
 		return false;
 	}
@@ -172,6 +185,20 @@ namespace
 		if (table_index >= mod._vtable.entries.size() || mod._vtable.entries[table_index].type_index != index)
 			invalid("invalid class virtual table");
 		return mod._vtable.entries[table_index].function_indices;
+	}
+
+	std::span<const std::uint32_t> virtual_table(const module &mod, std::uint32_t index)
+	{
+		const auto table = class_table(mod, index);
+		auto size = table.size();
+		for (auto contract : class_type(mod, index).interface_indices)
+		{
+			const auto methods = interface_type(mod, contract).function_indices.size();
+			if (methods > size)
+				invalid("invalid interface dispatch table");
+			size -= methods;
+		}
+		return table.first(size);
 	}
 
 	function read_function(const module &mod, const module::function_section::entry &entry, std::size_t remaining_parameters)
@@ -223,7 +250,7 @@ namespace
 				if (arg >= mod._string.strings.size())
 					invalid("invalid string index");
 				break;
-			case opcode::call_: case opcode::callvirt_:
+			case opcode::call_: case opcode::callvirt_: case opcode::callinterface_:
 				if (arg >= mod._function.entries.size())
 					invalid("invalid call target");
 				break;
@@ -352,6 +379,13 @@ namespace
 					invalid("invalid enum type in module");
 				if (const auto *object = std::get_if<module::type_section::class_type>(&entry.info))
 					validate_class(index, *object);
+				if (const auto *contract = std::get_if<module::type_section::interface_type>(&entry.info))
+				{
+					if (contract->name >= mod._string.strings.size() ||
+						std::any_of(contract->function_indices.begin(), contract->function_indices.end(),
+							[&](auto method) { return method >= mod._function.entries.size(); }))
+						invalid("invalid interface type metadata");
+				}
 			}
 			std::vector<bool> seen_code(mod._code.entries.size());
 			std::size_t remaining_parameters = max_values;
@@ -406,7 +440,8 @@ namespace
 						frame.pc = static_cast<int>(arg);
 					break;
 				case opcode::call_: call(_functions[arg]); break;
-				case opcode::callvirt_:
+				case opcode::halt_: invalid("cannot execute an interface signature");
+				case opcode::callvirt_: case opcode::callinterface_:
 				{
 					const auto &target = _functions[arg];
 					const auto count = target.parameters.size();
@@ -415,7 +450,7 @@ namespace
 					const auto *object = std::get_if<object_ref>(&_stack[_stack.size() - count]);
 					if (!object || !*object)
 						invalid("method call requires a non-null object");
-					call(dispatch_method(arg, **object));
+					call(op == opcode::callvirt_ ? dispatch_method(arg, **object) : dispatch_interface(arg, **object));
 					break;
 				}
 				case opcode::callnative_:
@@ -518,7 +553,7 @@ namespace
 	private:
 		void validate_class(std::uint32_t index, const module::type_section::class_type &object)
 		{
-			if (object.name >= _module._string.strings.size() || !object.interface_indices.empty() || !object.global_indices.empty())
+			if (object.name >= _module._string.strings.size() || !object.global_indices.empty())
 				invalid("unsupported class metadata");
 			auto ancestor = object.base_index;
 			for (std::uint32_t depth = 1; ancestor != no_module_index; ++depth)
@@ -528,6 +563,7 @@ namespace
 				ancestor = class_type(_module, ancestor).base_index;
 			}
 			const auto table = class_table(_module, index);
+			const auto virtual_methods = virtual_table(_module, index);
 			for (auto method : table)
 				if (method >= _module._function.entries.size())
 					invalid("invalid virtual method index");
@@ -536,7 +572,9 @@ namespace
 				const auto &base = class_type(_module, object.base_index);
 				if (object.member_indices.size() < base.member_indices.size() ||
 					!std::equal(base.member_indices.begin(), base.member_indices.end(), object.member_indices.begin()) ||
-					table.size() < class_table(_module, object.base_index).size())
+					object.interface_indices.size() < base.interface_indices.size() ||
+					!std::equal(base.interface_indices.begin(), base.interface_indices.end(), object.interface_indices.begin()) ||
+					virtual_methods.size() < virtual_table(_module, object.base_index).size())
 					invalid("invalid inherited layout");
 			}
 			for (std::size_t offset = 0; offset < object.member_indices.size(); ++offset)
@@ -557,16 +595,40 @@ namespace
 			const auto owner = *declared.parameters.front().object_index;
 			if (!class_is_a(_module, object.type_index, owner))
 				invalid("instance has the wrong class for this method");
-			const auto base_table = class_table(_module, owner);
+			const auto base_table = virtual_table(_module, owner);
 			const auto slot = std::find(base_table.begin(), base_table.end(), index);
 			if (slot == base_table.end())
 				return declared;
-			const auto runtime_table = class_table(_module, object.type_index);
+			const auto runtime_table = virtual_table(_module, object.type_index);
 			const auto offset = static_cast<std::size_t>(slot - base_table.begin());
-			const auto &implementation = _functions[runtime_table[offset]];
+			return checked_implementation(declared, runtime_table[offset]);
+		}
+
+		const function &dispatch_interface(std::uint32_t index, const object_storage &object)
+		{
+			const auto &declared = _functions[index];
+			const auto owner = *declared.parameters.front().object_index;
+			const auto &signatures = interface_type(_module, owner).function_indices;
+			const auto slot = std::find(signatures.begin(), signatures.end(), index);
+			if (slot == signatures.end())
+				invalid("invalid interface method reference");
+			const auto table = class_table(_module, object.type_index);
+			auto offset = virtual_table(_module, object.type_index).size();
+			for (auto contract : class_type(_module, object.type_index).interface_indices)
+			{
+				if (contract == owner)
+					return checked_implementation(declared, table[offset + static_cast<std::size_t>(slot - signatures.begin())]);
+				offset += interface_type(_module, contract).function_indices.size();
+			}
+			invalid("object does not implement the requested interface");
+		}
+
+		const function &checked_implementation(const function &declared, std::uint32_t index)
+		{
+			const auto &implementation = _functions[index];
 			if (implementation.result != declared.result || implementation.parameters.size() != declared.parameters.size() ||
 				!std::equal(declared.parameters.begin() + 1, declared.parameters.end(), implementation.parameters.begin() + 1))
-				invalid("invalid virtual method signature");
+				invalid("invalid dispatched method signature");
 			return implementation;
 		}
 

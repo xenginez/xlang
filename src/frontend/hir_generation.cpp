@@ -21,7 +21,8 @@ namespace
 	public:
 		explicit hir_lowering(std::span<const source_module> sources)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _enums(sources.size()), _classes(sources.size()), _io_aliases(sources.size())
+			  _functions(sources.size()), _enums(sources.size()), _classes(sources.size()),
+			  _interfaces(sources.size()), _io_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
@@ -34,6 +35,8 @@ namespace
 				for (const auto &node : sources[_source_index].program->nodes)
 					declare(*node, "");
 			}
+			for (const auto &definition : _interface_definitions)
+				declare_interface_members(definition);
 			for (auto &definition : _class_definitions)
 				declare_members(definition);
 			_source_index = 0;
@@ -78,6 +81,14 @@ namespace
 			std::size_t depth = 0;
 			bool visiting = false;
 			bool complete = false;
+		};
+
+		struct interface_definition
+		{
+			const interface_declaration *source;
+			hir_interface_decl *declaration;
+			std::size_t source_index;
+			std::string scope;
 		};
 
 		struct binding
@@ -144,6 +155,8 @@ namespace
 					return enumeration->type;
 				if (const auto *object = find_declaration(node, name, _classes, "class"))
 					return object->type;
+				if (const auto *contract = find_declaration(node, name, _interfaces, "interface"))
+					return contract->type;
 				fail(node, std::format("unknown type '{}'", name));
 			}
 			fail(node, "unsupported type");
@@ -177,9 +190,14 @@ namespace
 		static bool assignable(const std::shared_ptr<hir_type> &actual, const std::shared_ptr<hir_type> &expected)
 		{
 			for (auto type = actual; type; type = type->base_class)
-				if (type == expected)
+				if (type == expected || std::find(type->interfaces.begin(), type->interfaces.end(), expected) != type->interfaces.end())
 					return true;
 			return false;
+		}
+
+		static bool object_reference(const std::shared_ptr<hir_type> &type)
+		{
+			return type && (type->kind == type_kind_t::class_ || type->kind == type_kind_t::interface_);
 		}
 
 		std::int32_t checked_enum_value(const ast_node &node, std::int64_t value) const
@@ -249,11 +267,29 @@ namespace
 					declare_types(*member, scope + ns->name + ".");
 				return;
 			}
+			if (const auto *contract = dynamic_cast<const interface_declaration *>(&node))
+			{
+				const auto name = scope + contract->name;
+				check_type_name(node, contract->name, name);
+				if (!contract->attributes.empty())
+					fail(node, "interface attributes are not supported");
+				auto declaration = std::make_shared<hir_interface_decl>(contract->name);
+				declaration->set_fullname(name);
+				declaration->set_location(node.line(), node.column());
+				declaration->access = contract->access_modifier;
+				declaration->type = std::make_shared<hir_type>(name, type_kind_t::interface_);
+				declaration->type->fullname = std::format("{}:{}", _source_index, name);
+				_interfaces[_source_index].emplace(name, declaration.get());
+				_interface_types.emplace(declaration->type.get(), declaration.get());
+				_interface_definitions.push_back({contract, declaration.get(), _source_index, scope});
+				_module->add_type(declaration->type);
+				_module->interfaces.push_back(std::move(declaration));
+				return;
+			}
 			if (const auto *object = dynamic_cast<const class_declaration *>(&node))
 			{
 				const auto name = scope + object->name;
-				if (object->name == "int" || _classes[_source_index].contains(name) || _enums[_source_index].contains(name))
-					fail(node, std::format("duplicate type '{}'", name));
+				check_type_name(node, object->name, name);
 				if (!object->attributes.empty())
 					fail(node, "class attributes are not supported");
 				auto declaration = std::make_shared<hir_class_decl>(object->name);
@@ -279,8 +315,7 @@ namespace
 			if (source->name == "int")
 				fail(node, "enum names cannot use the built-in type alias 'int'");
 			const auto name = scope + source->name;
-			if (_enums[_source_index].contains(name) || _classes[_source_index].contains(name))
-				fail(node, std::format("duplicate enum '{}'", name));
+			check_type_name(node, source->name, name);
 			if (source->values.empty())
 				fail(node, "enum requires at least one member");
 			auto enumeration = std::make_shared<hir_enum_decl>(source->name);
@@ -304,6 +339,13 @@ namespace
 			_module->enums.push_back(std::move(enumeration));
 		}
 
+		void check_type_name(const ast_node &source, const std::string &name, const std::string &fullname)
+		{
+			if (name == "int" || _enums[_source_index].contains(fullname) || _classes[_source_index].contains(fullname)
+				|| _interfaces[_source_index].contains(fullname))
+				fail(source, std::format("duplicate type '{}'", fullname));
+		}
+
 		void declare(const ast_node &node, const std::string &scope)
 		{
 			if (const auto *import = dynamic_cast<const import_node *>(&node))
@@ -322,11 +364,12 @@ namespace
 				return;
 			}
 
-			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration)
+			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration ||
+				node.ast_type() == astnode_t::interface_declaration)
 				return;
 			const auto *source = dynamic_cast<const function_declaration *>(&node);
 			if (!source)
-				fail(node, "only functions, classes, enums, namespaces and imports are supported at module scope");
+				fail(node, "only functions, classes, interfaces, enums, namespaces and imports are supported at module scope");
 			if (source->is_constructor)
 				fail(node, "'construct' is only allowed inside a class");
 
@@ -337,9 +380,13 @@ namespace
 		}
 
 		std::shared_ptr<hir_function> declare_function(const function_declaration &source, const std::string &scope,
-			const std::string &fullname, hir_class_decl *owner = nullptr, const class_declaration *class_source = nullptr)
+			const std::string &fullname, hir_node *owner = nullptr, const class_declaration *class_source = nullptr)
 		{
-			if (!source.body || source.body->ast_type() != astnode_t::block_statement)
+			const auto *contract = dynamic_cast<hir_interface_decl *>(owner);
+			if (contract && (source.body || source.is_constructor || source.qualifiers != qualified_t::none_
+				|| source.access_modifier != access_modifier_t::public_))
+				fail(source, "interface members must be public method signatures");
+			if (!contract && (!source.body || source.body->ast_type() != astnode_t::block_statement))
 				fail(source, "function declarations must have a body");
 			if (!source.attributes.empty())
 				fail(source, "function attributes are not supported");
@@ -356,6 +403,7 @@ namespace
 			function->set_location(source.line(), source.column());
 			function->access = source.access_modifier;
 			function->is_constructor = source.is_constructor;
+			function->is_abstract = contract != nullptr;
 			function->qualified = source.qualifiers;
 			function->is_virtual = virtual_method || overrides;
 			function->is_override = overrides;
@@ -364,7 +412,7 @@ namespace
 				function->parent = owner;
 				function->receiver = at<hir_parameter>(source);
 				function->receiver->name = "this";
-				function->receiver->type = owner->type;
+				function->receiver->type = contract ? contract->type : static_cast<hir_class_decl *>(owner)->type;
 			}
 			_namespace = scope;
 			function->return_type = type(*source.return_type, true);
@@ -380,9 +428,26 @@ namespace
 				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (owner ? 1 : 0);
 				function->parameters.push_back(std::move(parameter));
 			}
-			_definitions.push_back({&source, function.get(), _source_index, scope, class_source});
+			if (!contract)
+				_definitions.push_back({&source, function.get(), _source_index, scope, class_source});
 			_module->add_function(function);
 			return function;
+		}
+
+		void declare_interface_members(const interface_definition &definition)
+		{
+			_source_index = definition.source_index;
+			_namespace = definition.scope;
+			auto &contract = *definition.declaration;
+			std::set<std::string> names;
+			for (const auto &input : definition.source->members)
+			{
+				const auto &method = static_cast<const function_declaration &>(*input);
+				if (!names.insert(method.name).second)
+					fail(method, std::format("duplicate interface method '{}'", method.name));
+				contract.methods.push_back(declare_function(method, definition.scope,
+					contract.fullname() + "." + method.name, &contract));
+			}
 		}
 
 		void declare_members(class_definition &definition, std::size_t visiting_depth = 1)
@@ -399,26 +464,44 @@ namespace
 				fail(source, "class inheritance depth exceeded");
 			definition.visiting = true;
 			definition.depth = 1;
-			if (!source.interfaces.empty())
-				fail(source, "interfaces are not supported yet");
+			std::vector<std::shared_ptr<hir_type>> declared_interfaces;
 			if (source.base_class)
 			{
 				auto base_type = type(*source.base_class, false);
-				const auto *base = object_class(*source.base_class, base_type);
-				if (base->is_final)
-					fail(*source.base_class, "cannot inherit a final class");
-				auto &base_definition = _class_definitions[_class_indices.at(base)];
-				declare_members(base_definition, visiting_depth + 1);
-				_source_index = definition.source_index;
-				_namespace = definition.scope;
-				definition.depth = base_definition.depth + 1;
-				if (definition.depth > max_inheritance_depth)
-					fail(source, "class inheritance depth exceeded");
-				owner.type->base_class = owner.base_class = std::move(base_type);
-				owner.fields = base->fields;
-				owner.methods = base->methods;
-				owner.virtual_methods = base->virtual_methods;
+				if (base_type->kind == type_kind_t::interface_)
+					declared_interfaces.push_back(std::move(base_type));
+				else
+				{
+					const auto *base = object_class(*source.base_class, base_type);
+					if (base->is_final)
+						fail(*source.base_class, "cannot inherit a final class");
+					auto &base_definition = _class_definitions[_class_indices.at(base)];
+					declare_members(base_definition, visiting_depth + 1);
+					_source_index = definition.source_index;
+					_namespace = definition.scope;
+					definition.depth = base_definition.depth + 1;
+					if (definition.depth > max_inheritance_depth)
+						fail(source, "class inheritance depth exceeded");
+					owner.type->base_class = owner.base_class = std::move(base_type);
+					owner.fields = base->fields;
+					owner.methods = base->methods;
+					owner.virtual_methods = base->virtual_methods;
+					owner.interfaces = base->interfaces;
+				}
 			}
+			for (const auto &contract : source.interfaces)
+			{
+				auto contract_type = type(*contract, false);
+				if (contract_type->kind != type_kind_t::interface_)
+					fail(*contract, "only interfaces may follow the first base type");
+				if (std::find(declared_interfaces.begin(), declared_interfaces.end(), contract_type) != declared_interfaces.end())
+					fail(*contract, "duplicate interface in class declaration");
+				declared_interfaces.push_back(std::move(contract_type));
+			}
+			for (const auto &contract : declared_interfaces)
+				if (std::find(owner.interfaces.begin(), owner.interfaces.end(), contract) == owner.interfaces.end())
+					owner.interfaces.push_back(contract);
+			owner.type->interfaces = owner.interfaces;
 
 			std::set<std::string> members;
 			for (const auto &input : source.members)
@@ -464,6 +547,22 @@ namespace
 				ctor->body = std::make_shared<block_statement>(source.line(), source.column());
 				definition.default_constructor = ctor;
 				owner.constructor = declare_function(*ctor, definition.scope, owner.fullname() + ".<construct>", &owner, &source).get();
+			}
+			for (const auto &contract_type : owner.interfaces)
+			{
+				const auto &contract = *_interface_types.at(contract_type.get());
+				hir_interface_binding binding{contract_type, {}};
+				for (const auto &signature : contract.methods)
+				{
+					const auto implementation = std::find_if(owner.methods.begin(), owner.methods.end(),
+						[&](const auto &method) { return method->name() == signature->name(); });
+					if (implementation == owner.methods.end() || (*implementation)->access != access_modifier_t::public_ ||
+						!same_signature(**implementation, *signature))
+						fail(source, std::format("class '{}' must implement public method '{}.{}' with a matching signature",
+							owner.fullname(), contract.fullname(), signature->name()));
+					binding.methods.push_back(implementation->get());
+				}
+				owner.interface_bindings.push_back(std::move(binding));
 			}
 			definition.visiting = false;
 			definition.complete = true;
@@ -955,6 +1054,8 @@ namespace
 				{
 					if (auto *object = find_declaration(input, name, _classes, "class"))
 						return construct(input, *object, input.arguments);
+					if (find_declaration(input, name, _interfaces, "interface"))
+						fail(input, "cannot instantiate an interface");
 				}
 			}
 			if (!node->resolved_function && name == array_length_name)
@@ -990,17 +1091,21 @@ namespace
 			{
 				node->receiver = expression(*member->object);
 				node->direct_dispatch = member->object->ast_type() == astnode_t::base_expression;
-				const auto *owner = object_class(*member->object, node->receiver->result_type);
-				for (const auto &method : owner->methods)
+				const auto &type = node->receiver->result_type;
+				const auto contract = _interface_types.find(type.get());
+				const auto &methods = contract != _interface_types.end() ? contract->second->methods
+					: object_class(*member->object, type)->methods;
+				for (const auto &method : methods)
 				{
 					if (method->name() != member->member)
 						continue;
-					check_member_access(*member, *static_cast<const hir_class_decl *>(method->parent), method->access, method->name());
+					if (const auto *owner = dynamic_cast<const hir_class_decl *>(method->parent))
+						check_member_access(*member, *owner, method->access, method->name());
 					node->resolved_function = method.get();
 					break;
 				}
 				if (!node->resolved_function)
-					fail(*member, std::format("class '{}' has no method '{}'", owner->fullname(), member->member));
+					fail(*member, std::format("type '{}' has no method '{}'", type->name, member->member));
 				name = member->member;
 				parameter_count = node->resolved_function->parameters.size();
 				node->result_type = node->resolved_function->return_type;
@@ -1123,8 +1228,8 @@ namespace
 			}
 			case astnode_t::null_expression:
 			{
-				if (!expected || expected->kind != type_kind_t::class_)
-					fail(source, "'null' requires an expected class type");
+				if (!object_reference(expected))
+					fail(source, "'null' requires an expected class or interface type");
 				auto node = at<hir_null_expr>(source);
 				node->result_type = expected;
 				return node;
@@ -1163,6 +1268,8 @@ namespace
 				node->target_type = type(*input.type, false);
 				if (node->target_type->kind == type_kind_t::class_)
 					return construct(input, *object_class(input, node->target_type), input.arguments);
+				if (node->target_type->kind == type_kind_t::interface_)
+					fail(source, "cannot instantiate an interface");
 				if (node->target_type->kind != type_kind_t::array_ || input.arguments.size() != 1)
 					fail(input, "allocate an array with new T[](length)");
 				node->is_array = true;
@@ -1206,7 +1313,7 @@ namespace
 				node->then_expr = expression(*input.true_expr, expected);
 				node->else_expr = expression(*input.false_expr, expected);
 				node->result_type = node->then_expr->result_type;
-				if (expected && expected->kind == type_kind_t::class_)
+				if (object_reference(expected))
 					node->result_type = expected;
 				require_type(source, node->then_expr->result_type, node->result_type);
 				if (node->result_type->is_void())
@@ -1295,8 +1402,11 @@ namespace
 		std::vector<std::map<std::string, hir_function *>> _functions;
 		std::vector<std::map<std::string, hir_enum_decl *>> _enums;
 		std::vector<std::map<std::string, hir_class_decl *>> _classes;
+		std::vector<std::map<std::string, hir_interface_decl *>> _interfaces;
 		std::vector<class_definition> _class_definitions;
+		std::vector<interface_definition> _interface_definitions;
 		std::map<const hir_type *, hir_class_decl *> _class_types;
+		std::map<const hir_type *, hir_interface_decl *> _interface_types;
 		std::map<const hir_class_decl *, std::size_t> _class_indices;
 		std::vector<std::set<std::string>> _io_aliases;
 		std::vector<std::map<std::string, binding>> _scopes;

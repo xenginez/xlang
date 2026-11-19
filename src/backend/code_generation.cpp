@@ -64,16 +64,29 @@ namespace
 				item = {types::type_t::array_, types::array_type{type_index(*type.element_type), 1}};
 			else if (type.kind == type_kind_t::enum_)
 				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
+			else if (type.kind == type_kind_t::interface_)
+			{
+				types::interface_type contract{string_index(type.name), {}};
+				for (const auto *method : type.interface_methods)
+					contract.function_indices.push_back(_functions.at(method));
+				item = {types::type_t::interface_, std::move(contract)};
+			}
 			else if (type.kind == type_kind_t::class_)
 			{
 				const auto base = type.base_class ? type_index(*type.base_class) : no_module_index;
 				types::class_type object{no_module_index, string_index(type.name), base, {}, {}, {}};
-				if (!type.virtual_methods.empty())
+				if (!type.virtual_methods.empty() || !type.interface_bindings.empty())
 				{
-					object.vtable = static_cast<std::uint32_t>(_module._vtable.entries.size());
 					module::vtable_section::entry table{index, {}};
 					for (const auto *method : type.virtual_methods)
 						table.function_indices.push_back(_functions.at(method));
+					for (const auto &binding : type.interface_bindings)
+					{
+						object.interface_indices.push_back(type_index(*binding.type));
+						for (const auto *method : binding.methods)
+							table.function_indices.push_back(_functions.at(method));
+					}
+					object.vtable = static_cast<std::uint32_t>(_module._vtable.entries.size());
 					_module._vtable.entries.push_back(std::move(table));
 				}
 				item = {types::type_t::class_, std::move(object)};
@@ -233,7 +246,8 @@ namespace
 					const auto &callee = static_cast<const mir_function_operand &>(*inst.operands[1]);
 					for (std::size_t i = 2; i < inst.operands.size(); ++i)
 						load(*inst.operands[i]);
-					write(opcode::callvirt_, _owner._functions.at(callee.function));
+					write(callee.function->is_abstract ? opcode::callinterface_ : opcode::callvirt_,
+						_owner._functions.at(callee.function));
 					return;
 				}
 				const auto &callee = static_cast<const mir_function_operand &>(*inst.operands[0]);
@@ -352,7 +366,14 @@ namespace
 
 		void write_function(const mir_function &function)
 		{
-			function_writer(*this, function, _module._code.entries.emplace_back().code);
+			auto &code = _module._code.entries.emplace_back().code;
+			if (function.is_abstract)
+			{
+				module::write_u32(code, 0);
+				module::write_u8(code, static_cast<std::uint8_t>(opcode::halt_));
+			}
+			else
+				function_writer(*this, function, code);
 		}
 
 		x::module _module;

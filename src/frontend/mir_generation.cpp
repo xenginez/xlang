@@ -569,6 +569,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	}
 	for (const auto &object : hir.classes)
 		result->add_type(std::make_shared<mir_type>(object->type->fullname, type_kind_t::class_));
+	for (const auto &contract : hir.interfaces)
+		result->add_type(std::make_shared<mir_type>(contract->type->fullname, type_kind_t::interface_));
 	for (const auto &object : hir.classes)
 	{
 		auto type = result->find_type(object->type->fullname);
@@ -585,6 +587,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		target->set_location(source->line(), source->column());
 		target->return_type = result->find_type(source->return_type->fullname);
 		target->access = source->access;
+		target->is_abstract = source->is_abstract;
 		if (source->receiver)
 		{
 			auto receiver = std::make_shared<mir_param_operand>(0);
@@ -608,10 +611,24 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		auto type = result->find_type(object->type->fullname);
 		for (const auto *method : object->virtual_methods)
 			type->virtual_methods.push_back(functions.at(method));
+		for (const auto &binding : object->interface_bindings)
+		{
+			auto &dispatch = type->interface_bindings.emplace_back();
+			dispatch.type = result->find_type(binding.type->fullname);
+			for (const auto *method : binding.methods)
+				dispatch.methods.push_back(functions.at(method));
+		}
+	}
+	for (const auto &contract : hir.interfaces)
+	{
+		auto type = result->find_type(contract->type->fullname);
+		for (const auto &signature : contract->methods)
+			type->interface_methods.push_back(functions.at(signature.get()));
 	}
 
 	for (const auto &source : hir.functions)
-		function_lowering(*source, *functions.at(source.get()), functions);
+		if (!source->is_abstract)
+			function_lowering(*source, *functions.at(source.get()), functions);
 	result->entry = functions.at(hir.entry);
 	return result;
 }

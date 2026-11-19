@@ -203,6 +203,7 @@ namespace x
 		bool is_async = false;
 		bool is_operator = false;
 		bool is_constructor = false;
+		bool is_abstract = false;
 		x::access_modifier_t access = x::access_modifier_t::public_;
 		x::qualified_t qualified = x::qualified_t::none_;
 		x::operator_t operator_kind = x::operator_t::add_;
@@ -260,6 +261,12 @@ namespace x
 	};
 
 	// HIR class declaration
+	struct hir_interface_binding
+	{
+		std::shared_ptr<hir_type> type;
+		std::vector<hir_function *> methods;
+	};
+
 	class hir_class_decl : public hir_node
 	{
 	public:
@@ -285,6 +292,7 @@ namespace x
 		std::vector<std::shared_ptr<hir_local_stmt>> fields;
 		std::vector<std::shared_ptr<hir_function>> methods;
 		std::vector<hir_function *> virtual_methods;
+		std::vector<hir_interface_binding> interface_bindings;
 		std::vector<std::shared_ptr<hir_function>> operators;
 		std::vector<std::shared_ptr<hir_class_decl>> nested_classes;
 		std::vector<std::shared_ptr<hir_struct_decl>> nested_structs;
@@ -340,6 +348,7 @@ namespace x
 
 	public:
 		x::access_modifier_t access = x::access_modifier_t::public_;
+		std::shared_ptr<hir_type> type;
 
 		std::vector<std::shared_ptr<hir_type>> base_interfaces;
 		std::vector<std::shared_ptr<hir_type_ref>> template_params;
