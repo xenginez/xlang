@@ -17,4 +17,5 @@ namespace x
 		println = 0,
 	};
 	inline constexpr std::string_view println_name = "std.io.println";
+	inline constexpr std::string_view array_length_name = "len";
 }

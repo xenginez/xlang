@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "common/bytecode.h"
 #include "hir_node.h"
 #include "mir_node.h"
 
@@ -179,9 +180,35 @@ namespace
 			}
 		}
 
-		const operand &slot(const hir_expression &value) const
+		struct address
 		{
-			return _variables.at(static_cast<const hir_identifier_expr &>(value).resolved);
+			operand base;
+			operand index;
+		};
+
+		address location(const hir_expression &value)
+		{
+			if (value.kind() == hirnode_t::expr_index)
+			{
+				const auto &element = static_cast<const hir_index_expr &>(value);
+				return {expression(*element.object), expression(*element.index)};
+			}
+			return {_variables.at(static_cast<const hir_identifier_expr &>(value).resolved), {}};
+		}
+
+		operand load(const address &target)
+		{
+			if (target.index)
+				return _builder.create_ldelem(target.base, target.index)->result;
+			return _builder.create_load(target.base)->result;
+		}
+
+		void store(const address &target, const operand &value)
+		{
+			if (target.index)
+				_builder.create_stelem(target.base, target.index, value);
+			else
+				_builder.create_store(target.base, value);
 		}
 
 		operand expression(const hir_expression &node)
@@ -203,7 +230,27 @@ namespace
 				}
 			}
 			case hirnode_t::expr_identifier:
-				return _builder.create_load(slot(node))->result;
+			case hirnode_t::expr_index:
+				return load(location(node));
+			case hirnode_t::expr_array:
+			{
+				const auto &literal = static_cast<const hir_array_expr &>(node);
+				const auto int_type = _target.parent()->type_int32;
+				const auto type = _target.parent()->find_type(node.result_type->name);
+				auto array = _builder.create_newarr(type, _builder.create_const_int(literal.elements.size(), int_type))->result;
+				for (std::size_t i = 0; i < literal.elements.size(); ++i)
+				{
+					auto value = expression(*literal.elements[i]);
+					_builder.create_stelem(array, _builder.create_const_int(i, int_type), value);
+				}
+				return array;
+			}
+			case hirnode_t::expr_new:
+			{
+				const auto &allocation = static_cast<const hir_new_expr &>(node);
+				const auto type = _target.parent()->find_type(allocation.target_type->name);
+				return _builder.create_newarr(type, expression(*allocation.array_size))->result;
+			}
 			case hirnode_t::expr_binary:
 			{
 				const auto &input = static_cast<const hir_binary_expr &>(node);
@@ -220,35 +267,37 @@ namespace
 			case hirnode_t::expr_unary:
 			{
 				const auto &input = static_cast<const hir_unary_expr &>(node);
+				if (input.op == operator_t::inc_ || input.op == operator_t::dec_)
+				{
+					const auto target = location(*input.operand);
+					auto old = load(target);
+					auto one = _builder.create_const_int(1, _target.parent()->type_int32);
+					auto result = binary(input.op == operator_t::inc_ ? operator_t::add_ : operator_t::sub_, old, one);
+					store(target, result);
+					return input.is_prefix ? result : old;
+				}
 				auto value = expression(*input.operand);
 				switch (input.op)
 				{
 				case operator_t::add_: return value;
 				case operator_t::sub_: return _builder.create_neg(value)->result;
 				case operator_t::not_: return _builder.create_eq(value, _builder.create_const_bool(false))->result;
-				case operator_t::inc_: case operator_t::dec_:
-				{
-					auto one = _builder.create_const_int(1, _target.parent()->type_int32);
-					auto result = binary(input.op == operator_t::inc_ ? operator_t::add_ : operator_t::sub_, value, one);
-					_builder.create_store(slot(*input.operand), result);
-					return input.is_prefix ? result : value;
-				}
 				default: throw std::logic_error("unsupported HIR unary operator in MIR generation");
 				}
 			}
 			case hirnode_t::expr_assign:
 			{
 				const auto &input = static_cast<const hir_assign_expr &>(node);
-				const auto &target = slot(*input.target);
+				const auto target = location(*input.target);
 				operand result;
 				if (input.op == operator_t::assign_)
 					result = expression(*input.value);
 				else
 				{
-					auto old = _builder.create_load(target)->result;
+					auto old = load(target);
 					result = binary(input.op, old, expression(*input.value));
 				}
-				_builder.create_store(target, result);
+				store(target, result);
 				return result;
 			}
 			case hirnode_t::expr_ternary:
@@ -267,6 +316,8 @@ namespace
 				if (call.resolved_function)
 					return _builder.create_call(_functions.at(call.resolved_function), arguments)->result;
 				const auto &native = static_cast<const hir_identifier_expr &>(*call.callee);
+				if (native.fullname == array_length_name)
+					return _builder.create_arrlen(arguments.front())->result;
 				return _builder.create_callnative(native.fullname, arguments, _target.parent()->type_void)->result;
 			}
 			default:
@@ -291,6 +342,15 @@ namespace
 std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 {
 	auto result = std::make_shared<mir_module>(hir.name());
+	for (const auto &[name, type] : hir.types)
+	{
+		if (type->kind != type_kind_t::array_)
+			continue;
+		auto array = std::make_shared<mir_type>(name, type_kind_t::array_);
+		array->element_type = result->find_type(type->element_type->name);
+		array->dimensions = type->dimensions;
+		result->add_type(std::move(array));
+	}
 	std::unordered_map<const hir_function *, mir_function *> functions;
 	for (const auto &source : hir.functions)
 	{

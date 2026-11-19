@@ -585,10 +585,8 @@ void x::ast_visitor::visit(index_expression &node)
 
 void x::ast_visitor::visit(array_expression &node)
 {
-	if (node.element)
-	{
-		node.element->accept(*this);
-	}
+	for (const auto &element : node.elements)
+		element->accept(*this);
 }
 
 void x::ast_visitor::visit(object_expression &node)
@@ -804,6 +802,8 @@ void x::copy_visitor::visit(base_type &node)
 void x::copy_visitor::visit(array_type &node)
 {
 	auto _node = std::make_shared<array_type>(node.line(), node.column());
+	_node->dimensions = node.dimensions;
+	_node->has_fixed_length = node.has_fixed_length;
 	if (node.element_type)
 	{
 		node.element_type->accept(*this);
@@ -1468,6 +1468,7 @@ void x::copy_visitor::visit(unary_expression &node)
 {
 	auto _node = std::make_shared<unary_expression>(node.line(), node.column());
 	_node->op = node.op;
+	_node->is_prefix = node.is_prefix;
 	if (node.operand)
 	{
 		node.operand->accept(*this);
@@ -1563,10 +1564,10 @@ void x::copy_visitor::visit(index_expression &node)
 void x::copy_visitor::visit(array_expression &node)
 {
 	auto _node = std::make_shared<array_expression>(node.line(), node.column());
-	if (node.element)
+	for (const auto &element : node.elements)
 	{
-		node.element->accept(*this);
-		_node->element = std::dynamic_pointer_cast<x::expression>(pop());
+		element->accept(*this);
+		_node->elements.push_back(std::dynamic_pointer_cast<x::expression>(pop()));
 	}
 	push(_node);
 }

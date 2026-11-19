@@ -344,7 +344,8 @@ std::shared_ptr<x::type_node> x::parser::parse_array_type()
 		size_t dimensions = 0;
 
 		auto tk = peek();
-		if (tk.is_integer() || tk.is_unsigned())
+		const bool has_fixed_length = tk.is_integer() || tk.is_unsigned();
+		if (has_fixed_length)
 		{
 			get();
 			const auto value = tk.value();
@@ -364,6 +365,7 @@ std::shared_ptr<x::type_node> x::parser::parse_array_type()
 		auto array_type = std::make_shared<x::array_type>(base_type->line(), base_type->column());
 		array_type->element_type = base_type;
 		array_type->dimensions = dimensions;
+		array_type->has_fixed_length = has_fixed_length;
 		base_type = array_type;
 	}
 
@@ -2378,7 +2380,7 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 	{
 		auto array = std::make_shared<x::array_expression>(prev().line(), prev().column());
 
-		if (!check(x::operator_t::rightbracket_))
+		while (!check(x::operator_t::rightbracket_))
 		{
 			auto element = parse_expression();
 			if (!element)
@@ -2386,7 +2388,9 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 				error("expected expression in array initializer");
 				return array;
 			}
-			array->element = element;
+			array->elements.push_back(std::move(element));
+			if (!match(x::operator_t::comma_))
+				break;
 		}
 
 		if (!match(x::operator_t::rightbracket_))

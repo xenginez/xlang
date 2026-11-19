@@ -47,11 +47,19 @@ namespace
 
 		std::uint32_t type_index(const mir_type &type)
 		{
-			auto [entry, inserted] = _types.try_emplace(type.name, static_cast<std::uint32_t>(_module._type.entries.size()));
-			if (inserted)
-				_module._type.entries.push_back({module::type_section::type_t::base_,
-					module::type_section::base_type{string_index(type.name)}});
-			return entry->second;
+			if (const auto existing = _types.find(type.name); existing != _types.end())
+				return existing->second;
+
+			using types = module::type_section;
+			types::entry item;
+			if (type.kind == type_kind_t::array_)
+				item = {types::type_t::array_, types::array_type{type_index(*type.element_type), 1}};
+			else
+				item = {types::type_t::base_, types::base_type{string_index(type.name)}};
+			const auto index = static_cast<std::uint32_t>(_module._type.entries.size());
+			_module._type.entries.push_back(std::move(item));
+			_types.emplace(type.name, index);
+			return index;
 		}
 
 		void write_signature(const mir_function &function, std::uint32_t code_index)
@@ -182,7 +190,7 @@ namespace
 					throw std::logic_error("unknown native function in MIR");
 			}
 
-			static opcode arithmetic_opcode(instruction operation)
+			static opcode stack_opcode(instruction operation)
 			{
 				switch (operation)
 				{
@@ -198,6 +206,9 @@ namespace
 				case instruction::inst_le: return opcode::le_;
 				case instruction::inst_gt: return opcode::gt_;
 				case instruction::inst_ge: return opcode::ge_;
+				case instruction::inst_arrlen: return opcode::arrlen_;
+				case instruction::inst_ldelem: return opcode::ldelem_;
+				case instruction::inst_stelem: return opcode::stelem_;
 				default: throw std::logic_error("unsupported MIR operation in bytecode generation");
 				}
 			}
@@ -230,10 +241,14 @@ namespace
 				case instruction::inst_call: case instruction::inst_callnative:
 					emit_call(inst);
 					break;
+				case instruction::inst_newarr:
+					load(*args[0]);
+					write(opcode::newarr_, _owner.type_index(*inst.result_type));
+					break;
 				default:
 					for (const auto &arg : args)
 						load(*arg);
-					write(arithmetic_opcode(inst.opcode()));
+					write(stack_opcode(inst.opcode()));
 					break;
 				}
 				if (inst.result)

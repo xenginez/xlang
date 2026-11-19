@@ -11,7 +11,33 @@ namespace
 {
 	using namespace x;
 	using opcode = bytecode_t;
-	using value = std::variant<std::monostate, std::int32_t, bool, std::string_view>;
+	struct array_storage;
+	using array_ref = std::shared_ptr<array_storage>;
+	using value = std::variant<std::monostate, std::int32_t, bool, std::string_view, array_ref>;
+
+	struct value_type
+	{
+		basetype_t base = basetype_t::void_;
+		bool is_array = false;
+		bool operator==(const value_type &) const = default;
+	};
+
+	struct array_storage
+	{
+		basetype_t element_type;
+		std::vector<value> elements;
+		std::size_t &live_elements;
+
+		array_storage(basetype_t type, std::size_t count, const value &initial, std::size_t &used)
+			: element_type(type), elements(count, initial), live_elements(used)
+		{
+			live_elements += count;
+		}
+
+		array_storage(const array_storage &) = delete;
+		array_storage &operator=(const array_storage &) = delete;
+		~array_storage() { live_elements -= elements.size(); }
+	};
 
 	constexpr std::size_t max_frames = 1024;
 	constexpr std::size_t max_values = 1024 * 1024;
@@ -26,8 +52,8 @@ namespace
 	{
 		const std::vector<std::byte> *code;
 		std::uint32_t local_count;
-		std::vector<basetype_t> parameters;
-		basetype_t result = basetype_t::void_;
+		std::vector<value_type> parameters;
+		value_type result;
 	};
 
 	std::uint32_t read_u32(const std::vector<std::byte> &code, int &offset)
@@ -53,11 +79,13 @@ namespace
 		case opcode::ldc_i32_: case opcode::ldc_str_:
 		case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
 		case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callnative_:
+		case opcode::newarr_:
 			return {op, read_u32(code, offset)};
 		case opcode::ret_: case opcode::ldc_true_: case opcode::ldc_false_:
 		case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
 		case opcode::div_i32_: case opcode::mod_i32_: case opcode::neg_i32_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
+		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_:
 			return {op};
 		default:
 			invalid("unsupported bytecode instruction");
@@ -71,13 +99,27 @@ namespace
 		const auto &entry = mod._type.entries[index];
 		const auto *type = std::get_if<module::type_section::base_type>(&entry.info);
 		if (!type || type->name >= mod._string.strings.size())
-			invalid("invalid scalar type in function signature");
+			invalid("invalid scalar type in module");
 
 		const auto &name = mod._string.strings[type->name];
 		if (name == "int32") return basetype_t::int32_;
 		if (name == "bool") return basetype_t::bool_;
 		if (name == "string") return basetype_t::string_;
-		invalid("unsupported scalar type in function signature");
+		invalid("unsupported scalar type in module");
+	}
+
+	value_type read_type(const module &mod, std::uint32_t index)
+	{
+		if (index >= mod._type.entries.size())
+			invalid("invalid type index");
+		const auto &entry = mod._type.entries[index];
+		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
+		{
+			if (array->dimensions != 1)
+				invalid("unsupported array dimensions");
+			return {scalar_type(mod, array->type_index), true};
+		}
+		return {scalar_type(mod, index)};
 	}
 
 	function read_function(const module &mod, const module::function_section::entry &entry, std::size_t remaining_parameters)
@@ -97,11 +139,11 @@ namespace
 		const auto count = read_u32(code, offset);
 		if (count > (code.size() - code_start) / 5 || count > max_values)
 			invalid("invalid local slot count");
-		function result{&code, count, {}};
+		function result{&code, count, {}, {}};
 		for (auto parameter : signature->params)
-			result.parameters.push_back(scalar_type(mod, parameter));
+			result.parameters.push_back(read_type(mod, parameter));
 		if (!signature->results.empty())
-			result.result = scalar_type(mod, signature->results[0]);
+			result.result = read_type(mod, signature->results[0]);
 		return result;
 	}
 
@@ -137,6 +179,10 @@ namespace
 				if (arg != static_cast<std::uint32_t>(builtin_function::println))
 					invalid("unsupported native function");
 				break;
+			case opcode::newarr_:
+				if (!read_type(mod, arg).is_array)
+					invalid("array allocation requires an array type");
+				break;
 			case opcode::jmp_: case opcode::jz_:
 				jumps.push_back(arg);
 				break;
@@ -171,14 +217,38 @@ namespace
 		return index;
 	}
 
-	void expect_type(const value &input, basetype_t type)
+	value_type type_of(const value &input)
 	{
-		const bool valid =
-			(type == basetype_t::int32_ && std::holds_alternative<std::int32_t>(input)) ||
-			(type == basetype_t::bool_ && std::holds_alternative<bool>(input)) ||
-			(type == basetype_t::string_ && std::holds_alternative<std::string_view>(input));
-		if (!valid)
+		if (std::holds_alternative<std::int32_t>(input)) return {basetype_t::int32_};
+		if (std::holds_alternative<bool>(input)) return {basetype_t::bool_};
+		if (std::holds_alternative<std::string_view>(input)) return {basetype_t::string_};
+		if (const auto *array = std::get_if<array_ref>(&input))
+			return {(*array)->element_type, true};
+		invalid("unexpected uninitialized value");
+	}
+
+	void expect_type(const value &input, value_type type)
+	{
+		if (type_of(input) != type)
 			invalid("unexpected value type in bytecode");
+	}
+
+	value default_value(basetype_t type)
+	{
+		switch (type)
+		{
+		case basetype_t::int32_: return std::int32_t{0};
+		case basetype_t::bool_: return false;
+		case basetype_t::string_: return std::string_view{};
+		default: invalid("unsupported array element type");
+		}
+	}
+
+	value &element_at(const array_ref &array, std::int32_t index)
+	{
+		if (index < 0 || static_cast<std::size_t>(index) >= array->elements.size())
+			invalid("array index out of bounds");
+		return array->elements[index];
 	}
 
 	std::int32_t checked_int(std::int64_t number)
@@ -214,7 +284,8 @@ namespace
 			}
 
 			const auto &entry = _functions[entry_index(mod)];
-			if (!entry.parameters.empty() || (entry.result != basetype_t::int32_ && entry.result != basetype_t::void_))
+			if (!entry.parameters.empty() || entry.result.is_array
+				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
 			call(entry);
 		}
@@ -256,10 +327,32 @@ namespace
 					if (!_output)
 						invalid("cannot write standard output");
 					break;
+				case opcode::newarr_:
+					allocate_array(read_type(_module, arg).base);
+					break;
+				case opcode::arrlen_:
+					push(static_cast<std::int32_t>(pop_as<array_ref>()->elements.size()));
+					break;
+				case opcode::ldelem_:
+				{
+					const auto index = pop_as<std::int32_t>();
+					const auto array = pop_as<array_ref>();
+					push(element_at(array, index));
+					break;
+				}
+				case opcode::stelem_:
+				{
+					const auto input = pop();
+					const auto index = pop_as<std::int32_t>();
+					const auto array = pop_as<array_ref>();
+					expect_type(input, {array->element_type});
+					element_at(array, index) = input;
+					break;
+				}
 				case opcode::ret_:
 				{
 					const auto result = frame.target->result;
-					const auto expects_value = result != basetype_t::void_;
+					const auto expects_value = result.base != basetype_t::void_;
 					if (_stack.size() - frame.stack_base != static_cast<std::size_t>(expects_value))
 						invalid("invalid operand stack at return");
 					value returned;
@@ -280,7 +373,7 @@ namespace
 				{
 					const auto right = pop();
 					const auto left = pop();
-					if (left.index() != right.index())
+					if (type_of(left) != type_of(right))
 						invalid("cannot compare different types");
 					push(op == opcode::eq_ ? left == right : left != right);
 					break;
@@ -300,6 +393,17 @@ namespace
 			std::vector<value> locals;
 			int pc = code_start;
 		};
+
+		void allocate_array(basetype_t element_type)
+		{
+			const auto length = pop_as<std::int32_t>();
+			if (length < 0)
+				invalid("array length cannot be negative");
+			const auto count = static_cast<std::size_t>(length);
+			if (count > max_values - _array_slots)
+				invalid("array allocation limit exceeded");
+			push(std::make_shared<array_storage>(element_type, count, default_value(element_type), _array_slots));
+		}
 
 		void call(const function &target)
 		{
@@ -374,6 +478,8 @@ namespace
 		const module &_module;
 		std::ostream &_output;
 		std::vector<function> _functions;
+		// Storage records update this counter when the last array reference is released.
+		std::size_t _array_slots = 0;
 		std::vector<frame> _frames;
 		std::vector<value> _stack;
 		std::size_t _slot_count = 0;

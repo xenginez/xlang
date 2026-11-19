@@ -166,7 +166,8 @@ namespace x
 	public:
 		array_type(size_t line, size_t column) : type_node(x::astnode_t::array_type, line, column) {}
 		std::shared_ptr<type_node> element_type;
-		size_t dimensions;
+		size_t dimensions = 0;
+		bool has_fixed_length = false;
 		void accept(ast_visitor &visitor) override;
 	};
 
@@ -610,7 +611,7 @@ namespace x
 	{
 	public:
 		array_expression(size_t line, size_t column) : expression(x::astnode_t::array_expression, line, column) {}
-		std::shared_ptr<ast_node> element;
+		std::vector<std::shared_ptr<expression>> elements;
 		void accept(ast_visitor &visitor) override;
 	};
 

@@ -1005,15 +1005,12 @@ std::shared_ptr<x::mir_instruction> x::mir_builder::create_stfield(std::shared_p
 }
 
 // Array operations
-std::shared_ptr<x::mir_instruction> x::mir_builder::create_newarr(std::shared_ptr<x::mir_type> element_type, std::shared_ptr<x::mir_operand> size)
+std::shared_ptr<x::mir_instruction> x::mir_builder::create_newarr(std::shared_ptr<x::mir_type> array_type, std::shared_ptr<x::mir_operand> size)
 {
 	auto inst = std::make_shared<mir_instruction>(x::mirnode_t::inst_newarr);
 	inst->operands.push_back(size);
 
-	auto arr_type = std::make_shared<mir_type>(element_type->name + "[]", x::type_kind_t::array_);
-	arr_type->element_type = element_type;
-	arr_type->dimensions = 1;
-	create_result(inst, arr_type);
+	create_result(inst, std::move(array_type));
 	return insert_instruction(inst);
 }
 
@@ -1045,7 +1042,7 @@ std::shared_ptr<x::mir_instruction> x::mir_builder::create_arrlen(std::shared_pt
 	inst->operands.push_back(array);
 	if (_function && _function->parent())
 	{
-		create_result(inst, _function->parent()->type_int64);
+		create_result(inst, _function->parent()->type_int32);
 	}
 	return insert_instruction(inst);
 }

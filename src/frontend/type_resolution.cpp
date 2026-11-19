@@ -673,12 +673,22 @@ void x::type_resolution::visit(array_expression &node)
 {
 	base_t::visit(node);
 
-	auto element_type = _table->lookup_type_cache(node.element);
+	auto element_type = node.elements.empty() ? nullptr : _table->lookup_type_cache(node.elements.front());
 	if (!element_type)
 	{
 		error("Type resolution failed: unable to resolve element type in array expression",
 			  _table->current_scope()->path(), node.line(), node.column());
 		return;
+	}
+
+	for (const auto &element : node.elements)
+	{
+		if (!_table->is_same_type(element_type, _table->lookup_type_cache(element)))
+		{
+			error("Array elements must have the same type", _table->current_scope()->path(),
+				  element->line(), element->column());
+			return;
+		}
 	}
 
 	std::string array_type_name = std::format("{}[]", element_type->name);

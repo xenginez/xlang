@@ -78,6 +78,12 @@ namespace
 
 		std::shared_ptr<hir_type> type(const type_node &node, bool allow_void)
 		{
+			if (const auto *array = dynamic_cast<const x::array_type *>(&node))
+			{
+				if (array->has_fixed_length)
+					fail(node, "array types use T[]; supply the length when allocating");
+				return array_type_for(node, type(*array->element_type, false));
+			}
 			if (const auto *base = dynamic_cast<const base_type *>(&node))
 			{
 				switch (base->type_kind)
@@ -94,7 +100,21 @@ namespace
 			}
 			if (const auto *name = dynamic_cast<const identifier_type *>(&node); name && name->name == "int")
 				return _module->type_int32;
-			fail(node, "supported types are int32, bool, string and void");
+			fail(node, "supported types are int32, bool, string, their array types and void");
+		}
+
+		std::shared_ptr<hir_type> array_type_for(const ast_node &source, const std::shared_ptr<hir_type> &element)
+		{
+			if (!element->is_base() || element->is_void())
+				fail(source, "arrays require scalar elements of type int32, bool or string");
+			const auto name = element->name + "[]";
+			if (auto existing = _module->find_type(name))
+				return existing;
+			auto result = std::make_shared<hir_type>(name, type_kind_t::array_);
+			result->element_type = element;
+			result->dimensions = 1;
+			_module->add_type(result);
+			return result;
 		}
 
 		void require_type(const ast_node &node, const std::shared_ptr<hir_type> &actual,
@@ -279,8 +299,11 @@ namespace
 					fail(source, std::format("duplicate local variable '{}'", input.name));
 				auto node = at<hir_local_stmt>(source);
 				node->name = input.name;
-				node->init_value = expression(*input.initializer);
-				node->type = input.type ? type(*input.type, false) : node->init_value->result_type;
+				if (input.type)
+					node->type = type(*input.type, false);
+				node->init_value = expression(*input.initializer, node->type);
+				if (!node->type)
+					node->type = node->init_value->result_type;
 				if (node->type->is_void())
 					fail(source, "cannot initialize a variable with a void expression");
 				require_type(source, node->init_value->result_type, node->type);
@@ -322,7 +345,7 @@ namespace
 				if (input.expressions.size() > 1)
 					fail(source, "multiple return values are not supported");
 				if (!input.expressions.empty())
-					node->value = expression(*input.expressions.front());
+					node->value = expression(*input.expressions.front(), _function->return_type);
 				if (node->value && node->value->result_type->is_void())
 					fail(source, "cannot return a void expression");
 				require_type(source, node->value ? node->value->result_type : _module->type_void, _function->return_type);
@@ -361,6 +384,20 @@ namespace
 				parameter_count = node->resolved_function->parameters.size();
 				node->result_type = node->resolved_function->return_type;
 			}
+			else if (name == array_length_name)
+			{
+				if (input.arguments.size() != 1)
+					fail(input, "len expects exactly one array argument");
+				auto argument = expression(*input.arguments.front());
+				if (argument->result_type->kind != type_kind_t::array_)
+					fail(*input.arguments.front(), "len expects an array");
+				auto callee = at<hir_identifier_expr>(*input.callee);
+				callee->fullname = array_length_name;
+				node->callee = std::move(callee);
+				node->result_type = _module->type_int32;
+				node->arguments.push_back(std::move(argument));
+				return node;
+			}
 			else if (const auto dot = name.find('.'); dot != std::string::npos
 				&& name.substr(dot + 1) == "println" && _io_aliases[_source_index].contains(name.substr(0, dot)))
 			{
@@ -379,16 +416,36 @@ namespace
 				fail(input, std::format("'{}' expects {} argument(s), got {}", name, parameter_count, input.arguments.size()));
 			for (std::size_t i = 0; i < parameter_count; ++i)
 			{
-				auto argument = expression(*input.arguments[i]);
 				const auto &expected = node->resolved_function
 					? node->resolved_function->parameters[i]->type : _module->type_string;
+				auto argument = expression(*input.arguments[i], expected);
 				require_type(*input.arguments[i], argument->result_type, expected);
 				node->arguments.push_back(std::move(argument));
 			}
 			return node;
 		}
 
-		std::shared_ptr<hir_expression> expression(const ast_node &source)
+		std::shared_ptr<hir_expression> array_literal(const array_expression &input, const std::shared_ptr<hir_type> &expected)
+		{
+			auto node = at<hir_array_expr>(input);
+			if (expected && expected->kind == type_kind_t::array_)
+				node->element_type = expected->element_type;
+
+			for (const auto &element : input.elements)
+			{
+				auto lowered = expression(*element, node->element_type);
+				if (!node->element_type)
+					node->element_type = lowered->result_type;
+				require_type(*element, lowered->result_type, node->element_type);
+				node->elements.push_back(std::move(lowered));
+			}
+			if (!node->element_type)
+				fail(input, "an empty array literal requires an array type");
+			node->result_type = array_type_for(input, node->element_type);
+			return node;
+		}
+
+		std::shared_ptr<hir_expression> expression(const ast_node &source, const std::shared_ptr<hir_type> &expected = {})
 		{
 			switch (source.ast_type())
 			{
@@ -424,6 +481,34 @@ namespace
 				node->is_lvalue = true;
 				return node;
 			}
+			case astnode_t::array_expression:
+				return array_literal(static_cast<const array_expression &>(source), expected);
+			case astnode_t::index_expression:
+			{
+				const auto &input = static_cast<const index_expression &>(source);
+				auto node = at<hir_index_expr>(input);
+				node->object = expression(*input.object);
+				if (node->object->result_type->kind != type_kind_t::array_)
+					fail(*input.object, "indexing requires an array");
+				node->index = expression(*input.index);
+				require_type(*input.index, node->index->result_type, _module->type_int32);
+				node->result_type = node->object->result_type->element_type;
+				node->is_lvalue = true;
+				return node;
+			}
+			case astnode_t::new_expression:
+			{
+				const auto &input = static_cast<const new_expression &>(source);
+				auto node = at<hir_new_expr>(input);
+				node->target_type = type(*input.type, false);
+				if (node->target_type->kind != type_kind_t::array_ || input.arguments.size() != 1)
+					fail(input, "allocate an array with new T[](length)");
+				node->is_array = true;
+				node->array_size = expression(*input.arguments.front());
+				require_type(*input.arguments.front(), node->array_size->result_type, _module->type_int32);
+				node->result_type = node->target_type;
+				return node;
+			}
 			case astnode_t::binary_expression:
 				return lower_binary(static_cast<const binary_expression &>(source));
 			case astnode_t::unary_expression:
@@ -433,10 +518,10 @@ namespace
 				const auto &input = static_cast<const assignment_expression &>(source);
 				auto node = at<hir_assign_expr>(source);
 				node->target = expression(*input.target);
-				node->value = expression(*input.value);
+				node->value = expression(*input.value, node->target->result_type);
 				node->op = input.op;
 				if (!node->target->is_lvalue)
-					fail(source, "assignment target must be a local variable or parameter");
+					fail(source, "assignment target must be a variable, parameter or array element");
 				node->result_type = node->target->result_type;
 				require_type(source, node->value->result_type, node->result_type);
 				switch (input.op)
@@ -456,8 +541,8 @@ namespace
 				const auto &input = static_cast<const ternary_expression &>(source);
 				auto node = at<hir_ternary_expr>(source);
 				node->condition = condition(*input.condition);
-				node->then_expr = expression(*input.true_expr);
-				node->else_expr = expression(*input.false_expr);
+				node->then_expr = expression(*input.true_expr, expected);
+				node->else_expr = expression(*input.false_expr, expected);
 				node->result_type = node->then_expr->result_type;
 				if (node->result_type->is_void())
 					fail(source, "conditional expressions must produce a value");
@@ -484,7 +569,7 @@ namespace
 			case operator_t::not_: node->result_type = _module->type_bool; break;
 			case operator_t::inc_: case operator_t::dec_:
 				if (!node->operand->is_lvalue)
-					fail(input, "increment or decrement requires a variable");
+					fail(input, "increment or decrement requires a variable, parameter or array element");
 				[[fallthrough]];
 			case operator_t::add_: case operator_t::sub_:
 				node->result_type = _module->type_int32;

@@ -154,3 +154,58 @@ expect_command(1 "" "invalid UTF-8 sequence" "${XC}" bad_utf8.x)
 string(REPEAT "(" 300 nested)
 file(WRITE "${work}/deep.x" "func main() -> int32 { return ${nested}")
 expect_command(1 "" "syntax nesting limit exceeded" "${XC}" deep.x)
+
+file(WRITE "${work}/dependencies/array_math.x" [=[
+public func update(items: int[]) -> int32[] {
+	var index = 0;
+	items[index++] = 5;
+	items[index++] += 10;
+	var previous = items[index++]++;
+	if (index == 3 && previous == 12) { return items; }
+	return [];
+}
+]=])
+file(WRITE "${work}/arrays.x" [=[
+import "./dependencies/array_math.x" as math;
+
+func empty(values: int32[]) -> bool { return len(values) == 0; }
+
+func main() -> int32 {
+	var original = [1, 10, 12,];
+	var alias = math.update(original);
+	var buffer = new int32[](len(alias));
+	var flags: bool[] = true ? [] : [false];
+	var strings = new string[](1);
+	var words = ["xlang", strings[0]];
+	var booleans = new bool[](1);
+	if (alias != original || buffer == original || !empty([]) || len(flags) != 0
+		|| words[1] != "" || words[0] != "xlang" || booleans[0] || buffer[0] != 0) {
+		return 99;
+	}
+	++buffer[0];
+	return original[0] + alias[1] + alias[2] + len(buffer) + buffer[0];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" arrays.x)
+expect_command(42 "" "^$" "${X}" run arrays.xmod)
+
+file(WRITE "${work}/bad_elements.x" "func main() { var items = [1, true]; }")
+expect_command(1 "" "expected int32, got bool" "${XC}" bad_elements.x)
+
+file(WRITE "${work}/bad_index.x" "func main() { var items = [1]; items[true] = 2; }")
+expect_command(1 "" "expected int32, got bool" "${XC}" bad_index.x)
+
+file(WRITE "${work}/untyped_empty.x" "func main() { var items = []; }")
+expect_command(1 "" "empty array literal requires an array type" "${XC}" untyped_empty.x)
+
+file(WRITE "${work}/out_of_bounds.x" "func main() -> int32 { var items = [1]; return items[-1]; }")
+expect_command(0 "" "^$" "${XC}" out_of_bounds.x)
+expect_command(1 "" "array index out of bounds" "${X}" run out_of_bounds.xmod)
+
+file(WRITE "${work}/bad_store.x" "func main() { var items: int32[] = []; items[0] = 1; }")
+expect_command(0 "" "^$" "${XC}" bad_store.x)
+expect_command(1 "" "array index out of bounds" "${X}" run bad_store.xmod)
+
+file(WRITE "${work}/bad_length.x" "func main() { var items = new bool[](-1); }")
+expect_command(0 "" "^$" "${XC}" bad_length.x)
+expect_command(1 "" "array length cannot be negative" "${X}" run bad_length.xmod)

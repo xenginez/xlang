@@ -455,7 +455,7 @@ namespace x
 		std::shared_ptr<mir_instruction> create_stfield(std::shared_ptr<mir_operand> object, uint32_t field_index, std::shared_ptr<mir_operand> value);
 
 		// Array operations
-		std::shared_ptr<mir_instruction> create_newarr(std::shared_ptr<mir_type> element_type, std::shared_ptr<mir_operand> size);
+		std::shared_ptr<mir_instruction> create_newarr(std::shared_ptr<mir_type> array_type, std::shared_ptr<mir_operand> size);
 		std::shared_ptr<mir_instruction> create_ldelem(std::shared_ptr<mir_operand> array, std::shared_ptr<mir_operand> index);
 		std::shared_ptr<mir_instruction> create_stelem(std::shared_ptr<mir_operand> array, std::shared_ptr<mir_operand> index, std::shared_ptr<mir_operand> value);
 		std::shared_ptr<mir_instruction> create_arrlen(std::shared_ptr<mir_operand> array);
