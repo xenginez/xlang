@@ -1,5 +1,6 @@
 #include "mir_generation.h"
 
+#include <algorithm>
 #include <format>
 #include <stdexcept>
 #include <unordered_map>
@@ -344,7 +345,8 @@ namespace
 				switch (literal.literal_type)
 				{
 				case basetype_t::int32_:
-					return _builder.create_const_int(std::get<std::int64_t>(literal.value), _target.parent()->type_int32);
+					return _builder.create_const_int(std::get<std::int64_t>(literal.value),
+						_target.parent()->find_type(node.result_type->fullname));
 				case basetype_t::bool_:
 					return _builder.create_const_bool(std::get<bool>(literal.value));
 				case basetype_t::string_:
@@ -359,7 +361,7 @@ namespace
 			{
 				const auto &literal = static_cast<const hir_array_expr &>(node);
 				const auto int_type = _target.parent()->type_int32;
-				const auto type = _target.parent()->find_type(node.result_type->name);
+				const auto type = _target.parent()->find_type(node.result_type->fullname);
 				auto array = _builder.create_newarr(type, _builder.create_const_int(literal.elements.size(), int_type))->result;
 				for (std::size_t i = 0; i < literal.elements.size(); ++i)
 				{
@@ -371,8 +373,17 @@ namespace
 			case hirnode_t::expr_new:
 			{
 				const auto &allocation = static_cast<const hir_new_expr &>(node);
-				const auto type = _target.parent()->find_type(allocation.target_type->name);
+				const auto type = _target.parent()->find_type(allocation.target_type->fullname);
 				return _builder.create_newarr(type, expression(*allocation.array_size))->result;
+			}
+			case hirnode_t::expr_cast:
+			{
+				const auto &cast = static_cast<const hir_cast_expr &>(node);
+				auto type = _target.parent()->find_type(cast.target_type->fullname);
+				auto value = expression(*cast.operand);
+				if (type->kind == type_kind_t::enum_)
+					return _builder.create_cast(value, type)->result;
+				return _builder.create_conv(value, type)->result;
 			}
 			case hirnode_t::expr_binary:
 			{
@@ -427,7 +438,7 @@ namespace
 			{
 				const auto &input = static_cast<const hir_ternary_expr &>(node);
 				auto value = expression(*input.condition);
-				return conditional(value, _target.parent()->find_type(node.result_type->name),
+				return conditional(value, _target.parent()->find_type(node.result_type->fullname),
 					[&] { return expression(*input.then_expr); }, [&] { return expression(*input.else_expr); });
 			}
 			case hirnode_t::expr_call:
@@ -465,12 +476,21 @@ namespace
 std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 {
 	auto result = std::make_shared<mir_module>(hir.name());
+	for (const auto &enumeration : hir.enums)
+	{
+		auto type = std::make_shared<mir_type>(enumeration->type->fullname, type_kind_t::enum_);
+		for (const auto &member : enumeration->values)
+			type->enum_values.push_back(member.second);
+		std::sort(type->enum_values.begin(), type->enum_values.end());
+		type->enum_values.erase(std::unique(type->enum_values.begin(), type->enum_values.end()), type->enum_values.end());
+		result->add_type(std::move(type));
+	}
 	for (const auto &[name, type] : hir.types)
 	{
 		if (type->kind != type_kind_t::array_)
 			continue;
 		auto array = std::make_shared<mir_type>(name, type_kind_t::array_);
-		array->element_type = result->find_type(type->element_type->name);
+		array->element_type = result->find_type(type->element_type->fullname);
 		array->dimensions = type->dimensions;
 		result->add_type(std::move(array));
 	}
@@ -480,13 +500,13 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		auto target = std::make_shared<mir_function>(source->name());
 		target->set_fullname(source->fullname());
 		target->set_location(source->line(), source->column());
-		target->return_type = result->find_type(source->return_type->name);
+		target->return_type = result->find_type(source->return_type->fullname);
 		target->access = source->access;
 		for (const auto &param : source->parameters)
 		{
 			auto argument = std::make_shared<mir_param_operand>(param->index);
 			argument->name = param->name;
-			argument->set_type(result->find_type(param->type->name));
+			argument->set_type(result->find_type(param->type->fullname));
 			target->parameters.push_back(std::move(argument));
 		}
 		functions.emplace(source.get(), target.get());

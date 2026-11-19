@@ -644,7 +644,7 @@ std::shared_ptr<x::declaration> x::parser::parse_enum_declaration()
 			break;
 		}
 
-		std::string value_name = prev().value();
+		const auto name_token = prev();
 		std::shared_ptr<x::expression> value_expression = nullptr;
 
 		if (match(x::operator_t::assign_))
@@ -657,8 +657,8 @@ std::shared_ptr<x::declaration> x::parser::parse_enum_declaration()
 			}
 		}
 
-		auto value_node = std::make_shared<x::enumvalue_node>(prev().line(), prev().column());
-		value_node->name = value_name;
+		auto value_node = std::make_shared<x::enumvalue_node>(name_token.line(), name_token.column());
+		value_node->name = name_token.value();
 		value_node->value = value_expression;
 		enum_node->values.push_back(value_node);
 
@@ -2185,11 +2185,27 @@ std::shared_ptr<x::expression> x::parser::parse_shift()
 	if (!left)
 		return nullptr;
 
-	while (match(x::operator_t::sleft_) || match(x::operator_t::sright_))
+	while (true)
 	{
+		x::operator_t op;
+		if (match(x::operator_t::sleft_) || match(x::operator_t::sright_))
+			op = prev().get_operator();
+		else
+		{
+			const auto first = peek();
+			if (_current + 1 >= _tokens.size() ||
+				(!first.is(x::operator_t::less_) && !first.is(x::operator_t::gre_)))
+				break;
+			const auto &second = _tokens[_current + 1];
+			if (!second.is(first.get_operator()) || second.line() != first.line() ||
+				second.column() != first.column() + 1)
+				break;
+			op = first.is(x::operator_t::less_) ? x::operator_t::sleft_ : x::operator_t::sright_;
+			_current += 2;
+		}
 		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
 		binary->left = left;
-		binary->op = prev().get_operator();
+		binary->op = op;
 		binary->right = parse_additive();
 		if (!binary->right)
 		{
@@ -2513,6 +2529,11 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 		}
 
 		cast->operand = parse_expression();
+		if (!cast->operand)
+		{
+			error("expected an expression in cast");
+			return cast;
+		}
 
 		if (!match(x::operator_t::rightparent_))
 		{

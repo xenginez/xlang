@@ -41,8 +41,8 @@ namespace x
 			};
 			struct enum_type
 			{
-				std::uint32_t name;			  // string section index
-				std::vector<uint32_t> values; // global section indices
+				std::uint32_t name; // string section index
+				std::vector<std::int32_t> values; // sorted, distinct underlying values
 			};
 			struct using_type
 			{

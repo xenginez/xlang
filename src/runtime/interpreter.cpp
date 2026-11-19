@@ -1,7 +1,9 @@
 #include "interpreter.h"
 
+#include <algorithm>
 #include <bit>
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 
@@ -13,12 +15,19 @@ namespace
 	using opcode = bytecode_t;
 	struct array_storage;
 	using array_ref = std::shared_ptr<array_storage>;
-	using value = std::variant<std::monostate, std::int32_t, bool, std::string_view, array_ref>;
+	struct enum_value
+	{
+		std::uint32_t type_index;
+		std::int32_t number;
+		bool operator==(const enum_value &) const = default;
+	};
+	using value = std::variant<std::monostate, std::int32_t, bool, std::string_view, array_ref, enum_value>;
 
 	struct value_type
 	{
 		basetype_t base = basetype_t::void_;
 		bool is_array = false;
+		std::optional<std::uint32_t> enum_index;
 		bool operator==(const value_type &) const = default;
 	};
 
@@ -79,13 +88,13 @@ namespace
 		case opcode::ldc_i32_: case opcode::ldc_str_:
 		case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
 		case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callnative_:
-		case opcode::newarr_:
+		case opcode::newarr_: case opcode::cast_:
 			return {op, read_u32(code, offset)};
 		case opcode::ret_: case opcode::ldc_true_: case opcode::ldc_false_:
 		case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
 		case opcode::div_i32_: case opcode::mod_i32_: case opcode::neg_i32_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
-		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_:
+		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_: case opcode::conv_i32_:
 			return {op};
 		default:
 			invalid("unsupported bytecode instruction");
@@ -113,6 +122,8 @@ namespace
 		if (index >= mod._type.entries.size())
 			invalid("invalid type index");
 		const auto &entry = mod._type.entries[index];
+		if (std::holds_alternative<module::type_section::enum_type>(entry.info))
+			return {basetype_t::int32_, false, index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
 			if (array->dimensions != 1)
@@ -183,6 +194,10 @@ namespace
 				if (!read_type(mod, arg).is_array)
 					invalid("array allocation requires an array type");
 				break;
+			case opcode::cast_:
+				if (!read_type(mod, arg).enum_index)
+					invalid("cast requires an enum type");
+				break;
 			case opcode::jmp_: case opcode::jz_:
 				jumps.push_back(arg);
 				break;
@@ -224,6 +239,8 @@ namespace
 		if (std::holds_alternative<std::string_view>(input)) return {basetype_t::string_};
 		if (const auto *array = std::get_if<array_ref>(&input))
 			return {(*array)->element_type, true};
+		if (const auto *enumeration = std::get_if<enum_value>(&input))
+			return {basetype_t::int32_, false, enumeration->type_index};
 		invalid("unexpected uninitialized value");
 	}
 
@@ -270,6 +287,13 @@ namespace
 				invalid("unsupported module section in the interpreter");
 			if (mod._function.entries.size() != mod._code.entries.size())
 				invalid("function and code section sizes differ");
+			for (const auto &entry : mod._type.entries)
+			{
+				if (const auto *type = std::get_if<module::type_section::enum_type>(&entry.info);
+					type && (type->name >= mod._string.strings.size() || type->values.empty()
+					|| !std::is_sorted(type->values.begin(), type->values.end())))
+					invalid("invalid enum type in module");
+			}
 			std::vector<bool> seen_code(mod._code.entries.size());
 			std::size_t remaining_parameters = max_values;
 			for (const auto &entry : mod._function.entries)
@@ -284,7 +308,7 @@ namespace
 			}
 
 			const auto &entry = _functions[entry_index(mod)];
-			if (!entry.parameters.empty() || entry.result.is_array
+			if (!entry.parameters.empty() || entry.result.is_array || entry.result.enum_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
 			call(entry);
@@ -329,6 +353,18 @@ namespace
 					break;
 				case opcode::newarr_:
 					allocate_array(read_type(_module, arg).base);
+					break;
+				case opcode::cast_:
+				{
+					const auto number = pop_as<std::int32_t>();
+					const auto &type = std::get<module::type_section::enum_type>(_module._type.entries[arg].info);
+					if (!std::binary_search(type.values.begin(), type.values.end(), number))
+						invalid("integer does not correspond to a member of the enum");
+					push(enum_value{arg, number});
+					break;
+				}
+				case opcode::conv_i32_:
+					push(pop_as<enum_value>().number);
 					break;
 				case opcode::arrlen_:
 					push(static_cast<std::int32_t>(pop_as<array_ref>()->elements.size()));

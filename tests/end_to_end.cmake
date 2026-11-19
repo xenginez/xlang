@@ -307,3 +307,76 @@ expect_command(1 "" "expected bool, got int32" "${XC}" do_while_type.x)
 
 file(WRITE "${work}/do_while_scope.x" "func main() { do { var again = true; } while (again); }")
 expect_command(1 "" "unknown variable 'again'" "${XC}" do_while_scope.x)
+
+file(WRITE "${work}/dependencies/modes.x" [=[
+namespace game {
+	public enum Mode {
+		Start,
+		Read = 1 << 3,
+		Run = Read | 32,
+		End,
+		Alias = Run,
+		Min = -2147483648,
+		Shifted = -4 >> 1,
+	}
+	enum Hidden { One }
+	public func start() -> Mode { return Mode.Start; }
+}
+]=])
+file(WRITE "${work}/enums.x" [=[
+import "./dependencies/modes.x" as modes;
+
+func choose(active: bool) -> modes.game.Mode {
+	return active ? modes.game.Mode.Run : modes.game.Mode.Start;
+}
+
+enum Forward { First, Second }
+
+func main() -> int32 {
+	var current = choose(true);
+	var next: modes.game.Mode = modes.game.Mode.End;
+	var forward: Forward = Forward.Second;
+	if (current != modes.game.Mode.Alias || next == current
+		|| modes.game.start() != modes.game.Mode.Start
+		|| cast<int32>(modes.game.Mode.Min) != -2147483648
+		|| cast<int32>(modes.game.Mode.Shifted) != -2) {
+		return 99;
+	}
+	var data = cast<int32>(current) + cast<int32>(forward);
+	current = cast<modes.game.Mode>(data);
+	return current == next ? cast<int32>(current) + 1 : 99;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" enums.x)
+expect_command(42 "" "^$" "${X}" run enums.xmod)
+
+file(WRITE "${work}/bad_enum_type.x" "enum A { One } enum B { One } func main() { var x: A = B.One; }")
+expect_command(1 "" "expected A, got B" "${XC}" bad_enum_type.x)
+
+file(WRITE "${work}/bad_enum_value.x" "enum E { A } func main() { var x: E = 0; }")
+expect_command(1 "" "expected E, got int32" "${XC}" bad_enum_value.x)
+
+file(WRITE "${work}/duplicate_enum_member.x" "enum E { A, A } func main() {}")
+expect_command(1 "" "duplicate enum member 'A'" "${XC}" duplicate_enum_member.x)
+
+file(WRITE "${work}/overflow_enum_member.x" "enum E { A = 2147483647, B } func main() {}")
+expect_command(1 "" "enum value is out of range for int32" "${XC}" overflow_enum_member.x)
+
+file(WRITE "${work}/invalid_enum_cast.x" "enum E { A } func main() { var x = cast<E>(1); }")
+expect_command(0 "" "^$" "${XC}" invalid_enum_cast.x)
+expect_command(1 "" "integer does not correspond to a member of the enum" "${X}" run invalid_enum_cast.xmod)
+
+file(WRITE "${work}/private_enum.x" [=[
+import "./dependencies/modes.x" as modes;
+func main() { var x = modes.game.Hidden.One; }
+]=])
+expect_command(1 "" "enum 'modes.game.Hidden' is private" "${XC}" private_enum.x)
+
+file(WRITE "${work}/dependencies/status_a.x" "public enum Status { Ready }")
+file(WRITE "${work}/dependencies/status_b.x" "public enum Status { Ready }")
+file(WRITE "${work}/distinct_enums.x" [=[
+import "./dependencies/status_a.x" as first;
+import "./dependencies/status_b.x" as second;
+func main() { var status: first.Status = second.Status.Ready; }
+]=])
+expect_command(1 "" "incompatible declarations of type 'Status'" "${XC}" distinct_enums.x)

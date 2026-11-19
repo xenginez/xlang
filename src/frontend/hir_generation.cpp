@@ -20,9 +20,14 @@ namespace
 	public:
 		explicit hir_lowering(std::span<const source_module> sources)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _io_aliases(sources.size())
+			  _functions(sources.size()), _enums(sources.size()), _io_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
+			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
+			{
+				for (const auto &node : sources[_source_index].program->nodes)
+					declare_enums(*node, "");
+			}
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
 			{
 				for (const auto &node : sources[_source_index].program->nodes)
@@ -76,6 +81,20 @@ namespace
 			return node;
 		}
 
+		static std::string type_name(const type_node &node)
+		{
+			if (const auto *name = dynamic_cast<const identifier_type *>(&node))
+				return name->name;
+			if (const auto *scope = dynamic_cast<const scope_type *>(&node))
+			{
+				const auto left = type_name(*scope->left_type);
+				const auto right = type_name(*scope->right_type);
+				if (!left.empty() && !right.empty())
+					return left + "." + right;
+			}
+			return {};
+		}
+
 		std::shared_ptr<hir_type> type(const type_node &node, bool allow_void)
 		{
 			if (const auto *array = dynamic_cast<const x::array_type *>(&node))
@@ -98,9 +117,15 @@ namespace
 				default: break;
 				}
 			}
-			if (const auto *name = dynamic_cast<const identifier_type *>(&node); name && name->name == "int")
-				return _module->type_int32;
-			fail(node, "supported types are int32, bool, string, their array types and void");
+			if (const auto name = type_name(node); !name.empty())
+			{
+				if (name == "int")
+					return _module->type_int32;
+				if (const auto *enumeration = find_declaration(node, name, _enums, "enum"))
+					return enumeration->type;
+				fail(node, std::format("unknown type '{}'", name));
+			}
+			fail(node, "supported types are int32, bool, string, their array types, enum types and void");
 		}
 
 		std::shared_ptr<hir_type> array_type_for(const ast_node &source, const std::shared_ptr<hir_type> &element)
@@ -121,7 +146,111 @@ namespace
 			const std::shared_ptr<hir_type> &expected) const
 		{
 			if (actual != expected)
+			{
+				if (actual->name == expected->name)
+					fail(node, std::format("incompatible declarations of type '{}'", actual->name));
 				fail(node, std::format("expected {}, got {}", expected->name, actual->name));
+			}
+		}
+
+		std::int32_t checked_enum_value(const ast_node &node, std::int64_t value) const
+		{
+			if (value < std::numeric_limits<std::int32_t>::min() || value > std::numeric_limits<std::int32_t>::max())
+				fail(node, "enum value is out of range for int32");
+			return static_cast<std::int32_t>(value);
+		}
+
+		std::int32_t enum_constant(const ast_node &source, const hir_enum_decl &enumeration) const
+		{
+			if (const auto *literal = dynamic_cast<const integer_literal *>(&source))
+				return checked_enum_value(source, literal->value);
+			if (const auto *name = dynamic_cast<const identifier_expression *>(&source))
+			{
+				const auto item = enumeration.values.find(name->name);
+				if (item == enumeration.values.end())
+					fail(source, std::format("unknown previous enum member '{}'", name->name));
+				return item->second;
+			}
+			if (const auto *unary = dynamic_cast<const unary_expression *>(&source))
+			{
+				if (unary->op == operator_t::sub_)
+				{
+					if (const auto *literal = dynamic_cast<const integer_literal *>(unary->operand.get()))
+						return checked_enum_value(source, -literal->value);
+					return checked_enum_value(source, -std::int64_t{enum_constant(*unary->operand, enumeration)});
+				}
+				if (unary->op == operator_t::add_)
+					return enum_constant(*unary->operand, enumeration);
+				if (unary->op == operator_t::bitnot_)
+					return ~enum_constant(*unary->operand, enumeration);
+			}
+			if (const auto *binary = dynamic_cast<const binary_expression *>(&source))
+			{
+				const std::int64_t left = enum_constant(*binary->left, enumeration);
+				const std::int64_t right = enum_constant(*binary->right, enumeration);
+				switch (binary->op)
+				{
+				case operator_t::add_: return checked_enum_value(source, left + right);
+				case operator_t::sub_: return checked_enum_value(source, left - right);
+				case operator_t::mul_: return checked_enum_value(source, left * right);
+				case operator_t::div_: case operator_t::mod_:
+					if (right == 0)
+						fail(source, "division by zero in enum value");
+					return checked_enum_value(source, binary->op == operator_t::div_ ? left / right : left % right);
+				case operator_t::bitand_: return static_cast<std::int32_t>(left & right);
+				case operator_t::bitor_: return static_cast<std::int32_t>(left | right);
+				case operator_t::bitxor_: return static_cast<std::int32_t>(left ^ right);
+				case operator_t::sleft_: case operator_t::sright_:
+					if (right < 0 || right >= 32)
+						fail(source, "enum shift count must be between 0 and 31");
+					if (binary->op == operator_t::sleft_)
+						return checked_enum_value(source, left * (std::int64_t{1} << right));
+					return static_cast<std::int32_t>(left >> right);
+				default: break;
+				}
+			}
+			fail(source, "enum value requires an integer constant expression");
+		}
+
+		void declare_enums(const ast_node &node, const std::string &scope)
+		{
+			if (const auto *ns = dynamic_cast<const namespace_declaration *>(&node))
+			{
+				for (const auto &member : ns->members)
+					declare_enums(*member, scope + ns->name + ".");
+				return;
+			}
+			const auto *source = dynamic_cast<const enum_declaration *>(&node);
+			if (!source)
+				return;
+			if (!source->attributes.empty())
+				fail(node, "enum attributes are not supported");
+			if (source->name == "int")
+				fail(node, "enum names cannot use the built-in type alias 'int'");
+			const auto name = scope + source->name;
+			if (_enums[_source_index].contains(name))
+				fail(node, std::format("duplicate enum '{}'", name));
+			if (source->values.empty())
+				fail(node, "enum requires at least one member");
+			auto enumeration = std::make_shared<hir_enum_decl>(source->name);
+			enumeration->set_location(node.line(), node.column());
+			enumeration->set_fullname(name);
+			enumeration->access = source->access_modifier;
+			enumeration->type = std::make_shared<hir_type>(name, type_kind_t::enum_);
+			enumeration->type->fullname = std::format("{}:{}", _source_index, name);
+			std::int64_t next = 0;
+			for (const auto &member : source->values)
+			{
+				if (enumeration->values.contains(member->name))
+					fail(*member, std::format("duplicate enum member '{}'", member->name));
+				const auto value = member->value ? enum_constant(*member->value, *enumeration)
+					: checked_enum_value(*member, next);
+				enumeration->values.emplace(member->name, value);
+				next = std::int64_t{value} + 1;
+			}
+			_enums[_source_index].emplace(name, enumeration.get());
+			_module->add_type(enumeration->type);
+			_module->enums.push_back(std::move(enumeration));
 		}
 
 		void declare(const ast_node &node, const std::string &scope)
@@ -142,9 +271,11 @@ namespace
 				return;
 			}
 
+			if (node.ast_type() == astnode_t::enum_declaration)
+				return;
 			const auto *source = dynamic_cast<const function_declaration *>(&node);
 			if (!source)
-				fail(node, "only functions, namespaces and the std.io import are supported at module scope");
+				fail(node, "only functions, enums, namespaces and imports are supported at module scope");
 			if (!source->body || source->body->ast_type() != astnode_t::block_statement)
 				fail(node, "function declarations must have a body");
 			if (!source->attributes.empty())
@@ -159,6 +290,7 @@ namespace
 			function->set_fullname(_source_index == 0 ? fullname : function->source_path + ":" + fullname);
 			function->set_location(node.line(), node.column());
 			function->access = source->access_modifier;
+			_namespace = scope;
 			function->return_type = type(*source->return_type, true);
 
 			std::set<std::string> names;
@@ -212,9 +344,11 @@ namespace
 			return nullptr;
 		}
 
-		hir_function *find_function(const ast_node &node, const std::string &name) const
+		template<typename T>
+		T *find_declaration(const ast_node &node, const std::string &name,
+			const std::vector<std::map<std::string, T *>> &declarations, std::string_view kind) const
 		{
-			const auto &local = _functions[_source_index];
+			const auto &local = declarations[_source_index];
 			auto scope = _namespace;
 			for (;;)
 			{
@@ -234,26 +368,26 @@ namespace
 			const auto dependency = dependencies.find(name.substr(0, dot));
 			if (dependency == dependencies.end())
 				return nullptr;
-			const auto &imported = _functions[dependency->second];
+			const auto &imported = declarations[dependency->second];
 			const auto target = imported.find(name.substr(dot + 1));
 			if (target == imported.end())
 				return nullptr;
 			if (target->second->access != access_modifier_t::public_)
-				fail(node, std::format("function '{}' is private to its source module", name));
+				fail(node, std::format("{} '{}' is private to its source module", kind, name));
 			return target->second;
 		}
 
-		std::string qualified_name(const ast_node &node)
+		std::string qualified_name(const ast_node &node, std::string_view expected)
 		{
 			if (const auto *name = dynamic_cast<const identifier_expression *>(&node))
 			{
 				if (lookup(name->name))
-					fail(node, std::format("'{}' is a value and cannot be called", name->name));
+					fail(node, std::format("'{}' is a local value; expected {}", name->name, expected));
 				return name->name;
 			}
 			if (const auto *member = dynamic_cast<const member_expression *>(&node))
-				return qualified_name(*member->object) + "." + member->member;
-			fail(node, "expected a function name");
+				return qualified_name(*member->object, expected) + "." + member->member;
+			fail(node, std::format("expected {}", expected));
 		}
 
 		std::shared_ptr<hir_block_stmt> block(const block_statement &source)
@@ -432,9 +566,9 @@ namespace
 
 		std::shared_ptr<hir_expression> lower_call(const call_expression &input)
 		{
-			auto name = qualified_name(*input.callee);
+			auto name = qualified_name(*input.callee, "a function name");
 			auto node = at<hir_call_expr>(input);
-			node->resolved_function = find_function(input, name);
+			node->resolved_function = find_declaration(input, name, _functions, "function");
 			std::size_t parameter_count;
 			if (node->resolved_function)
 			{
@@ -540,6 +674,35 @@ namespace
 			}
 			case astnode_t::array_expression:
 				return array_literal(static_cast<const array_expression &>(source), expected);
+			case astnode_t::member_expression:
+			{
+				const auto &input = static_cast<const member_expression &>(source);
+				const auto name = qualified_name(*input.object, "an enum type name");
+				const auto *enumeration = find_declaration(input, name, _enums, "enum");
+				if (!enumeration)
+					fail(input, std::format("unknown enum '{}'", name));
+				const auto member = enumeration->values.find(input.member);
+				if (member == enumeration->values.end())
+					fail(input, std::format("enum '{}' has no member '{}'", name, input.member));
+				auto node = at<hir_literal_expr>(input);
+				node->value = std::int64_t{member->second};
+				node->result_type = enumeration->type;
+				return node;
+			}
+			case astnode_t::cast_expression:
+			{
+				const auto &input = static_cast<const cast_expression &>(source);
+				auto node = at<hir_cast_expr>(input);
+				node->target_type = type(*input.target_type, false);
+				node->operand = expression(*input.operand);
+				const auto from = node->operand->result_type;
+				const auto to = node->target_type;
+				if (!((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
+					(from->kind == type_kind_t::enum_ && to == _module->type_int32)))
+					fail(input, "casts are supported between an enum and int32");
+				node->result_type = to;
+				return node;
+			}
 			case astnode_t::index_expression:
 			{
 				const auto &input = static_cast<const index_expression &>(source);
@@ -675,6 +838,7 @@ namespace
 		std::shared_ptr<hir_module> _module;
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, hir_function *>> _functions;
+		std::vector<std::map<std::string, hir_enum_decl *>> _enums;
 		std::vector<std::set<std::string>> _io_aliases;
 		std::vector<std::map<std::string, binding>> _scopes;
 		hir_function *_function = nullptr;

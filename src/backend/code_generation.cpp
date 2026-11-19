@@ -54,6 +54,8 @@ namespace
 			types::entry item;
 			if (type.kind == type_kind_t::array_)
 				item = {types::type_t::array_, types::array_type{type_index(*type.element_type), 1}};
+			else if (type.kind == type_kind_t::enum_)
+				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
 			else
 				item = {types::type_t::base_, types::base_type{string_index(type.name)}};
 			const auto index = static_cast<std::uint32_t>(_module._type.entries.size());
@@ -151,6 +153,8 @@ namespace
 					{
 						write(opcode::ldc_i32_);
 						module::write_i32(_code, static_cast<std::int32_t>(*integer));
+						if (operand.type()->kind == type_kind_t::enum_)
+							write(opcode::cast_, _owner.type_index(*operand.type()));
 					}
 					else
 						write(opcode::ldc_str_, _owner.string_index(std::get<std::string>(constant)));
@@ -209,6 +213,7 @@ namespace
 				case instruction::inst_arrlen: return opcode::arrlen_;
 				case instruction::inst_ldelem: return opcode::ldelem_;
 				case instruction::inst_stelem: return opcode::stelem_;
+				case instruction::inst_conv: return opcode::conv_i32_;
 				default: throw std::logic_error("unsupported MIR operation in bytecode generation");
 				}
 			}
@@ -244,6 +249,10 @@ namespace
 				case instruction::inst_newarr:
 					load(*args[0]);
 					write(opcode::newarr_, _owner.type_index(*inst.result_type));
+					break;
+				case instruction::inst_cast:
+					load(*args[0]);
+					write(opcode::cast_, _owner.type_index(*inst.result_type));
 					break;
 				default:
 					for (const auto &arg : args)

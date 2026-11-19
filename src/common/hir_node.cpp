@@ -374,7 +374,7 @@ void x::hir_module::add_function(std::shared_ptr<hir_function> func)
 
 void x::hir_module::add_type(std::shared_ptr<hir_type> type)
 {
-	types[type->name] = std::move(type);
+	types[type->fullname] = std::move(type);
 }
 
 x::hir_function *x::hir_module::find_function(std::string_view fullname) const

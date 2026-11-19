@@ -248,8 +248,8 @@ namespace x
 
 	public:
 		x::access_modifier_t access = x::access_modifier_t::public_;
-		std::shared_ptr<hir_type> underlying_type;
-		std::vector<std::pair<std::string, std::shared_ptr<hir_expression>>> values;
+		std::shared_ptr<hir_type> type;
+		std::map<std::string, std::int32_t> values;
 		hir_node *parent = nullptr;
 
 	private:

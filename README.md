@@ -30,6 +30,10 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `do { ... } while (condition);` 在第一次检查条件之前执行循环体。`continue` 跳到条件检查，`break` 直接退出循环。
 
+`enum Mode { Idle, Run = 1 << 3, Stop }` 声明独立的枚举类型，使用 `Mode.Run` 访问成员。成员值为 `int32`，从零开始递增，也可用整数常量表达式和先前的成员显式指定。值相同的成员可作别名。枚举可以作参数和返回值，跨文件使用时需要 `public enum`。
+
+枚举与 `int32` 之间使用 `cast<int32>(Mode.Run)` 或 `cast<Mode>(n)` 显式转换。转入枚举时，整数必须对应声明中的一个成员值。
+
 下文记录完整语言设计。类、泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述

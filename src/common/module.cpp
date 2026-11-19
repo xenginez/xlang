@@ -89,7 +89,7 @@ namespace
 			size += x::module::write_u32(bytes, entry_count(type.values));
 			for (const auto &value : type.values)
 			{
-				size += x::module::write_u32(bytes, value);
+				size += x::module::write_i32(bytes, value);
 			}
 			return size;
 		}
@@ -201,7 +201,7 @@ namespace
 			resize_entries(type.values, values_count, bytes, offset + size, 4);
 			for (auto &value : type.values)
 			{
-				size += x::module::read_u32(bytes, offset + size, value);
+				size += x::module::read_i32(bytes, offset + size, value);
 			}
 			return size;
 		}
