@@ -670,3 +670,26 @@ expect_command(1 "" "instance method requires an object receiver" "${XC}" instan
 
 file(WRITE "${work}/static_interface.x" "interface I { func run(); } class C : I { public func static run() {} } func main() {}")
 expect_command(1 "" "must implement public method 'I.run'" "${XC}" static_interface.x)
+
+file(WRITE "${work}/const_local.x" [=[
+func main() -> int32 {
+	var const target: int32 = 40;
+	var const values = [target];
+	{
+		var target = 2;
+		values[0] += target;
+	}
+	return values[0];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" const_local.x)
+expect_command(42 "" "^$" "${X}" run const_local.xmod)
+
+file(WRITE "${work}/const_reassign.x" "func main() { var const value = 1; value += 2; }")
+expect_command(1 "" "assignment target must be a mutable variable" "${XC}" const_reassign.x)
+
+file(WRITE "${work}/const_increment.x" "func main() { var const value = 1; ++value; }")
+expect_command(1 "" "increment or decrement requires a mutable variable" "${XC}" const_increment.x)
+
+file(WRITE "${work}/const_uninitialized.x" "func main() { var const value: int32; }")
+expect_command(1 "" "local variables require an initializer" "${XC}" const_uninitialized.x)

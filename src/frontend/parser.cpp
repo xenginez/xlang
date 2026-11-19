@@ -1262,6 +1262,7 @@ std::shared_ptr<x::statement> x::parser::parse_local_statement()
 	}
 
 	auto local_node = std::make_shared<x::local_statement>(prev().line(), prev().column());
+	local_node->is_const = match(x::keyword_t::const_);
 
 	if (!match(x::token_t::identifier))
 	{

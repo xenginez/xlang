@@ -374,6 +374,7 @@ namespace x
 	public:
 		local_statement(size_t line, size_t column) : statement(x::astnode_t::local_statement, line, column) {}
 		std::string name;
+		bool is_const = false;
 		std::shared_ptr<x::type_node> type;
 		std::shared_ptr<x::expression> initializer;
 		void accept(ast_visitor &visitor) override;

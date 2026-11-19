@@ -1143,6 +1143,7 @@ void x::copy_visitor::visit(local_statement &node)
 {
 	auto _node = std::make_shared<local_statement>(node.line(), node.column());
 	_node->name = node.name;
+	_node->is_const = node.is_const;
 	if (node.type)
 	{
 		node.type->accept(*this);

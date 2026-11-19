@@ -848,6 +848,7 @@ namespace
 					fail(source, std::format("duplicate local variable '{}'", input.name));
 				auto node = at<hir_local_stmt>(source);
 				node->name = input.name;
+				node->qualified = input.is_const ? qualified_t::const_ : qualified_t::none_;
 				if (input.type)
 					node->type = type(*input.type, false);
 				node->init_value = expression(*input.initializer, node->type);
@@ -1214,7 +1215,8 @@ namespace
 				node->name = input.name;
 				node->resolved = variable->node;
 				node->result_type = variable->type;
-				node->is_lvalue = true;
+				const auto *local = dynamic_cast<const hir_local_stmt *>(variable->node);
+				node->is_lvalue = !local || !(local->qualified & qualified_t::const_);
 				return node;
 			}
 			case astnode_t::array_expression:
