@@ -68,7 +68,8 @@ namespace x
 		std::shared_ptr<x::statement> parse_try_statement();
 		std::shared_ptr<x::statement> parse_catch_statement();
 		std::shared_ptr<x::statement> parse_finally_statement();
-		std::shared_ptr<x::statement> parse_case_statement();
+		std::shared_ptr<x::case_statement> parse_case_statement();
+		bool at_default_label() const;
 		std::shared_ptr<x::statement> parse_break_statement();
 		std::shared_ptr<x::statement> parse_continue_statement();
 		std::shared_ptr<x::statement> parse_return_statement();

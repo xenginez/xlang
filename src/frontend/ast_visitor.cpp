@@ -383,10 +383,8 @@ void x::ast_visitor::visit(switch_statement &node)
 
 void x::ast_visitor::visit(case_statement &node)
 {
-	if (node.value)
-	{
-		node.value->accept(*this);
-	}
+	for (const auto &value : node.values)
+		value->accept(*this);
 	if (node.body)
 	{
 		node.body->accept(*this);
@@ -1295,15 +1293,15 @@ void x::copy_visitor::visit(switch_statement &node)
 void x::copy_visitor::visit(case_statement &node)
 {
 	auto _node = std::make_shared<case_statement>(node.line(), node.column());
-	if (node.value)
+	for (const auto &value : node.values)
 	{
-		node.value->accept(*this);
-		_node->value = std::dynamic_pointer_cast<x::expression>(pop());
+		value->accept(*this);
+		_node->values.push_back(std::dynamic_pointer_cast<x::expression>(pop()));
 	}
 	if (node.body)
 	{
 		node.body->accept(*this);
-		_node->body = pop();
+		_node->body = std::dynamic_pointer_cast<x::block_statement>(pop());
 	}
 	push(_node);
 }

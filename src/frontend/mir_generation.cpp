@@ -77,12 +77,19 @@ namespace
 			case hirnode_t::stmt_foreach:
 				lower_foreach(static_cast<const hir_foreach_stmt &>(node));
 				return;
+			case hirnode_t::stmt_switch:
+				lower_switch(static_cast<const hir_switch_stmt &>(node));
+				return;
 			case hirnode_t::stmt_break:
-				_builder.create_jmp(_loops.back().exit);
+				_builder.create_jmp(_control_targets.back().exit);
 				break;
 			case hirnode_t::stmt_continue:
-				_builder.create_jmp(_loops.back().continue_target);
+			{
+				const auto target = std::find_if(_control_targets.rbegin(), _control_targets.rend(),
+					[](const control_target &scope) { return scope.continue_target != nullptr; });
+				_builder.create_jmp(target->continue_target);
 				break;
+			}
 			case hirnode_t::stmt_return:
 			{
 				const auto &value = static_cast<const hir_return_stmt &>(node).value;
@@ -143,9 +150,9 @@ namespace
 			_builder.create_jz(value, body, exit);
 
 			_builder.set_insert_point(body);
-			_loops.push_back({condition_block, exit});
+			_control_targets.push_back({condition_block, exit});
 			statement(*node.body);
-			_loops.pop_back();
+			_control_targets.pop_back();
 			jump_if_reachable(condition_block);
 			_builder.set_insert_point(exit);
 		}
@@ -168,9 +175,9 @@ namespace
 			_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_loops.push_back({test, exit});
+			_control_targets.push_back({test, exit});
 			statement(*node.body);
-			_loops.pop_back();
+			_control_targets.pop_back();
 			jump_if_reachable(test);
 
 			if (test->predecessors().empty())
@@ -180,7 +187,7 @@ namespace
 				_builder.set_insert_point(test);
 				_builder.create_jz(expression(*node.condition), body, exit);
 			}
-			finish_loop(exit);
+			finish_branch(exit);
 		}
 
 		void lower_foreach(const hir_foreach_stmt &node)
@@ -235,9 +242,9 @@ namespace
 				_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_loops.push_back({increment, exit});
+			_control_targets.push_back({increment, exit});
 			execute_body();
-			_loops.pop_back();
+			_control_targets.pop_back();
 			jump_if_reachable(increment);
 
 			_builder.set_insert_point(nullptr);
@@ -250,10 +257,42 @@ namespace
 				_builder.create_jmp(test);
 			}
 
-			finish_loop(exit);
+			finish_branch(exit);
 		}
 
-		void finish_loop(mir_basic_block *exit)
+		void lower_switch(const hir_switch_stmt &node)
+		{
+			auto selector = expression(*node.condition);
+			auto *exit = _target.create_basic_block("switch.end");
+			_control_targets.push_back({nullptr, exit});
+
+			for (const auto &branch : node.cases)
+			{
+				auto *body = _target.create_basic_block("switch.case");
+				for (const auto &label : branch->values)
+				{
+					auto value = expression(*label);
+					auto matches = _builder.create_eq(selector, value)->result;
+					auto *next = _target.create_basic_block("switch.next");
+					_builder.create_jz(matches, body, next);
+					_builder.set_insert_point(next);
+				}
+
+				auto *next = _builder.current_block();
+				_builder.set_insert_point(body);
+				statement(*branch->body);
+				jump_if_reachable(exit);
+				_builder.set_insert_point(next);
+			}
+
+			if (node.default_case)
+				statement(*node.default_case);
+			jump_if_reachable(exit);
+			_control_targets.pop_back();
+			finish_branch(exit);
+		}
+
+		void finish_branch(mir_basic_block *exit)
 		{
 			if (exit->predecessors().empty())
 			{
@@ -459,7 +498,7 @@ namespace
 			}
 		}
 
-		struct loop
+		struct control_target
 		{
 			mir_basic_block *continue_target;
 			mir_basic_block *exit;
@@ -469,7 +508,7 @@ namespace
 		mir_function &_target;
 		const std::unordered_map<const hir_function *, mir_function *> &_functions;
 		std::unordered_map<const hir_node *, operand> _variables;
-		std::vector<loop> _loops;
+		std::vector<control_target> _control_targets;
 	};
 }
 

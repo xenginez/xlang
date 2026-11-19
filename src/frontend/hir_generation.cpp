@@ -492,9 +492,11 @@ namespace
 				return node;
 			}
 			case astnode_t::break_statement:
-				if (_loop_depth == 0)
-					fail(source, "'break' requires a loop");
+				if (_loop_depth == 0 && _switch_depth == 0)
+					fail(source, "'break' requires a loop or switch");
 				return at<hir_break_stmt>(source);
+			case astnode_t::switch_statement:
+				return lower_switch(static_cast<const switch_statement &>(source));
 			case astnode_t::foreach_statement:
 				return lower_foreach(static_cast<const foreach_statement &>(source));
 			case astnode_t::continue_statement:
@@ -550,6 +552,50 @@ namespace
 			node->body = scoped_statement(*input.body);
 			--_loop_depth;
 			_scopes.pop_back();
+			return node;
+		}
+
+		std::shared_ptr<hir_switch_stmt> lower_switch(const switch_statement &input)
+		{
+			auto node = at<hir_switch_stmt>(input);
+			node->condition = expression(*input.expression);
+			const auto &type = node->condition->result_type;
+			if (type != _module->type_int32 && type != _module->type_bool &&
+				type != _module->type_string && type->kind != type_kind_t::enum_)
+				fail(*input.expression, "switch requires int32, bool, string or an enum");
+
+			std::set<decltype(hir_literal_expr::value)> labels;
+			++_switch_depth;
+			for (const auto &branch : input.cases)
+			{
+				if (branch->values.empty())
+				{
+					if (node->default_case)
+						fail(*branch, "duplicate default branch in switch");
+					_scopes.emplace_back();
+					node->default_case = block(*branch->body);
+					_scopes.pop_back();
+					continue;
+				}
+
+				auto item = at<hir_case_stmt>(*branch);
+				for (const auto &label : branch->values)
+				{
+					auto value = expression(*label);
+					require_type(*label, value->result_type, type);
+					const auto *literal = dynamic_cast<const hir_literal_expr *>(value.get());
+					if (!literal)
+						fail(*label, "case label requires a literal or enum member");
+					if (!labels.insert(literal->value).second)
+						fail(*label, "duplicate case value in switch");
+					item->values.push_back(std::move(value));
+				}
+				_scopes.emplace_back();
+				item->body = block(*branch->body);
+				_scopes.pop_back();
+				node->cases.push_back(std::move(item));
+			}
+			--_switch_depth;
 			return node;
 		}
 
@@ -845,6 +891,7 @@ namespace
 		std::size_t _source_index = 0;
 		std::string _namespace;
 		std::size_t _loop_depth = 0;
+		std::size_t _switch_depth = 0;
 	};
 }
 

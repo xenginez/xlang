@@ -34,6 +34,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 枚举与 `int32` 之间使用 `cast<int32>(Mode.Run)` 或 `cast<Mode>(n)` 显式转换。转入枚举时，整数必须对应声明中的一个成员值。
 
+`switch (value)` 支持 `int32`、`bool`、字符串和枚举。选择表达式只求值一次。`case A, B:` 可将多个同类型字面量或枚举成员分到同一分支，`default:` 处理其余值。每个分支结束后退出 `switch`，也可用 `break` 提前退出。`continue` 跳转到外层循环的下一次迭代。
+
 下文记录完整语言设计。类、泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述

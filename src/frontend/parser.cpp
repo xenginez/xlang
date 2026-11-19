@@ -1146,10 +1146,6 @@ std::shared_ptr<x::statement> x::parser::parse_statement()
 	{
 		statement = parse_try_statement();
 	}
-	else if (check(x::keyword_t::case_))
-	{
-		statement = parse_case_statement();
-	}
 	else if (check(x::keyword_t::break_))
 	{
 		statement = parse_break_statement();
@@ -1720,32 +1716,62 @@ std::shared_ptr<x::statement> x::parser::parse_finally_statement()
 	return finally_node;
 }
 
-std::shared_ptr<x::statement> x::parser::parse_case_statement()
+bool x::parser::at_default_label() const
 {
-	if (!match(x::keyword_t::case_))
+	return _current + 1 < _tokens.size() &&
+		(_tokens[_current + 1].is(x::operator_t::colon_) || _tokens[_current + 1].is(x::operator_t::leftbrace_)) &&
+		_tokens[_current].is_identifier() && _tokens[_current].value() == "default";
+}
+
+std::shared_ptr<x::case_statement> x::parser::parse_case_statement()
+{
+	const bool is_default = at_default_label();
+	if (is_default)
+		get();
+	else if (!match(x::keyword_t::case_))
 	{
 		return nullptr;
 	}
 
 	auto case_node = std::make_shared<x::case_statement>(prev().line(), prev().column());
 
-	auto case_expression = parse_expression();
-	if (!case_expression)
+	if (!is_default)
 	{
-		error("expected case expression");
+		do
+		{
+			auto value = parse_expression();
+			if (!value)
+			{
+				error("expected case expression");
+				return case_node;
+			}
+			case_node->values.push_back(std::move(value));
+		} while (match(x::operator_t::comma_));
+	}
+
+	if (check(x::operator_t::leftbrace_))
+	{
+		case_node->body = std::static_pointer_cast<block_statement>(parse_block_statement());
 		return case_node;
 	}
 
-	case_node->value = case_expression;
-
-	auto body = parse_statement();
-	if (!body)
+	if (!match(x::operator_t::colon_))
 	{
-		error("expected case body statement");
+		error("expected ':' or '{' after switch label");
 		return case_node;
 	}
 
-	case_node->body = body;
+	case_node->body = std::make_shared<block_statement>(prev().line(), prev().column());
+	while (!is_at_end() && !check(x::operator_t::rightbrace_) && !check(x::keyword_t::case_) && !at_default_label())
+	{
+		auto statement = parse_statement();
+		if (!statement)
+		{
+			error("expected statement in switch branch");
+			break;
+		}
+		case_node->body->statements.push_back(std::move(statement));
+	}
 
 	return case_node;
 }

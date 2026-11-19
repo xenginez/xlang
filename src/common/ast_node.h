@@ -430,7 +430,7 @@ namespace x
 	public:
 		switch_statement(size_t line, size_t column) : statement(x::astnode_t::switch_statement, line, column) {}
 		std::shared_ptr<ast_node> expression;
-		std::vector<std::shared_ptr<ast_node>> cases;
+		std::vector<std::shared_ptr<case_statement>> cases;
 		void accept(ast_visitor &visitor) override;
 	};
 
@@ -438,8 +438,8 @@ namespace x
 	{
 	public:
 		case_statement(size_t line, size_t column) : statement(x::astnode_t::case_statement, line, column) {}
-		std::shared_ptr<ast_node> value;
-		std::shared_ptr<ast_node> body;
+		std::vector<std::shared_ptr<expression>> values;
+		std::shared_ptr<block_statement> body;
 		void accept(ast_visitor &visitor) override;
 	};
 

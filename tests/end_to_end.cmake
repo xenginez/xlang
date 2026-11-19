@@ -380,3 +380,74 @@ import "./dependencies/status_b.x" as second;
 func main() { var status: first.Status = second.Status.Ready; }
 ]=])
 expect_command(1 "" "incompatible declarations of type 'Status'" "${XC}" distinct_enums.x)
+
+file(WRITE "${work}/switches.x" [=[
+enum Mode { Idle, Ready, Busy }
+
+func pick(calls: int32[]) -> Mode {
+	calls[0]++;
+	return Mode.Ready;
+}
+
+func points(calls: int32[]) -> int32 {
+	switch (pick(calls)) {
+		default: return 99;
+		case Mode.Idle: return 98;
+		case Mode.Ready, Mode.Busy: return 5;
+	}
+}
+
+func main() -> int32 {
+	var calls = [0];
+	var total = 0;
+	for (var i = 0; i < 4; i++) {
+		switch (i) {
+			case 0:
+				total += 1;
+				break;
+			case 1: continue;
+			case 2 { total += 2; }
+			default: total += 3;
+		}
+		total += 10;
+	}
+	switch ("xlang") {
+		case "xlang":
+			var default = true;
+			switch (default) {
+				case true: break;
+				default: return 97;
+			}
+			break;
+		default: return 96;
+	}
+	switch (-1) {
+		case 0: return 95;
+		case -1:
+	}
+	return total + points(calls) + calls[0];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" switches.x)
+expect_command(42 "" "^$" "${X}" run switches.xmod)
+
+file(WRITE "${work}/duplicate_switch_case.x" [=[
+enum E { A, B = A }
+func main() { switch (E.A) { case E.A: case E.B: } }
+]=])
+expect_command(1 "" "duplicate case value in switch" "${XC}" duplicate_switch_case.x)
+
+file(WRITE "${work}/duplicate_switch_default.x" "func main() { switch (0) { default: default: } }")
+expect_command(1 "" "duplicate default branch in switch" "${XC}" duplicate_switch_default.x)
+
+file(WRITE "${work}/variable_switch_case.x" "func main() { var label = 1; switch (0) { case label: } }")
+expect_command(1 "" "case label requires a literal or enum member" "${XC}" variable_switch_case.x)
+
+file(WRITE "${work}/wrong_switch_case.x" "func main() { switch (0) { case true: } }")
+expect_command(1 "" "expected int32, got bool" "${XC}" wrong_switch_case.x)
+
+file(WRITE "${work}/switch_continue.x" "func main() { switch (0) { default: continue; } }")
+expect_command(1 "" "'continue' requires a loop" "${XC}" switch_continue.x)
+
+file(WRITE "${work}/switch_return.x" "func main() -> int32 { switch (0) { case 0: return 1; } }")
+expect_command(1 "" "may finish without returning int32" "${XC}" switch_return.x)

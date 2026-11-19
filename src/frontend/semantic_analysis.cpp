@@ -548,12 +548,11 @@ namespace x
 				bool has_default = false;
 				bool all_cases_return = true;
 
-				for (const auto &case_node : switch_stmt->cases)
+				for (const auto &case_stmt : switch_stmt->cases)
 				{
-					auto case_stmt = std::dynamic_pointer_cast<x::case_statement>(case_node);
 					if (case_stmt)
 					{
-						if (!case_stmt->value)
+						if (case_stmt->values.empty())
 						{
 							has_default = true;
 						}
