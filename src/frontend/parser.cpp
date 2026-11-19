@@ -1397,21 +1397,24 @@ std::shared_ptr<x::statement> x::parser::parse_for_statement()
 		return for_node;
 	}
 
-	if (!check(x::operator_t::semicolon_))
-	{
-		auto init = parse_statement();
-		if (!init)
-		{
-			error("expected initialization statement in for loop");
-			return for_node;
-		}
-		for_node->init = init;
-	}
-
 	if (!match(x::operator_t::semicolon_))
 	{
-		error("expected ';' after initialization in for loop");
-		return for_node;
+		if (check(x::keyword_t::var_))
+			for_node->init = parse_local_statement();
+		else
+		{
+			for_node->init = parse_expression();
+			if (!for_node->init)
+			{
+				error("expected a variable declaration or expression in for initializer");
+				return for_node;
+			}
+			if (!match(x::operator_t::semicolon_))
+			{
+				error("expected ';' after initialization in for loop");
+				return for_node;
+			}
+		}
 	}
 
 	if (!check(x::operator_t::semicolon_))

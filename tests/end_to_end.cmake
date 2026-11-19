@@ -209,3 +209,36 @@ expect_command(1 "" "array index out of bounds" "${X}" run bad_store.xmod)
 file(WRITE "${work}/bad_length.x" "func main() { var items = new bool[](-1); }")
 expect_command(0 "" "^$" "${XC}" bad_length.x)
 expect_command(1 "" "array length cannot be negative" "${X}" run bad_length.xmod)
+
+file(WRITE "${work}/for_loop.x" [=[
+func answer() -> int32 {
+	for (;;) { return 42; }
+}
+
+func main() -> int32 {
+	var i = 99;
+	var total = 0;
+	for (var i = 0; i < 6; i++) {
+		if (i == 2) { continue; }
+		if (i == 5) { break; }
+		total += i;
+	}
+	var j = 0;
+	for (; j < 2;) {
+		total += j + 10;
+		++j;
+	}
+	for (j = 0; ; j++) {
+		if (j == 13) { break; }
+	}
+	return (i == 99 && total + j == answer()) ? total + j : 99;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" for_loop.x)
+expect_command(42 "" "^$" "${X}" run for_loop.xmod)
+
+file(WRITE "${work}/for_scope.x" "func main() -> int32 { for (var i = 0; i < 1; i++) {} return i; }")
+expect_command(1 "" "unknown variable 'i'" "${XC}" for_scope.x)
+
+file(WRITE "${work}/for_type.x" "func main() { for (; 1; ) {} }")
+expect_command(1 "" "expected bool, got int32" "${XC}" for_type.x)

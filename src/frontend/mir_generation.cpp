@@ -67,11 +67,14 @@ namespace
 			case hirnode_t::stmt_while:
 				lower_while(static_cast<const hir_while_stmt &>(node));
 				return;
+			case hirnode_t::stmt_for:
+				lower_for(static_cast<const hir_for_stmt &>(node));
+				return;
 			case hirnode_t::stmt_break:
 				_builder.create_jmp(_loops.back().exit);
 				break;
 			case hirnode_t::stmt_continue:
-				_builder.create_jmp(_loops.back().condition);
+				_builder.create_jmp(_loops.back().continue_target);
 				break;
 			case hirnode_t::stmt_return:
 			{
@@ -138,6 +141,49 @@ namespace
 			_loops.pop_back();
 			jump_if_reachable(condition_block);
 			_builder.set_insert_point(exit);
+		}
+
+		void lower_for(const hir_for_stmt &node)
+		{
+			if (node.init)
+				statement(*node.init);
+
+			auto *test = _target.create_basic_block("for.test");
+			auto *body = _target.create_basic_block("for.body");
+			auto *increment = _target.create_basic_block("for.increment");
+			auto *exit = _target.create_basic_block("for.end");
+			_builder.create_jmp(test);
+
+			_builder.set_insert_point(test);
+			if (node.condition)
+				_builder.create_jz(expression(*node.condition), body, exit);
+			else
+				_builder.create_jmp(body);
+
+			_builder.set_insert_point(body);
+			_loops.push_back({increment, exit});
+			statement(*node.body);
+			_loops.pop_back();
+			jump_if_reachable(increment);
+
+			_builder.set_insert_point(nullptr);
+			if (increment->predecessors().empty())
+				_target.remove_basic_block(increment);
+			else
+			{
+				_builder.set_insert_point(increment);
+				if (node.increment)
+					expression(*node.increment);
+				_builder.create_jmp(test);
+			}
+
+			if (exit->predecessors().empty())
+			{
+				_builder.set_insert_point(nullptr);
+				_target.remove_basic_block(exit);
+			}
+			else
+				_builder.set_insert_point(exit);
 		}
 
 		template<typename Then, typename Else>
@@ -327,7 +373,7 @@ namespace
 
 		struct loop
 		{
-			mir_basic_block *condition;
+			mir_basic_block *continue_target;
 			mir_basic_block *exit;
 		};
 

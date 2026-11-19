@@ -330,6 +330,23 @@ namespace
 				--_loop_depth;
 				return node;
 			}
+			case astnode_t::for_statement:
+			{
+				const auto &input = static_cast<const for_statement &>(source);
+				auto node = at<hir_for_stmt>(source);
+				_scopes.emplace_back();
+				if (input.init)
+					node->init = statement(*input.init);
+				if (input.condition)
+					node->condition = condition(*input.condition);
+				if (input.increment)
+					node->increment = expression(*input.increment);
+				++_loop_depth;
+				node->body = scoped_statement(*input.body);
+				--_loop_depth;
+				_scopes.pop_back();
+				return node;
+			}
 			case astnode_t::break_statement:
 				if (_loop_depth == 0)
 					fail(source, "'break' requires a loop");
