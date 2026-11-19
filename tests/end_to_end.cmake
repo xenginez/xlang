@@ -278,3 +278,32 @@ expect_command(1 "" "unknown variable 'item'" "${XC}" foreach_scope.x)
 
 file(WRITE "${work}/foreach_names.x" "func main() { foreach (item, item : [1]) {} }")
 expect_command(1 "" "foreach value and index require different names" "${XC}" foreach_names.x)
+
+file(WRITE "${work}/do_while_loop.x" [=[
+func guaranteed() -> int32 {
+	do { return 42; } while (false);
+}
+
+func main() -> int32 {
+	var i = 0;
+	var total = 0;
+	var checks = 0;
+	do {
+		i++;
+		if (i == 2) { continue; }
+		if (i == 5) { break; }
+		total += i;
+	} while (++checks < 10);
+	do { total += 30; } while (false);
+	do { break; } while (1 / 0 == 0);
+	return (guaranteed() == 42) ? total + checks : 99;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" do_while_loop.x)
+expect_command(42 "" "^$" "${X}" run do_while_loop.xmod)
+
+file(WRITE "${work}/do_while_type.x" "func main() { do {} while (1); }")
+expect_command(1 "" "expected bool, got int32" "${XC}" do_while_type.x)
+
+file(WRITE "${work}/do_while_scope.x" "func main() { do { var again = true; } while (again); }")
+expect_command(1 "" "unknown variable 'again'" "${XC}" do_while_scope.x)

@@ -28,6 +28,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `foreach (item : items) { ... }` 按索引顺序遍历数组，`foreach (item, index : items) { ... }` 同时提供从零开始的索引。数组表达式在进入循环时求值一次。元素和索引变量是当前迭代的局部副本。
 
+`do { ... } while (condition);` 在第一次检查条件之前执行循环体。`continue` 跳到条件检查，`break` 直接退出循环。
+
 下文记录完整语言设计。类、泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述

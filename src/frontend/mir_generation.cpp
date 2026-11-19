@@ -67,6 +67,9 @@ namespace
 			case hirnode_t::stmt_while:
 				lower_while(static_cast<const hir_while_stmt &>(node));
 				return;
+			case hirnode_t::stmt_do_while:
+				lower_do_while(static_cast<const hir_do_while_stmt &>(node));
+				return;
 			case hirnode_t::stmt_for:
 				lower_for(static_cast<const hir_for_stmt &>(node));
 				return;
@@ -156,6 +159,29 @@ namespace
 				[&] { if (node.increment) expression(*node.increment); });
 		}
 
+		void lower_do_while(const hir_do_while_stmt &node)
+		{
+			auto *body = _target.create_basic_block("do.body");
+			auto *test = _target.create_basic_block("do.test");
+			auto *exit = _target.create_basic_block("do.end");
+			_builder.create_jmp(body);
+
+			_builder.set_insert_point(body);
+			_loops.push_back({test, exit});
+			statement(*node.body);
+			_loops.pop_back();
+			jump_if_reachable(test);
+
+			if (test->predecessors().empty())
+				_target.remove_basic_block(test);
+			else
+			{
+				_builder.set_insert_point(test);
+				_builder.create_jz(expression(*node.condition), body, exit);
+			}
+			finish_loop(exit);
+		}
+
 		void lower_foreach(const hir_foreach_stmt &node)
 		{
 			auto array = expression(*node.iterable);
@@ -223,6 +249,11 @@ namespace
 				_builder.create_jmp(test);
 			}
 
+			finish_loop(exit);
+		}
+
+		void finish_loop(mir_basic_block *exit)
+		{
 			if (exit->predecessors().empty())
 			{
 				_builder.set_insert_point(nullptr);

@@ -330,6 +330,16 @@ namespace
 				--_loop_depth;
 				return node;
 			}
+			case astnode_t::do_while_statement:
+			{
+				const auto &input = static_cast<const do_while_statement &>(source);
+				auto node = at<hir_do_while_stmt>(source);
+				++_loop_depth;
+				node->body = scoped_statement(*input.body);
+				--_loop_depth;
+				node->condition = condition(*input.condition);
+				return node;
+			}
 			case astnode_t::for_statement:
 			{
 				const auto &input = static_cast<const for_statement &>(source);
