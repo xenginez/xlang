@@ -12,7 +12,7 @@ bool x::token::is(x::token_t type) const
 
 bool x::token::is(x::keyword_t keyword) const
 {
-	if (_type != x::token_t::keyword)
+	if (_type == x::token_t::keyword)
 	{
 #define CASE(kw)              \
 	case x::keyword_t::kw##_: \
@@ -91,7 +91,7 @@ bool x::token::is(x::keyword_t keyword) const
 
 bool x::token::is(x::operator_t operator_) const
 {
-	if (_type != x::token_t::operator_)
+	if (_type == x::token_t::operator_)
 	{
 		switch (operator_)
 		{

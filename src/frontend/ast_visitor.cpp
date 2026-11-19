@@ -163,6 +163,11 @@ void x::ast_visitor::visit(class_declaration &node)
 
 void x::ast_visitor::visit(struct_declaration &node)
 {
+	if (node.base_struct)
+	{
+		node.base_struct->accept(*this);
+	}
+
 	for (auto &variable : node.variables)
 	{
 		if (variable)

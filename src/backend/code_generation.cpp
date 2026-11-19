@@ -1,0 +1,272 @@
+#include "code_generation.h"
+
+#include <stdexcept>
+#include <unordered_map>
+
+#include "common/bytecode.h"
+#include "common/mir_node.h"
+#include "common/module.h"
+
+namespace
+{
+	using namespace x;
+	using opcode = bytecode_t;
+	using instruction = mirnode_t;
+
+	class module_writer
+	{
+	public:
+		explicit module_writer(const mir_module &mir)
+		{
+			_module._version = module_version;
+			for (const auto &function : mir.functions)
+			{
+				const auto index = static_cast<std::uint32_t>(_functions.size());
+				_functions.emplace(function.get(), index);
+				write_signature(*function, index);
+			}
+
+			auto &metadata = _module._custom.entries.emplace_back();
+			metadata.name = entry_section_name;
+			module::write_u32(metadata.data, _functions.at(mir.entry));
+
+			for (const auto &function : mir.functions)
+				write_function(*function);
+		}
+
+		x::module result() { return std::move(_module); }
+
+	private:
+		std::uint32_t string_index(const std::string &text)
+		{
+			auto [entry, inserted] = _strings.try_emplace(text, static_cast<std::uint32_t>(_strings.size()));
+			if (inserted)
+				_module._string.strings.push_back(text);
+			return entry->second;
+		}
+
+		std::uint32_t type_index(const mir_type &type)
+		{
+			auto [entry, inserted] = _types.try_emplace(type.name, static_cast<std::uint32_t>(_module._type.entries.size()));
+			if (inserted)
+				_module._type.entries.push_back({module::type_section::type_t::base_,
+					module::type_section::base_type{string_index(type.name)}});
+			return entry->second;
+		}
+
+		void write_signature(const mir_function &function, std::uint32_t code_index)
+		{
+			module::type_section::function_type signature;
+			for (const auto &parameter : function.parameters)
+				signature.params.push_back(type_index(*parameter->type()));
+			if (!function.return_type->is_void())
+				signature.results.push_back(type_index(*function.return_type));
+			const auto signature_index = static_cast<std::uint32_t>(_module._type.entries.size());
+			_module._type.entries.push_back({module::type_section::type_t::function_, std::move(signature)});
+			_module._function.entries.push_back({signature_index, code_index});
+		}
+
+		class function_writer
+		{
+		public:
+			function_writer(module_writer &owner, const mir_function &function, std::vector<std::byte> &code)
+				: _owner(owner), _code(code), _slot_count(static_cast<std::uint32_t>(function.locals.size()))
+			{
+				module::write_u32(_code, 0);
+				for (const auto &block : function.blocks)
+				{
+					if (!block->terminator())
+						throw std::logic_error("MIR block has no terminator");
+					_offsets.emplace(block.get(), static_cast<std::uint32_t>(_code.size()));
+					for (const auto &inst : block->instructions)
+						emit(*inst);
+				}
+				patch_u32(0, _slot_count);
+				for (const auto &branch : _branches)
+					patch_u32(branch.offset, _offsets.at(branch.target));
+			}
+
+		private:
+			void patch_u32(std::size_t offset, std::uint32_t value)
+			{
+				for (unsigned shift = 0; shift < 32; shift += 8)
+					_code[offset++] = static_cast<std::byte>((value >> shift) & 0xff);
+			}
+
+			void write(opcode op)
+			{
+				static_assert(static_cast<unsigned>(opcode::rethrow_) < 256);
+				module::write_u8(_code, static_cast<std::uint8_t>(op));
+			}
+
+			void write(opcode op, std::uint32_t argument)
+			{
+				write(op);
+				module::write_u32(_code, argument);
+			}
+
+			void jump(opcode op, const mir_operand &label)
+			{
+				write(op);
+				_branches.push_back({_code.size(), static_cast<const mir_label_operand &>(label).block});
+				module::write_u32(_code, 0);
+			}
+
+			std::uint32_t temporary_slot(const mir_operand &operand)
+			{
+				const auto id = static_cast<const mir_temp_operand &>(operand).id;
+				auto [entry, inserted] = _temporaries.try_emplace(id, _slot_count);
+				if (inserted)
+					++_slot_count;
+				return entry->second;
+			}
+
+			void load(const mir_operand &operand)
+			{
+				switch (operand.kind())
+				{
+				case instruction::operand_local:
+					write(opcode::ldloc_, static_cast<const mir_local_operand &>(operand).index);
+					return;
+				case instruction::operand_param:
+					write(opcode::ldarg_, static_cast<const mir_param_operand &>(operand).index);
+					return;
+				case instruction::operand_temp:
+					write(opcode::ldloc_, temporary_slot(operand));
+					return;
+				case instruction::operand_const:
+				{
+					const auto &constant = static_cast<const mir_const_operand &>(operand).value;
+					if (const auto *boolean = std::get_if<bool>(&constant))
+						write(*boolean ? opcode::ldc_true_ : opcode::ldc_false_);
+					else if (const auto *integer = std::get_if<std::int64_t>(&constant))
+					{
+						write(opcode::ldc_i32_);
+						module::write_i32(_code, static_cast<std::int32_t>(*integer));
+					}
+					else
+						write(opcode::ldc_str_, _owner.string_index(std::get<std::string>(constant)));
+					return;
+				}
+				default: throw std::logic_error("unsupported MIR operand in bytecode generation");
+				}
+			}
+
+			void store(const mir_operand &operand)
+			{
+				switch (operand.kind())
+				{
+				case instruction::operand_local:
+					write(opcode::stloc_, static_cast<const mir_local_operand &>(operand).index);
+					return;
+				case instruction::operand_param:
+					write(opcode::starg_, static_cast<const mir_param_operand &>(operand).index);
+					return;
+				case instruction::operand_temp:
+					write(opcode::stloc_, temporary_slot(operand));
+					return;
+				default: throw std::logic_error("invalid MIR store destination");
+				}
+			}
+
+			void emit_call(const mir_instruction &inst)
+			{
+				const auto &callee = static_cast<const mir_function_operand &>(*inst.operands[0]);
+				for (std::size_t i = 1; i < inst.operands.size(); ++i)
+					load(*inst.operands[i]);
+				if (inst.opcode() == instruction::inst_call)
+					write(opcode::call_, _owner._functions.at(callee.function));
+				else if (callee.fullname == println_name)
+					write(opcode::callnative_, static_cast<std::uint32_t>(builtin_function::println));
+				else
+					throw std::logic_error("unknown native function in MIR");
+			}
+
+			static opcode arithmetic_opcode(instruction operation)
+			{
+				switch (operation)
+				{
+				case instruction::inst_add: return opcode::add_i32_;
+				case instruction::inst_sub: return opcode::sub_i32_;
+				case instruction::inst_mul: return opcode::mul_i32_;
+				case instruction::inst_div: return opcode::div_i32_;
+				case instruction::inst_mod: return opcode::mod_i32_;
+				case instruction::inst_neg: return opcode::neg_i32_;
+				case instruction::inst_eq: return opcode::eq_;
+				case instruction::inst_ne: return opcode::ne_;
+				case instruction::inst_lt: return opcode::lt_;
+				case instruction::inst_le: return opcode::le_;
+				case instruction::inst_gt: return opcode::gt_;
+				case instruction::inst_ge: return opcode::ge_;
+				default: throw std::logic_error("unsupported MIR operation in bytecode generation");
+				}
+			}
+
+			void emit(const mir_instruction &inst)
+			{
+				const auto &args = inst.operands;
+				switch (inst.opcode())
+				{
+				case instruction::inst_ret:
+					if (!args.empty())
+						load(*args[0]);
+					write(opcode::ret_);
+					return;
+				case instruction::inst_jmp:
+					jump(opcode::jmp_, *args[0]);
+					return;
+				case instruction::inst_jz:
+					load(*args[0]);
+					jump(opcode::jz_, *args[2]);
+					jump(opcode::jmp_, *args[1]);
+					return;
+				case instruction::inst_store:
+					load(*args[1]);
+					store(*args[0]);
+					return;
+				case instruction::inst_load:
+					load(*args[0]);
+					break;
+				case instruction::inst_call: case instruction::inst_callnative:
+					emit_call(inst);
+					break;
+				default:
+					for (const auto &arg : args)
+						load(*arg);
+					write(arithmetic_opcode(inst.opcode()));
+					break;
+				}
+				if (inst.result)
+					store(*inst.result);
+			}
+
+			struct branch
+			{
+				std::size_t offset;
+				const mir_basic_block *target;
+			};
+
+			module_writer &_owner;
+			std::vector<std::byte> &_code;
+			std::uint32_t _slot_count;
+			std::unordered_map<std::uint32_t, std::uint32_t> _temporaries;
+			std::unordered_map<const mir_basic_block *, std::uint32_t> _offsets;
+			std::vector<branch> _branches;
+		};
+
+		void write_function(const mir_function &function)
+		{
+			function_writer(*this, function, _module._code.entries.emplace_back().code);
+		}
+
+		x::module _module;
+		std::unordered_map<std::string, std::uint32_t> _strings;
+		std::unordered_map<std::string, std::uint32_t> _types;
+		std::unordered_map<const mir_function *, std::uint32_t> _functions;
+	};
+}
+
+x::module x::generate_bytecode(const mir_module &mir)
+{
+	return module_writer(mir).result();
+}

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.14)
 
 project(xlang)
 
@@ -8,4 +8,5 @@ set(INSTALL_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/install/include)
 
 
 add_subdirectory(3rd)
+include(CTest)
 add_subdirectory(src)

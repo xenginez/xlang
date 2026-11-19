@@ -1,4 +1,21 @@
+add_library(xlang_module STATIC common/module.cpp common/module_file.cpp)
+target_include_directories(xlang_module PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(xlang_module PUBLIC cxx_std_20)
+target_compile_options(xlang_module PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+target_link_libraries(xlang_module PRIVATE ZLIB::ZLIBSTATIC)
+
+add_subdirectory(x)
 add_subdirectory(xc)
 add_subdirectory(xd)
 add_subdirectory(xf)
 add_subdirectory(xl)
+
+if(BUILD_TESTING)
+	add_executable(xlang_module_test ../tests/module_roundtrip.cpp)
+	target_link_libraries(xlang_module_test PRIVATE xlang_module)
+	add_test(NAME xlang.module_roundtrip COMMAND xlang_module_test)
+	add_test(NAME xlang.end_to_end
+		COMMAND ${CMAKE_COMMAND}
+		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
+		-P ${PROJECT_SOURCE_DIR}/tests/end_to_end.cmake)
+endif()

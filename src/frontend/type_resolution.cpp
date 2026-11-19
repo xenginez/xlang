@@ -131,7 +131,7 @@ void x::type_resolution::visit(x::base_type &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), type_info);
+	_table->insert_type_cache(node.shared_from_this(), type_info);
 }
 
 void x::type_resolution::visit(x::array_type &node)
@@ -161,7 +161,7 @@ void x::type_resolution::visit(x::array_type &node)
 		array_type->info = x::type_info::array_info{node.dimensions, element_type_info};
 		_table->insert_type(array_type);
 	}
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), array_type);
+	_table->insert_type_cache(node.shared_from_this(), array_type);
 }
 
 void x::type_resolution::visit(x::scope_type &node)
@@ -198,7 +198,7 @@ void x::type_resolution::visit(x::scope_type &node)
 
 	_table->exit_scope();
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), right_type_info);
+	_table->insert_type_cache(node.shared_from_this(), right_type_info);
 }
 
 void x::type_resolution::visit(x::tuple_type &node)
@@ -241,7 +241,7 @@ void x::type_resolution::visit(x::tuple_type &node)
 		_table->insert_type(tuple_type);
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), tuple_type);
+	_table->insert_type_cache(node.shared_from_this(), tuple_type);
 }
 
 void x::type_resolution::visit(x::function_type &node)
@@ -272,7 +272,7 @@ void x::type_resolution::visit(x::function_type &node)
 	if (node.return_type == nullptr)
 	{
 		name += "void";
-		_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), _table->lookup_type("void"));
+		_table->insert_type_cache(node.shared_from_this(), _table->lookup_type("void"));
 	}
 	else
 	{
@@ -296,7 +296,7 @@ void x::type_resolution::visit(x::function_type &node)
 		_table->insert_type(function_type);
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), function_type);
+	_table->insert_type_cache(node.shared_from_this(), function_type);
 }
 
 void x::type_resolution::visit(x::template_type &node)
@@ -345,7 +345,7 @@ void x::type_resolution::visit(x::qualified_type &node)
 		_table->insert_type(qualified_type);
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), qualified_type);
+	_table->insert_type_cache(node.shared_from_this(), qualified_type);
 }
 
 void x::type_resolution::visit(x::identifier_type &node)
@@ -360,15 +360,15 @@ void x::type_resolution::visit(x::identifier_type &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), sym->type);
+	_table->insert_type_cache(node.shared_from_this(), sym->type);
 }
 
 void x::type_resolution::visit(binary_expression &node)
 {
 	base_t::visit(node);
 
-	auto left_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.left));
-	auto right_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.right));
+	auto left_type = _table->lookup_type_cache(node.left);
+	auto right_type = _table->lookup_type_cache(node.right);
 
 	if (!left_type || !right_type)
 	{
@@ -432,7 +432,7 @@ void x::type_resolution::visit(binary_expression &node)
 
 	if (result_type)
 	{
-		_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), result_type);
+		_table->insert_type_cache(node.shared_from_this(), result_type);
 	}
 }
 
@@ -440,7 +440,7 @@ void x::type_resolution::visit(unary_expression &node)
 {
 	base_t::visit(node);
 
-	auto operand_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.operand));
+	auto operand_type = _table->lookup_type_cache(node.operand);
 	if (!operand_type)
 	{
 		error("Type resolution failed: unable to resolve operand type in unary expression",
@@ -474,7 +474,7 @@ void x::type_resolution::visit(unary_expression &node)
 
 	if (result_type)
 	{
-		_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), result_type);
+		_table->insert_type_cache(node.shared_from_this(), result_type);
 	}
 }
 
@@ -482,8 +482,8 @@ void x::type_resolution::visit(assignment_expression &node)
 {
 	base_t::visit(node);
 
-	auto target_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.target));
-	auto value_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.value));
+	auto target_type = _table->lookup_type_cache(node.target);
+	auto value_type = _table->lookup_type_cache(node.value);
 
 	if (!target_type || !value_type)
 	{
@@ -500,16 +500,16 @@ void x::type_resolution::visit(assignment_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), target_type);
+	_table->insert_type_cache(node.shared_from_this(), target_type);
 }
 
 void x::type_resolution::visit(ternary_expression &node)
 {
 	base_t::visit(node);
 
-	auto condition_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.condition));
-	auto true_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.true_expr));
-	auto false_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.false_expr));
+	auto condition_type = _table->lookup_type_cache(node.condition);
+	auto true_type = _table->lookup_type_cache(node.true_expr);
+	auto false_type = _table->lookup_type_cache(node.false_expr);
 
 	if (!condition_type || !true_type || !false_type)
 	{
@@ -550,7 +550,7 @@ void x::type_resolution::visit(ternary_expression &node)
 
 	if (result_type)
 	{
-		_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), result_type);
+		_table->insert_type_cache(node.shared_from_this(), result_type);
 	}
 }
 
@@ -558,7 +558,7 @@ void x::type_resolution::visit(call_expression &node)
 {
 	base_t::visit(node);
 
-	auto callee_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.callee));
+	auto callee_type = _table->lookup_type_cache(node.callee);
 	if (!callee_type)
 	{
 		error("Type resolution failed: unable to resolve callee type in call expression",
@@ -592,14 +592,14 @@ void x::type_resolution::visit(call_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), return_type);
+	_table->insert_type_cache(node.shared_from_this(), return_type);
 }
 
 void x::type_resolution::visit(member_expression &node)
 {
 	base_t::visit(node);
 
-	auto object_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.object));
+	auto object_type = _table->lookup_type_cache(node.object);
 	if (!object_type)
 	{
 		error("Type resolution failed: unable to resolve object type in member expression",
@@ -634,15 +634,15 @@ void x::type_resolution::visit(member_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), member_sym->type);
+	_table->insert_type_cache(node.shared_from_this(), member_sym->type);
 }
 
 void x::type_resolution::visit(index_expression &node)
 {
 	base_t::visit(node);
 
-	auto object_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.object));
-	auto index_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.index));
+	auto object_type = _table->lookup_type_cache(node.object);
+	auto index_type = _table->lookup_type_cache(node.index);
 
 	if (!object_type || !index_type)
 	{
@@ -666,14 +666,14 @@ void x::type_resolution::visit(index_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), array_info.element_type);
+	_table->insert_type_cache(node.shared_from_this(), array_info.element_type);
 }
 
 void x::type_resolution::visit(array_expression &node)
 {
 	base_t::visit(node);
 
-	auto element_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.element));
+	auto element_type = _table->lookup_type_cache(node.element);
 	if (!element_type)
 	{
 		error("Type resolution failed: unable to resolve element type in array expression",
@@ -692,7 +692,7 @@ void x::type_resolution::visit(array_expression &node)
 		_table->insert_type(array_type);
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), array_type);
+	_table->insert_type_cache(node.shared_from_this(), array_type);
 }
 
 void x::type_resolution::visit(object_expression &node)
@@ -718,7 +718,7 @@ void x::type_resolution::visit(identifier_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), sym->type);
+	_table->insert_type_cache(node.shared_from_this(), sym->type);
 }
 
 void x::type_resolution::visit(cast_expression &node)
@@ -733,7 +733,7 @@ void x::type_resolution::visit(cast_expression &node)
 		return;
 	}
 
-	auto operand_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.operand));
+	auto operand_type = _table->lookup_type_cache(node.operand);
 	if (!operand_type)
 	{
 		error("Type resolution failed: unable to resolve operand type in cast expression",
@@ -741,7 +741,7 @@ void x::type_resolution::visit(cast_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), target_type);
+	_table->insert_type_cache(node.shared_from_this(), target_type);
 }
 
 void x::type_resolution::visit(new_expression &node)
@@ -756,7 +756,7 @@ void x::type_resolution::visit(new_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), new_type);
+	_table->insert_type_cache(node.shared_from_this(), new_type);
 }
 
 void x::type_resolution::visit(this_expression &node)
@@ -771,7 +771,7 @@ void x::type_resolution::visit(this_expression &node)
 		{
 			if (parent_sym->type)
 			{
-				_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), parent_sym->type);
+				_table->insert_type_cache(node.shared_from_this(), parent_sym->type);
 				return;
 			}
 		}
@@ -799,7 +799,7 @@ void x::type_resolution::visit(base_expression &node)
 					  _table->current_scope()->path(), node.line(), node.column());
 				return;
 			}
-			_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), base_type);
+			_table->insert_type_cache(node.shared_from_this(), base_type);
 			return;
 		}
 		current = current->parent();
@@ -814,7 +814,7 @@ void x::type_resolution::visit(true_expression &node)
 	base_t::visit(node);
 
 	auto bool_type = _table->lookup_type("bool");
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), bool_type);
+	_table->insert_type_cache(node.shared_from_this(), bool_type);
 }
 
 void x::type_resolution::visit(false_expression &node)
@@ -822,7 +822,7 @@ void x::type_resolution::visit(false_expression &node)
 	base_t::visit(node);
 
 	auto bool_type = _table->lookup_type("bool");
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), bool_type);
+	_table->insert_type_cache(node.shared_from_this(), bool_type);
 }
 
 void x::type_resolution::visit(integer_literal &node)
@@ -830,7 +830,7 @@ void x::type_resolution::visit(integer_literal &node)
 	base_t::visit(node);
 
 	auto int64_type = _table->lookup_type("int64");
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), int64_type);
+	_table->insert_type_cache(node.shared_from_this(), int64_type);
 }
 
 void x::type_resolution::visit(unsigned_literal &node)
@@ -838,7 +838,7 @@ void x::type_resolution::visit(unsigned_literal &node)
 	base_t::visit(node);
 
 	auto uint64_type = _table->lookup_type("uint64");
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), uint64_type);
+	_table->insert_type_cache(node.shared_from_this(), uint64_type);
 }
 
 void x::type_resolution::visit(floating_literal &node)
@@ -846,7 +846,7 @@ void x::type_resolution::visit(floating_literal &node)
 	base_t::visit(node);
 
 	auto float64_type = _table->lookup_type("float64");
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), float64_type);
+	_table->insert_type_cache(node.shared_from_this(), float64_type);
 }
 
 void x::type_resolution::visit(string_literal &node)
@@ -854,7 +854,7 @@ void x::type_resolution::visit(string_literal &node)
 	base_t::visit(node);
 
 	auto string_type = _table->lookup_type("string");
-	_table->insert_type_cache(std::static_pointer_cast<x::type_node>(node.shared_from_this()), string_type);
+	_table->insert_type_cache(node.shared_from_this(), string_type);
 }
 
 void x::type_resolution::error(const std::string &message, std::string_view path, size_t line, size_t column)

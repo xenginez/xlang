@@ -1,0 +1,20 @@
+#pragma once
+
+#include <string_view>
+
+#include "global.h"
+
+namespace x
+{
+	inline constexpr std::int32_t module_version = 1;
+	inline constexpr std::string_view entry_section_name = "entry";
+
+	// Version 1 has a one-byte opcode followed by a little-endian u32
+	// when an operand is present. Jump targets are byte offsets in the function,
+	// including the initial u32 local-slot count.
+	enum class builtin_function : std::uint32_t
+	{
+		println = 0,
+	};
+	inline constexpr std::string_view println_name = "std.io.println";
+}

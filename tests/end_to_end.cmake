@@ -1,0 +1,156 @@
+set(work "${CMAKE_CURRENT_BINARY_DIR}/end_to_end")
+file(MAKE_DIRECTORY "${work}")
+
+function(expect_command expected_code expected_output expected_error)
+	execute_process(
+		COMMAND ${ARGN}
+		WORKING_DIRECTORY "${work}"
+		RESULT_VARIABLE code
+		OUTPUT_VARIABLE output
+		ERROR_VARIABLE error
+		ENCODING UTF-8
+		TIMEOUT 10
+	)
+	if(NOT code STREQUAL expected_code OR NOT output STREQUAL expected_output OR NOT error MATCHES "${expected_error}")
+		message(FATAL_ERROR "Command failed: ${ARGN}\nExit: ${code}\nOutput: ${output}\nError: ${error}")
+	endif()
+endfunction()
+
+file(WRITE "${work}/control.x" [=[
+func add(left: int32, right: int32) -> int32 {
+	return left + right;
+}
+
+func unreachable() -> bool {
+	return (1 / 0) == 0;
+}
+
+func factorial(n: int32) -> int32 {
+	if (n <= 1) {
+		return 1;
+	} else {
+		return n * factorial(n - 1);
+	}
+}
+
+func main() -> int32 {
+	var total: int32 = 0;
+	var i = 0;
+	while (i < 8) {
+		++i;
+		if (i == 2) { continue; }
+		if (i == 5) { break; }
+		total = add(total, i);
+	}
+	if (false && unreachable()) { return 99; }
+	if (true || unreachable()) {
+		return total + factorial(4) + (50 / 5);
+	}
+	return 99;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" control.x)
+expect_command(42 "" "^$" "${X}" run control.xmod)
+
+expect_command(0 "" "^$" "${XC}" "${CMAKE_CURRENT_LIST_DIR}/../examples/hello.x" -o hello.xmod)
+expect_command(0 "Hello, xlang!\n" "^$" "${X}" run hello.xmod)
+
+file(WRITE "${work}/scope.x" [=[
+func combine(a: int32, b: int32) -> int32 {
+	a += 1;
+	return a * 10 + b;
+}
+func main() -> int {
+	var i = 1;
+	var combined = combine(i++, ++i); // 23, i is now 3
+	{
+		var i = 18;
+		combined += i;
+	}
+	return (i == 3 && "same" == "same") ? combined + 1 : (1 / 0);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" scope.x -o scope.xmod)
+expect_command(42 "" "^$" "${X}" run scope.xmod)
+
+file(WRITE "${work}/no_output.x" "func main() -> int32 { return 42; }")
+file(REMOVE "${work}/no_output.xmod")
+expect_command(0 "" "^$" "${XC}" --check no_output.x)
+if(EXISTS "${work}/no_output.xmod")
+	message(FATAL_ERROR "--check wrote a module")
+endif()
+
+file(WRITE "${work}/bad_type.x" "func main() -> int32 { return false; }")
+file(WRITE "${work}/preserved.xmod" "existing output")
+expect_command(1 "" "bad_type.x.*expected int32, got bool" "${XC}" bad_type.x -o preserved.xmod)
+file(READ "${work}/preserved.xmod" preserved)
+if(NOT preserved STREQUAL "existing output")
+	message(FATAL_ERROR "Failed compilation overwrote existing output")
+endif()
+
+file(WRITE "${work}/bad_syntax.x" "func main() -> int32 { return 1 +")
+expect_command(1 "" "bad_syntax.x.*expected an operand" "${XC}" bad_syntax.x)
+
+file(WRITE "${work}/bad_return.x" "func main() -> int32 { if (true) { return 1; } }")
+expect_command(1 "" "may finish without returning int32" "${XC}" bad_return.x)
+
+file(WRITE "${work}/bad_comment.x" "func main() {} /*")
+expect_command(1 "" "unterminated block comment" "${XC}" bad_comment.x)
+
+file(WRITE "${work}/overflow.x" "func main() -> int32 { return -2147483648 / -1; }")
+expect_command(0 "" "^$" "${XC}" overflow.x)
+expect_command(1 "" "int32 arithmetic overflow" "${X}" run overflow.xmod)
+
+file(WRITE "${work}/bad_module.xmod" "not an xlang module")
+expect_command(1 "" "invalid or truncated xlang module" "${X}" run bad_module.xmod)
+
+file(MAKE_DIRECTORY "${work}/dependencies")
+file(WRITE "${work}/dependencies/base.x" [=[
+func main() -> int32 { return 99; }
+public func initial() -> int32 { return 40; }
+]=])
+file(WRITE "${work}/dependencies/helper.x" [=[
+import "./base.x" as seed;
+namespace calculations {
+	func private_offset() -> int32 { return 2; }
+	public func answer() -> int32 { return seed.initial() + private_offset(); }
+}
+]=])
+file(WRITE "${work}/imports.x" [=[
+import "./dependencies/helper.x" as helper;
+import "./dependencies/base.x" as shared;
+func main() -> int32 { return helper.calculations.answer() + shared.initial() - 40; }
+]=])
+expect_command(0 "" "^$" "${XC}" imports.x)
+expect_command(42 "" "^$" "${X}" run imports.xmod)
+expect_command(1 "" "output path refers to an input source file" "${XC}" imports.x -o dependencies/base.x)
+
+file(WRITE "${work}/private_import.x" [=[
+import "./dependencies/helper.x" as helper;
+func main() -> int32 { return helper.calculations.private_offset(); }
+]=])
+expect_command(1 "" "is private to its source module" "${XC}" private_import.x)
+
+file(WRITE "${work}/dependencies/cycle.x" [=[
+import "../cycle.x" as root;
+]=])
+file(WRITE "${work}/cycle.x" [=[
+import "./dependencies/cycle.x" as dependency;
+func main() {}
+]=])
+expect_command(1 "" "cyclic source import" "${XC}" cycle.x)
+
+file(WRITE "${work}/中文.x" [=[
+import "std.io" as io;
+func main() { io.println("你好，xlang！"); }
+]=])
+expect_command(0 "" "^$" "${XC}" 中文.x)
+expect_command(0 "你好，xlang！\n" "^$" "${X}" run 中文.xmod)
+
+string(ASCII 226 truncated_utf8)
+file(WRITE "${work}/bad_utf8.x" "${truncated_utf8}")
+expect_command(1 "" "invalid UTF-8 sequence" "${XC}" bad_utf8.x)
+
+string(REPEAT "(" 300 nested)
+file(WRITE "${work}/deep.x" "func main() -> int32 { return ${nested}")
+expect_command(1 "" "syntax nesting limit exceeded" "${XC}" deep.x)

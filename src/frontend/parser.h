@@ -120,7 +120,10 @@ namespace x
 		void error(const std::string &message);
 
 	private:
+		class nesting_guard;
 		size_t _current = 0;
+		size_t _nesting = 0;
+		bool _has_error = false;
 		std::span<const x::token> _tokens;
 	};
 }

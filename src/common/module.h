@@ -10,6 +10,7 @@
 
 #include "global.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -222,8 +223,10 @@ namespace x
 		module() = default;
 		~module() = default;
 
+		static constexpr std::size_t max_file_size = 16 * 1024 * 1024;
+
 	public:
-		int _version;
+		std::int32_t _version = 0;
 		type_section _type;
 		import_section _import;
 		function_section _function;

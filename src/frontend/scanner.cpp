@@ -2,6 +2,21 @@
 
 #include <map>
 
+namespace
+{
+	constexpr char32_t invalid_utf8 = 0x110000;
+
+	bool is_digit(char32_t ch)
+	{
+		return ch >= U'0' && ch <= U'9';
+	}
+
+	bool is_identifier_start(char32_t ch)
+	{
+		return (ch >= U'a' && ch <= U'z') || (ch >= U'A' && ch <= U'Z') || ch == U'_';
+	}
+}
+
 std::vector<x::token> x::scanner::tokens(std::string_view path, std::string_view source)
 {
 	_path = path;
@@ -12,10 +27,11 @@ std::vector<x::token> x::scanner::tokens(std::string_view path, std::string_view
 
 	std::vector<x::token> tokens;
 
-	while (!is_eof())
+	while (true)
 	{
-		x::token token = next_token();
-		tokens.push_back(token);
+		tokens.push_back(next_token());
+		if (tokens.back().is(x::token_t::end_of_file))
+			break;
 	}
 
 	return tokens;
@@ -25,19 +41,18 @@ x::token x::scanner::next_token()
 {
 	x::token token;
 
+	skip_whitespace();
 	if (is_eof())
 	{
 		return {x::token_t::end_of_file, "", _path, _line, _column};
 	}
 
-	skip_whitespace();
-
 	unicode ch = peek();
-	if (std::isalpha(ch) || ch == U'_')
+	if (is_identifier_start(ch))
 	{
 		token = scan_identifier_or_keyword();
 	}
-	else if (std::isdigit(ch))
+	else if (is_digit(ch))
 	{
 		token = scan_number();
 	}
@@ -49,14 +64,27 @@ x::token x::scanner::next_token()
 	{
 		token = scan_comment();
 	}
-	else if (ch == U'+' || ch == U'-' || ch == U'*' || ch == U'=' || ch == U'<' || ch == U'>' || ch == U'!' || ch == U'&' || ch == U'|' || ch == U'^' || ch == U'%' || ch == U'~' || ch == U'?' || ch == U':' || ch == U'.' || ch == U',' || ch == U';' || ch == U'(' || ch == U')' || ch == U'{' || ch == U'}' || ch == U'[' || ch == U']')
+	else if (ch != 0 && std::u32string_view(U"+-*/=<>!&|^%~?:.,;(){}[]").find(ch) != std::u32string_view::npos)
 	{
 		token = scan_operator();
 	}
 	else
 	{
+		const auto line = _line;
+		const auto column = _column;
 		get();
-		token = {x::token_t::unknown, std::string(1, static_cast<char>(ch)), _path, _line, _column};
+		std::string message;
+		if (ch == invalid_utf8)
+			message = "invalid UTF-8 sequence";
+		else if (ch == 0)
+			message = "unexpected NUL byte";
+		else
+		{
+			message = "unexpected character '";
+			push(message, ch);
+			message += "'";
+		}
+		token = {x::token_t::unknown, message, _path, line, column};
 	}
 
 	return token;
@@ -86,42 +114,46 @@ x::scanner::unicode x::scanner::get()
 		return U'\0';
 	}
 
-	unicode ch = 0;
+	const auto first = static_cast<unsigned char>(_source[_pos++]);
+	unicode ch = first;
+	if (first >= 0x80)
+	{
+		std::size_t trailing = 0;
+		if (first >= 0xC2 && first <= 0xDF)
+		{
+			trailing = 1;
+			ch = first & 0x1F;
+		}
+		else if (first >= 0xE0 && first <= 0xEF)
+		{
+			trailing = 2;
+			ch = first & 0x0F;
+		}
+		else if (first >= 0xF0 && first <= 0xF4)
+		{
+			trailing = 3;
+			ch = first & 0x07;
+		}
 
-	unsigned char byte1 = static_cast<unsigned char>(_source[_pos]);
-	if ((byte1 & 0x80) == 0)
-	{
-		ch = byte1;
-		_pos += 1;
-	}
-	else if ((byte1 & 0xE0) == 0xC0)
-	{
-		if (_pos + 1 < _source.size())
+		if (trailing == 0 || trailing > _source.size() - _pos)
+			ch = invalid_utf8;
+		else
 		{
-			unsigned char byte2 = static_cast<unsigned char>(_source[_pos + 1]);
-			ch = ((byte1 & 0x1F) << 6) | (byte2 & 0x3F);
-			_pos += 2;
-		}
-	}
-	else if ((byte1 & 0xF0) == 0xE0)
-	{
-		if (_pos + 2 < _source.size())
-		{
-			unsigned char byte2 = static_cast<unsigned char>(_source[_pos + 1]);
-			unsigned char byte3 = static_cast<unsigned char>(_source[_pos + 2]);
-			ch = ((byte1 & 0x0F) << 12) | ((byte2 & 0x3F) << 6) | (byte3 & 0x3F);
-			_pos += 3;
-		}
-	}
-	else if ((byte1 & 0xF8) == 0xF0)
-	{
-		if (_pos + 3 < _source.size())
-		{
-			unsigned char byte2 = static_cast<unsigned char>(_source[_pos + 1]);
-			unsigned char byte3 = static_cast<unsigned char>(_source[_pos + 2]);
-			unsigned char byte4 = static_cast<unsigned char>(_source[_pos + 3]);
-			ch = ((byte1 & 0x07) << 18) | ((byte2 & 0x3F) << 12) | ((byte3 & 0x3F) << 6) | (byte4 & 0x3F);
-			_pos += 4;
+			for (std::size_t i = 0; i < trailing; ++i)
+			{
+				const auto byte = static_cast<unsigned char>(_source[_pos + i]);
+				if ((byte & 0xC0) != 0x80)
+				{
+					ch = invalid_utf8;
+					break;
+				}
+				ch = (ch << 6) | (byte & 0x3F);
+			}
+			if ((trailing == 2 && ch < 0x800) || (trailing == 3 && ch < 0x10000)
+				|| (ch >= 0xD800 && ch <= 0xDFFF) || ch >= invalid_utf8)
+				ch = invalid_utf8;
+			else
+				_pos += trailing;
 		}
 	}
 
@@ -177,16 +209,16 @@ x::token x::scanner::scan_number()
 	size_t start_line = _line;
 	size_t start_column = _column;
 
-	while (!is_eof() && std::isdigit(peek()))
+	while (!is_eof() && is_digit(peek()))
 	{
 		push(value, get());
 	}
 
-	if (!is_eof() && peek() == U'.' && _pos + 1 < _source.size() && std::isdigit(_source[_pos + 1]))
+	if (!is_eof() && peek() == U'.' && _pos + 1 < _source.size() && is_digit(_source[_pos + 1]))
 	{
 		push(value, get());
 
-		while (!is_eof() && std::isdigit(peek()))
+		while (!is_eof() && is_digit(peek()))
 		{
 			push(value, get());
 		}
@@ -206,12 +238,16 @@ x::token x::scanner::scan_string()
 	while (!is_eof())
 	{
 		unicode ch = get();
+		if (ch == invalid_utf8)
+			return {x::token_t::unknown, "invalid UTF-8 in string literal", _path, start_line, start_column};
 		if (ch == quote)
 		{
-			break;
+			return {x::token_t::string, value, _path, start_line, start_column};
 		}
 		else if (ch == U'\\')
 		{
+			if (is_eof())
+				break;
 			unicode next_ch = get();
 			switch (next_ch)
 			{
@@ -234,8 +270,7 @@ x::token x::scanner::scan_string()
 				push(value, U'\\');
 				break;
 			default:
-				push(value, next_ch);
-				break;
+				return {x::token_t::unknown, "invalid string escape", _path, start_line, start_column};
 			}
 		}
 		else
@@ -244,7 +279,7 @@ x::token x::scanner::scan_string()
 		}
 	}
 
-	return {x::token_t::string, value, _path, start_line, start_column};
+	return {x::token_t::unknown, "unterminated string literal", _path, start_line, start_column};
 }
 
 x::token x::scanner::scan_comment()
@@ -253,7 +288,7 @@ x::token x::scanner::scan_comment()
 	size_t start_line = _line;
 	size_t start_column = _column;
 
-	unicode first_slash = get();
+	get();
 	unicode second_char = peek();
 
 	if (second_char == U'/')
@@ -263,6 +298,8 @@ x::token x::scanner::scan_comment()
 		while (!is_eof())
 		{
 			unicode ch = get();
+			if (ch == invalid_utf8)
+				return {x::token_t::unknown, "invalid UTF-8 in comment", _path, start_line, start_column};
 			if (ch == U'\n')
 			{
 				break;
@@ -277,13 +314,16 @@ x::token x::scanner::scan_comment()
 		while (!is_eof())
 		{
 			unicode ch = get();
+			if (ch == invalid_utf8)
+				return {x::token_t::unknown, "invalid UTF-8 in comment", _path, start_line, start_column};
 			if (ch == U'*' && peek() == U'/')
 			{
 				get();
-				break;
+				return {x::token_t::comment, value, _path, start_line, start_column};
 			}
 			push(value, ch);
 		}
+		return {x::token_t::unknown, "unterminated block comment", _path, start_line, start_column};
 	}
 
 	return {x::token_t::comment, value, _path, start_line, start_column};
@@ -305,6 +345,9 @@ x::token x::scanner::scan_operator()
 		(ch == U'|' && next_ch == U'|') ||
 		(ch == U'+' && next_ch == U'=') ||
 		(ch == U'-' && next_ch == U'=') ||
+		(ch == U'*' && next_ch == U'=') ||
+		(ch == U'/' && next_ch == U'=') ||
+		(ch == U'%' && next_ch == U'=') ||
 		(ch == U'=' && next_ch == U'=') ||
 		(ch == U'!' && next_ch == U'=') ||
 		(ch == U'<' && next_ch == U'=') ||
@@ -328,7 +371,7 @@ x::token x::scanner::scan_identifier_or_keyword()
 	while (!is_eof())
 	{
 		unicode ch = peek();
-		if (std::isalnum(ch) || ch == U'_')
+		if (is_identifier_start(ch) || is_digit(ch))
 		{
 			push(value, get());
 		}

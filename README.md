@@ -1,5 +1,27 @@
 # xlang
 
+## 构建并运行
+
+当前版本可以编译 `.x` 入口文件及其本地源码依赖，并用栈式虚拟机执行生成的 `.xmod` 模块。
+以下是在 Windows 上使用 Visual Studio 生成器的命令。
+
+```powershell
+git submodule update --init 3rd/CLI11 3rd/zlib
+cmake -S . -B build
+cmake --build build --config Debug
+.\build\src\xc\Debug\xc.exe examples/hello.x -o build/hello.xmod
+.\build\src\x\Debug\x.exe run build/hello.xmod
+ctest --test-dir build -C Debug --output-on-failure
+```
+
+示例会输出 `Hello, xlang!`。`xc --check source.x` 只检查源码，省略 `-o` 时会在源文件旁写入同名的 `.xmod`。编译器优先选入口文件顶层的 `main`，也接受其中唯一一个位于命名空间内的 `main`。入口不接收参数，可返回 `int32`（进程退出码）或 `void`（退出码为 0）。
+
+当前语法使用 `func` 和半角标点。已支持 `int32`（也可写为 `int`）、`bool`、字符串、局部变量及类型推断、函数调用、`if`、`while`、`break`、`continue` 和内置的 `std.io.println(string)`。局部变量需初始化，条件需为布尔值。整数溢出和除零会报运行时错误，`&&` 和 `||` 采用短路求值。
+
+使用 `import "./helper.x" as helper;` 导入相对路径下的源码，然后用 `helper.funcName()` 调用其中声明为 `public` 的函数。依赖随入口文件一起编译，运行时只需要生成的模块。
+
+下文记录完整语言设计。数组、类、泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
+
 1. 概述
 xlang 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态类型的灵活性。它设计为堆栈式虚拟机，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。xlang 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。
 
@@ -33,17 +55,7 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 		* 多依赖导入：通过 .xproj 文件中的依赖配置管理
 
 3. 语法示例
-	1. Hello World
-	```x
-	import "std.io" as io;
-
-	namespace hello {
-		function main() -> int {
-			io.println("Hello, xlang!");
-			return 0;
-		}
-	}
-	```
+	1. Hello World，见 `examples/hello.x`。
 
 	2. 类与接口
 	```x
@@ -51,35 +63,35 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 
 	namespace shapes {
 		interface Drawable {
-			function draw();
+			function draw（）;
 		}
 
 		class Shape {
 			var x: int;
 			var y: int;
 			
-			construct(x: int, y: int) {
+			construct（x: int, y: int） {
 				this.x = x;
 				this.y = y;
 			}
 			
-			function area() -> float;
+			function area（） -> float;
 		}
 
 		class Circle : Shape, Drawable {
 			var radius: float;
 			
-			construct(x: int, y: int, radius: float) {
-				super(x, y);
+			construct（x: int, y: int, radius: float） {
+				super（x, y）;
 				this.radius = radius;
 			}
 			
-			function override area() -> float {
+			function override area（） -> float {
 				return math.pi * radius * radius;
 			}
 			
-			function override draw() {
-				io.println(f"Drawing circle at ({x}, {y})");
+			function override draw（） {
+				io.println（f"Drawing circle at（{x}, {y}）"）;
 			}
 		}
 	}
@@ -100,12 +112,12 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 	```x
 	namespace collections {
 		template list<T> {
-			function push(item: T) {
-				items = append(items, item)
+			function push（item: T） {
+				items = append（items, item）
 			}
 
-			function pop() -> T {
-				return items[len(items) - 1]
+			function pop（） -> T {
+				return items[len（items） - 1]
 			}
 
 			var items: T[]
@@ -124,29 +136,29 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 	6. object 动态类型
 	```x
 	namespace dynamic {
-		function test_object() -> void {
+		function test_object（） -> void {
 			// 声明动态类型变量，可赋值任意类型
 			var obj: object;
 			obj = 42;
-			io.println(f"obj (int): {obj}, type: {typeof(obj)}"); // 输出: obj (int): 42, type: int
+			io.println（f"obj（int）: {obj}, type: {typeof（obj）}"）; // 输出: obj（int）: 42, type: int
 			
 			obj = "hello dynamic";
-			io.println(f"obj (string): {obj}, type: {typeof(obj)}"); // 输出: obj (string): hello dynamic, type: string
+			io.println（f"obj（string）: {obj}, type: {typeof（obj）}"）; // 输出: obj（string）: hello dynamic, type: string
 			
-			obj = shapes.Circle(10, 20, 15.5);
-			io.println(f"obj (Circle): {obj.x}, {obj.y}, type: {typeof(obj)}"); // 输出: obj (Circle): 10, 20, type: shapes.Circle
+			obj = shapes.Circle（10, 20, 15.5）;
+			io.println（f"obj（Circle）: {obj.x}, {obj.y}, type: {typeof（obj）}"）; // 输出: obj（Circle）: 10, 20, type: shapes.Circle
 			
 			// 类型断言：安全转换为指定类型
-			if (obj is shapes.Circle) {
-				var circle = cast<shapes.Circle>(obj);
-				circle.draw(); // 调用 Circle 的 draw 方法
+			if（obj is shapes.Circle） {
+				var circle = cast<shapes.Circle>（obj）;
+				circle.draw（）; // 调用 Circle 的 draw 方法
 			}
 			
 			// 类型检查与强制转换
 			try {
-				var num = cast<int>(obj); // 类型不匹配，抛出类型转换异常
-			} catch (TypeError e) {
-				io.println(f"Type error: {e.message}");
+				var num = cast<int>（obj）; // 类型不匹配，抛出类型转换异常
+			} catch（TypeError e） {
+				io.println（f"Type error: {e.message}"）;
 			}
 		}
 	}
@@ -160,33 +172,33 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 
 	namespace coroutine {
 		// 定义异步函数
-		function async fetch_data(url: string) -> string {
+		function async fetch_data（url: string） -> string {
 			// 模拟异步IO操作（如网络请求）
-			await coroutines.sleep(1000); // 非阻塞休眠1秒
+			await coroutines.sleep（1000）; // 非阻塞休眠1秒
 			return f"Data from {url}";
 		}
 
-		function async process_data() -> void {
-			io.println("Start processing...");
+		function async process_data（） -> void {
+			io.println（"Start processing..."）;
 			
 			// 并发执行多个异步任务
-			var task1 = fetch_data("https://example.com/1");
-			var task2 = fetch_data("https://example.com/2");
+			var task1 = fetch_data（"https://example.com/1"）;
+			var task2 = fetch_data（"https://example.com/2"）;
 			
 			// 等待所有任务完成
-			var [res1, res2] = await coroutines.all([task1, task2]);
-			io.println(f"Task1 result: {res1}");
-			io.println(f"Task2 result: {res2}");
+			var [res1, res2] = await coroutines.all（[task1, task2]）;
+			io.println（f"Task1 result: {res1}"）;
+			io.println（f"Task2 result: {res2}"）;
 			
 			// 按顺序执行异步任务
-			var res3 = await fetch_data("https://example.com/3");
-			io.println(f"Task3 result: {res3}");
+			var res3 = await fetch_data（"https://example.com/3"）;
+			io.println（f"Task3 result: {res3}"）;
 		}
 
-		function main() -> int {
+		function main（） -> int {
 			// 启动协程调度器并运行异步函数
-			coroutines.run(process_data());
-			io.println("Main thread continues...");
+			coroutines.run（process_data（））;
+			io.println（"Main thread continues..."）;
 			return 0;
 		}
 	}
@@ -197,16 +209,39 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 4. 编译与执行模型
 	1. 编译流程
 	```text
-	源代码 (.x) 
-		→ 词法分析
-		→ tokens 
-		→ 语法分析 
-		→ AST 
-		→ 语义分析 
-		→ 类型检查 
-		→ LLVM IR 生成 
-		→ LLVM IR 优化 
-		→ 自定义字节码生成 
+	前端（Frontend）
+	-> 词法分析 -> Token流（含错误恢复）
+	-> 语法分析 -> AST（抽象语法树）（含源码位置映射+错误恢复）
+	-> 符号解析（作用域构建、标识符绑定）
+	-> HIR 构建（高层中间表示）（语法糖标准化：复合赋值运算符、自增/自减运算符、布尔运算符、问号操作符、object 构造赋值、字符串插值格式化、循环标签）
+	-> 语义分析（类型推导、语义校验）
+	-> MIR 构建（中间表示）（语法糖标准化：模式匹配、range 语法、closure、async/await、coroutine/generator 转换）
+	-> 类型检查（MIR层面校验）
+	-> 泛型/多态展开（monomorphization + 泛型共享 + trait 求解）
+
+	后端（Backend）
+	-> 安全点插入（供GC线程暂停程序）
+	-> 逃逸分析（细化栈/堆分配策略）
+	-> ABI 降级（参数传递方式确定）
+	-> LLVM IR 生成（标记 GC Root、插入写屏障）
+	-> LLVM IR 优化（内联、常量传播、死代码消除、循环展开、不变量外提）
+	-> AOT 编译：
+		-> 后端优化（写屏障消除、冗余GC根消除、目标架构特有优化）
+		-> 机器码生成（指令选择、调度、SIMD/NEON优化）
+		-> 目标文件生成（.o, .obj）
+		-> 链接（静态库链接 + LTO + 符号精简）
+		-> 可执行文件 / 最终映像
+	-> 自定义模块：
+		-> 自定义字节码生成
+		-> 链接（静态/动态库链接 + 依赖模块）
+		-> 自定义模块
+
+	运行时支持（Runtime）
+	-> GC 运行时（分代收集 + 增量/并发GC + 内存池）
+	-> 线程管理（安全点协作 + 并发控制）
+	-> 异常处理（栈展开 + 零成本异常）
+	-> 内存管理（内存池 + 越界检测）
+	-> 运行时监控/调试（GC指标、调试器接入）
 	```
 
 	2. 执行模式
@@ -453,8 +488,8 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 
 	2. 字节码文件格式
 	```text
-	header (4字节魔数: 0x4E455842)
-	版本号 (4字节)
+	header（4 字节小端魔数 0x786C616E）
+	版本号（4字节）
 	类型段
 	导入段
 	函数段
@@ -467,6 +502,8 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 	字符串段
 	自定义段（可选）
 	```
+
+	版本 1 的模块可以用 zlib 压缩。每个函数的代码以 4 字节小端局部槽数量开头，指令使用单字节操作码，需要操作数时跟随一个小端 32 位值。跳转目标是函数代码内的字节偏移，包含开头的局部槽计数。自定义段 `entry` 存放入口函数索引。
 
 6. 运行时设计
 	1. 运行时组件
@@ -497,7 +534,7 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 			int y;
 		} Point;
 
-		void draw_point(Point* p);
+		void draw_point（Point* p）;
 		```
 
 		```x
@@ -509,8 +546,8 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 			y: int;
 		}
 
-		function draw_point(p: Point) -> void {
-			graphics.draw_point(&p)
+		function draw_point（p: Point） -> void {
+			graphics.draw_point（&p）
 		}
 		```
 

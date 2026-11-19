@@ -8,9 +8,12 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
 namespace x
 {
-	static constexpr int magic = 'xlan';
+	static constexpr std::int32_t magic = 0x786c616e; // 'xlan'
 	static constexpr const char *version = "0.1.0";
 
 	enum class arch_t
@@ -525,6 +528,140 @@ namespace x
 		protected_,
 	};
 
+	enum class hirnode_t
+	{
+		// module & structure
+		module,
+		function,
+		parameter,
+		closure,
+
+		// type declarations
+		type_ref,
+		enum_decl,
+		class_decl,
+		struct_decl,
+		interface_decl,
+		namespace_decl,
+
+		// statements
+		stmt_block,
+		stmt_local,
+		stmt_if,
+		stmt_while,
+		stmt_do_while,
+		stmt_for,
+		stmt_foreach,
+		stmt_switch,
+		stmt_case,
+		stmt_break,
+		stmt_continue,
+		stmt_return,
+		stmt_throw,
+		stmt_try,
+		stmt_catch,
+		stmt_finally,
+		stmt_await,
+		stmt_yield,
+		stmt_defer,
+		stmt_expr,
+
+		// expressions
+		expr_literal,
+		expr_identifier,
+		expr_binary,
+		expr_unary,
+		expr_assign,
+		expr_ternary,
+		expr_call,
+		expr_member,
+		expr_index,
+		expr_array,
+		expr_object,
+		expr_closure,
+		expr_cast,
+		expr_new,
+		expr_this,
+		expr_base,
+		expr_null,
+		expr_sizeof,
+		expr_typeof,
+		expr_tuple,
+	};
+
+	enum class mirnode_t
+	{
+		// module & structure
+		module,
+		function,
+		basic_block,
+
+		// instructions
+		inst_nop,
+		inst_ret,
+		inst_jmp,
+		inst_jz,
+		inst_jnz,
+		inst_call,
+		inst_callvirt,
+		inst_callnative,
+
+		inst_alloca,
+		inst_load,
+		inst_store,
+
+		inst_add,
+		inst_sub,
+		inst_mul,
+		inst_div,
+		inst_mod,
+		inst_neg,
+
+		inst_and,
+		inst_or,
+		inst_xor,
+		inst_not,
+		inst_shl,
+		inst_shr,
+		inst_ushr,
+
+		inst_cmp,
+		inst_eq,
+		inst_ne,
+		inst_lt,
+		inst_le,
+		inst_gt,
+		inst_ge,
+
+		inst_conv,
+		inst_cast,
+
+		inst_newarr,
+		inst_ldelem,
+		inst_stelem,
+		inst_arrlen,
+
+		inst_newobj,
+		inst_ldfield,
+		inst_stfield,
+
+		inst_phi,
+		inst_select,
+
+		inst_throw,
+		inst_rethrow,
+
+		// operands
+		operand_const,
+		operand_local,
+		operand_param,
+		operand_global,
+		operand_field,
+		operand_temp,
+		operand_label,
+		operand_function,
+	};
+
 	constexpr arch_t operator|(arch_t lhs, arch_t rhs)
 	{
 		using underlying = std::underlying_type_t<arch_t>;
@@ -549,10 +686,10 @@ namespace x
 			static_cast<underlying>(rhs));
 	}
 
-	constexpr uint32_t operator&(qualified_t lhs, qualified_t rhs)
+	constexpr std::uint32_t operator&(qualified_t lhs, qualified_t rhs)
 	{
 		using underlying = std::underlying_type_t<qualified_t>;
-		return static_cast<uint32_t>(
+		return static_cast<std::uint32_t>(
 			static_cast<underlying>(lhs) &
 			static_cast<underlying>(rhs));
 	}

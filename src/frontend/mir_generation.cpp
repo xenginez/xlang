@@ -1,0 +1,317 @@
+#include "mir_generation.h"
+
+#include <format>
+#include <stdexcept>
+#include <unordered_map>
+
+#include "hir_node.h"
+#include "mir_node.h"
+
+namespace
+{
+	using namespace x;
+	using operand = std::shared_ptr<mir_operand>;
+
+	class function_lowering
+	{
+	public:
+		function_lowering(const hir_function &source, mir_function &target,
+			const std::unordered_map<const hir_function *, mir_function *> &functions)
+			: _builder(&target), _target(target), _functions(functions)
+		{
+			for (std::size_t i = 0; i < source.parameters.size(); ++i)
+				_variables.emplace(source.parameters[i].get(), target.parameters[i]);
+
+			_builder.set_insert_point(target.create_basic_block("entry"));
+			statement(*source.body);
+			if (!_builder.current_block())
+				return;
+			if (!target.return_type->is_void())
+				throw std::runtime_error(std::format("{}({}:{}): function '{}' may finish without returning {}",
+					source.source_path, source.line(), source.column(), source.name(), target.return_type->name));
+			_builder.create_ret();
+		}
+
+	private:
+		void jump_if_reachable(mir_basic_block *target)
+		{
+			if (_builder.current_block())
+				_builder.create_jmp(target);
+		}
+
+		void statement(const hir_statement &node)
+		{
+			switch (node.kind())
+			{
+			case hirnode_t::stmt_block:
+				for (const auto &child : static_cast<const hir_block_stmt &>(node).statements)
+				{
+					if (!_builder.current_block())
+						break;
+					statement(*child);
+				}
+				return;
+			case hirnode_t::stmt_local:
+			{
+				const auto &local = static_cast<const hir_local_stmt &>(node);
+				auto value = expression(*local.init_value);
+				auto slot = _target.create_local(local.name, value->type());
+				_builder.create_store(slot, value);
+				_variables.emplace(&node, std::move(slot));
+				return;
+			}
+			case hirnode_t::stmt_if:
+				lower_if(static_cast<const hir_if_stmt &>(node));
+				return;
+			case hirnode_t::stmt_while:
+				lower_while(static_cast<const hir_while_stmt &>(node));
+				return;
+			case hirnode_t::stmt_break:
+				_builder.create_jmp(_loops.back().exit);
+				break;
+			case hirnode_t::stmt_continue:
+				_builder.create_jmp(_loops.back().condition);
+				break;
+			case hirnode_t::stmt_return:
+			{
+				const auto &value = static_cast<const hir_return_stmt &>(node).value;
+				if (value)
+					_builder.create_ret(expression(*value));
+				else
+					_builder.create_ret();
+				break;
+			}
+			case hirnode_t::stmt_expr:
+				expression(*static_cast<const hir_expr_stmt &>(node).expression);
+				return;
+			default:
+				throw std::logic_error("unsupported HIR statement in MIR generation");
+			}
+			_builder.set_insert_point(nullptr);
+		}
+
+		void lower_if(const hir_if_stmt &node)
+		{
+			auto value = expression(*node.condition);
+			auto *then_block = _target.create_basic_block("if.then");
+			auto *else_block = _target.create_basic_block(node.else_branch ? "if.else" : "if.end");
+			_builder.create_jz(value, then_block, else_block);
+
+			_builder.set_insert_point(then_block);
+			statement(*node.then_branch);
+			auto *then_end = _builder.current_block();
+			if (!node.else_branch)
+			{
+				jump_if_reachable(else_block);
+				_builder.set_insert_point(else_block);
+				return;
+			}
+
+			_builder.set_insert_point(else_block);
+			statement(*node.else_branch);
+			auto *else_end = _builder.current_block();
+			if (!then_end && !else_end)
+				return;
+
+			auto *join = _target.create_basic_block("if.end");
+			jump_if_reachable(join);
+			_builder.set_insert_point(then_end);
+			jump_if_reachable(join);
+			_builder.set_insert_point(join);
+		}
+
+		void lower_while(const hir_while_stmt &node)
+		{
+			auto *condition_block = _target.create_basic_block("while.condition");
+			auto *body = _target.create_basic_block("while.body");
+			auto *exit = _target.create_basic_block("while.end");
+			_builder.create_jmp(condition_block);
+
+			_builder.set_insert_point(condition_block);
+			auto value = expression(*node.condition);
+			_builder.create_jz(value, body, exit);
+
+			_builder.set_insert_point(body);
+			_loops.push_back({condition_block, exit});
+			statement(*node.body);
+			_loops.pop_back();
+			jump_if_reachable(condition_block);
+			_builder.set_insert_point(exit);
+		}
+
+		template<typename Then, typename Else>
+		operand conditional(operand condition, std::shared_ptr<mir_type> type, Then then_value, Else else_value)
+		{
+			auto *then_block = _target.create_basic_block("value.then");
+			auto *else_block = _target.create_basic_block("value.else");
+			auto *join = _target.create_basic_block("value.end");
+			auto slot = _target.create_local("", std::move(type));
+			_builder.create_jz(condition, then_block, else_block);
+
+			_builder.set_insert_point(then_block);
+			_builder.create_store(slot, then_value());
+			_builder.create_jmp(join);
+
+			_builder.set_insert_point(else_block);
+			_builder.create_store(slot, else_value());
+			_builder.create_jmp(join);
+
+			_builder.set_insert_point(join);
+			return _builder.create_load(slot)->result;
+		}
+
+		operand binary(operator_t op, const operand &left, const operand &right)
+		{
+			switch (op)
+			{
+			case operator_t::add_: case operator_t::addassign_: return _builder.create_add(left, right)->result;
+			case operator_t::sub_: case operator_t::subassign_: return _builder.create_sub(left, right)->result;
+			case operator_t::mul_: case operator_t::mulassign_: return _builder.create_mul(left, right)->result;
+			case operator_t::div_: case operator_t::divassign_: return _builder.create_div(left, right)->result;
+			case operator_t::mod_: case operator_t::modassign_: return _builder.create_mod(left, right)->result;
+			case operator_t::equal_: return _builder.create_eq(left, right)->result;
+			case operator_t::notequal_: return _builder.create_ne(left, right)->result;
+			case operator_t::less_: return _builder.create_lt(left, right)->result;
+			case operator_t::lessequal_: return _builder.create_le(left, right)->result;
+			case operator_t::gre_: return _builder.create_gt(left, right)->result;
+			case operator_t::greequal_: return _builder.create_ge(left, right)->result;
+			default: throw std::logic_error("unsupported HIR binary operator in MIR generation");
+			}
+		}
+
+		const operand &slot(const hir_expression &value) const
+		{
+			return _variables.at(static_cast<const hir_identifier_expr &>(value).resolved);
+		}
+
+		operand expression(const hir_expression &node)
+		{
+			switch (node.kind())
+			{
+			case hirnode_t::expr_literal:
+			{
+				const auto &literal = static_cast<const hir_literal_expr &>(node);
+				switch (literal.literal_type)
+				{
+				case basetype_t::int32_:
+					return _builder.create_const_int(std::get<std::int64_t>(literal.value), _target.parent()->type_int32);
+				case basetype_t::bool_:
+					return _builder.create_const_bool(std::get<bool>(literal.value));
+				case basetype_t::string_:
+					return _builder.create_const_string(std::get<std::string>(literal.value));
+				default: throw std::logic_error("unsupported HIR literal in MIR generation");
+				}
+			}
+			case hirnode_t::expr_identifier:
+				return _builder.create_load(slot(node))->result;
+			case hirnode_t::expr_binary:
+			{
+				const auto &input = static_cast<const hir_binary_expr &>(node);
+				auto left = expression(*input.left);
+				if (input.op == operator_t::and_)
+					return conditional(left, _target.parent()->type_bool,
+						[&] { return expression(*input.right); }, [&] { return _builder.create_const_bool(false); });
+				if (input.op == operator_t::or_)
+					return conditional(left, _target.parent()->type_bool,
+						[&] { return _builder.create_const_bool(true); }, [&] { return expression(*input.right); });
+				auto right = expression(*input.right);
+				return binary(input.op, left, right);
+			}
+			case hirnode_t::expr_unary:
+			{
+				const auto &input = static_cast<const hir_unary_expr &>(node);
+				auto value = expression(*input.operand);
+				switch (input.op)
+				{
+				case operator_t::add_: return value;
+				case operator_t::sub_: return _builder.create_neg(value)->result;
+				case operator_t::not_: return _builder.create_eq(value, _builder.create_const_bool(false))->result;
+				case operator_t::inc_: case operator_t::dec_:
+				{
+					auto one = _builder.create_const_int(1, _target.parent()->type_int32);
+					auto result = binary(input.op == operator_t::inc_ ? operator_t::add_ : operator_t::sub_, value, one);
+					_builder.create_store(slot(*input.operand), result);
+					return input.is_prefix ? result : value;
+				}
+				default: throw std::logic_error("unsupported HIR unary operator in MIR generation");
+				}
+			}
+			case hirnode_t::expr_assign:
+			{
+				const auto &input = static_cast<const hir_assign_expr &>(node);
+				const auto &target = slot(*input.target);
+				operand result;
+				if (input.op == operator_t::assign_)
+					result = expression(*input.value);
+				else
+				{
+					auto old = _builder.create_load(target)->result;
+					result = binary(input.op, old, expression(*input.value));
+				}
+				_builder.create_store(target, result);
+				return result;
+			}
+			case hirnode_t::expr_ternary:
+			{
+				const auto &input = static_cast<const hir_ternary_expr &>(node);
+				auto value = expression(*input.condition);
+				return conditional(value, _target.parent()->find_type(node.result_type->name),
+					[&] { return expression(*input.then_expr); }, [&] { return expression(*input.else_expr); });
+			}
+			case hirnode_t::expr_call:
+			{
+				const auto &call = static_cast<const hir_call_expr &>(node);
+				std::vector<operand> arguments;
+				for (const auto &arg : call.arguments)
+					arguments.push_back(expression(*arg));
+				if (call.resolved_function)
+					return _builder.create_call(_functions.at(call.resolved_function), arguments)->result;
+				const auto &native = static_cast<const hir_identifier_expr &>(*call.callee);
+				return _builder.create_callnative(native.fullname, arguments, _target.parent()->type_void)->result;
+			}
+			default:
+				throw std::logic_error("unsupported HIR expression in MIR generation");
+			}
+		}
+
+		struct loop
+		{
+			mir_basic_block *condition;
+			mir_basic_block *exit;
+		};
+
+		mir_builder _builder;
+		mir_function &_target;
+		const std::unordered_map<const hir_function *, mir_function *> &_functions;
+		std::unordered_map<const hir_node *, operand> _variables;
+		std::vector<loop> _loops;
+	};
+}
+
+std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
+{
+	auto result = std::make_shared<mir_module>(hir.name());
+	std::unordered_map<const hir_function *, mir_function *> functions;
+	for (const auto &source : hir.functions)
+	{
+		auto target = std::make_shared<mir_function>(source->name());
+		target->set_fullname(source->fullname());
+		target->set_location(source->line(), source->column());
+		target->return_type = result->find_type(source->return_type->name);
+		target->access = source->access;
+		for (const auto &param : source->parameters)
+		{
+			auto argument = std::make_shared<mir_param_operand>(param->index);
+			argument->name = param->name;
+			argument->set_type(result->find_type(param->type->name));
+			target->parameters.push_back(std::move(argument));
+		}
+		functions.emplace(source.get(), target.get());
+		result->add_function(std::move(target));
+	}
+
+	for (const auto &source : hir.functions)
+		function_lowering(*source, *functions.at(source.get()), functions);
+	result->entry = functions.at(hir.entry);
+	return result;
+}

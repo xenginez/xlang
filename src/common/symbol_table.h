@@ -144,9 +144,9 @@ namespace x
 		std::vector<std::shared_ptr<x::symbol_info>> lookup_symbol_all(std::string_view name, bool recursive = true) const;
 
 	public:
-		void insert_type_cache(const std::shared_ptr<x::type_node> &node, const std::shared_ptr<x::type_info> &type);
+		void insert_type_cache(const std::shared_ptr<x::ast_node> &node, const std::shared_ptr<x::type_info> &type);
 		void insert_symbol_cache(const std::shared_ptr<x::ast_node> &node, const std::shared_ptr<x::symbol_info> &sym);
-		std::shared_ptr<x::type_info> lookup_type_cache(const std::shared_ptr<x::type_node> &node);
+		std::shared_ptr<x::type_info> lookup_type_cache(const std::shared_ptr<x::ast_node> &node);
 		std::shared_ptr<x::symbol_info> lookup_symbol_cache(const std::shared_ptr<x::ast_node> &node);
 
 	public:
@@ -178,7 +178,7 @@ namespace x
 		std::shared_ptr<x::scope_info> _global_scope;
 		std::map<std::string, std::shared_ptr<x::scope_info>> _scopes;
 		std::map<std::string_view, std::shared_ptr<x::type_info>> _types;
-		std::map<std::shared_ptr<x::type_node>, std::shared_ptr<x::type_info>> _type_caches;
+		std::map<std::shared_ptr<x::ast_node>, std::shared_ptr<x::type_info>> _type_caches;
 		std::map<std::shared_ptr<x::ast_node>, std::shared_ptr<x::symbol_info>> _symbol_caches;
 	};
 }

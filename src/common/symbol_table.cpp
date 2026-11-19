@@ -246,7 +246,7 @@ std::vector<std::shared_ptr<x::symbol_info>> x::symbol_table::lookup_symbol_all(
 	return current_scope()->lookup_all(name, recursive);
 }
 
-void x::symbol_table::insert_type_cache(const std::shared_ptr<x::type_node> &node, const std::shared_ptr<x::type_info> &type)
+void x::symbol_table::insert_type_cache(const std::shared_ptr<x::ast_node> &node, const std::shared_ptr<x::type_info> &type)
 {
 	_type_caches[node] = type;
 }
@@ -256,7 +256,7 @@ void x::symbol_table::insert_symbol_cache(const std::shared_ptr<x::ast_node> &no
 	_symbol_caches[node] = sym;
 }
 
-std::shared_ptr<x::type_info> x::symbol_table::lookup_type_cache(const std::shared_ptr<x::type_node> &node)
+std::shared_ptr<x::type_info> x::symbol_table::lookup_type_cache(const std::shared_ptr<x::ast_node> &node)
 {
 	auto it = _type_caches.find(node);
 	if (it != _type_caches.end())

@@ -28,7 +28,7 @@ void x::logger::log_error(const std::string_view stage, std::string_view message
 	{
 		log_message = std::format("[ERROR] [{}] {}", stage, message);
 	}
-	std::cout << log_message << std::endl;
+	std::cerr << log_message << '\n';
 }
 
 void x::logger::log_warning(const std::string_view stage, std::string_view message, source_location location)

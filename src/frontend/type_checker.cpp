@@ -85,7 +85,7 @@ void x::type_checker::visit(variable_declaration &node)
 	// 检查初始化器类型兼容性
 	if (node.initializer)
 	{
-		auto init_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.initializer));
+		auto init_type = _table->lookup_type_cache(node.initializer);
 		if (!init_type)
 		{
 			error(std::format("Type checking failed: unable to resolve initializer type for variable '{}'", node.name),
@@ -197,7 +197,7 @@ void x::type_checker::visit(local_statement &node)
 	// 检查初始化器类型兼容性
 	if (node.initializer)
 	{
-		auto init_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.initializer));
+		auto init_type = _table->lookup_type_cache(node.initializer);
 		if (!init_type)
 		{
 			error(std::format("Type checking failed: unable to resolve initializer type for local variable '{}'", node.name),
@@ -232,8 +232,8 @@ void x::type_checker::visit(binary_expression &node)
 {
 	base_t::visit(node);
 
-	auto left_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.left));
-	auto right_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.right));
+	auto left_type = _table->lookup_type_cache(node.left);
+	auto right_type = _table->lookup_type_cache(node.right);
 
 	if (!left_type || !right_type)
 	{
@@ -300,7 +300,7 @@ void x::type_checker::visit(unary_expression &node)
 {
 	base_t::visit(node);
 
-	auto operand_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.operand));
+	auto operand_type = _table->lookup_type_cache(node.operand);
 	if (!operand_type)
 	{
 		error("Type checking failed: unable to resolve operand type in unary expression",
@@ -342,8 +342,8 @@ void x::type_checker::visit(assignment_expression &node)
 {
 	base_t::visit(node);
 
-	auto left_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.target));
-	auto right_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.value));
+	auto left_type = _table->lookup_type_cache(node.target);
+	auto right_type = _table->lookup_type_cache(node.value);
 
 	if (!left_type || !right_type)
 	{
@@ -366,7 +366,7 @@ void x::type_checker::visit(call_expression &node)
 {
 	base_t::visit(node);
 
-	auto callee_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.callee));
+	auto callee_type = _table->lookup_type_cache(node.callee);
 	if (!callee_type)
 	{
 		error("Type checking failed: unable to resolve callee type in call expression",
@@ -395,7 +395,7 @@ void x::type_checker::visit(call_expression &node)
 	// 检查每个参数的类型
 	for (size_t i = 0; i < node.arguments.size(); ++i)
 	{
-		auto arg_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.arguments[i]));
+		auto arg_type = _table->lookup_type_cache(node.arguments[i]);
 		auto param_type = _table->lookup_type_cache(func_type_node->parameter_types[i]);
 
 		if (!arg_type || !param_type)
@@ -419,7 +419,7 @@ void x::type_checker::visit(cast_expression &node)
 {
 	base_t::visit(node);
 
-	auto source_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.operand));
+	auto source_type = _table->lookup_type_cache(node.operand);
 	auto target_type = _table->lookup_type_cache(node.target_type);
 
 	if (!source_type || !target_type)
@@ -442,8 +442,8 @@ void x::type_checker::visit(index_expression &node)
 {
 	base_t::visit(node);
 
-	auto object_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.object));
-	auto index_type = _table->lookup_type_cache(std::static_pointer_cast<x::type_node>(node.index));
+	auto object_type = _table->lookup_type_cache(node.object);
+	auto index_type = _table->lookup_type_cache(node.index);
 
 	if (!object_type || !index_type)
 	{
@@ -578,5 +578,5 @@ bool x::type_checker::is_cast_valid(const std::shared_ptr<x::type_info> &from, c
 
 void x::type_checker::error(const std::string &message, std::string_view path, size_t line, size_t column)
 {
-	x::logger::log_error("type_checker", message, path, line, column);
+	x::logger::log_error("type_checker", message, {std::string(path), line, column});
 }

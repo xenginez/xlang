@@ -1,16 +1,50 @@
 #include "parser.h"
 
+#include <charconv>
+
 #include "logger.h"
 
+namespace
+{
+	struct nesting_limit {};
+}
+
+class x::parser::nesting_guard
+{
+public:
+	explicit nesting_guard(parser &owner) : _owner(owner)
+	{
+		if (_owner._nesting >= 192)
+		{
+			_owner.error("syntax nesting limit exceeded");
+			throw nesting_limit{};
+		}
+		++_owner._nesting;
+	}
+
+	~nesting_guard() { --_owner._nesting; }
+
+private:
+	parser &_owner;
+};
+
 std::shared_ptr<x::ast_node> x::parser::parse(const std::span<const x::token> &tokens)
+try
 {
 	_current = 0;
+	_nesting = 0;
+	_has_error = false;
 	_tokens = tokens;
 
 	if (tokens.size() == 0)
 		return nullptr;
 
-	return parse_program();
+	auto program = parse_program();
+	return _has_error ? nullptr : program;
+}
+catch (const nesting_limit &)
+{
+	return nullptr;
 }
 
 std::shared_ptr<x::ast_node> x::parser::parse_program()
@@ -47,7 +81,10 @@ std::shared_ptr<x::ast_node> x::parser::parse_program()
 			if (declaration)
 				program->nodes.push_back(declaration);
 			else
+			{
+				error("expected a top-level declaration");
 				break;
+			}
 		}
 	}
 
@@ -247,6 +284,7 @@ std::shared_ptr<x::ast_node> x::parser::parse_import_node()
 
 std::shared_ptr<x::type_node> x::parser::parse_type_node()
 {
+	const nesting_guard nesting(*this);
 	return parse_qualified_type();
 }
 
@@ -281,11 +319,16 @@ std::shared_ptr<x::type_node> x::parser::parse_scope_type()
 {
 	auto left_type = parse_array_type();
 
-	while (match(x::operator_t::dot_))
+	while (left_type && match(x::operator_t::dot_))
 	{
 		auto scope_type = std::make_shared<x::scope_type>(left_type->line(), left_type->column());
 		scope_type->left_type = left_type;
 		scope_type->right_type = parse_array_type();
+		if (!scope_type->right_type)
+		{
+			error("expected a type after '.'");
+			return nullptr;
+		}
 		left_type = scope_type;
 	}
 
@@ -296,7 +339,7 @@ std::shared_ptr<x::type_node> x::parser::parse_array_type()
 {
 	auto base_type = parse_template_type();
 
-	while (match(x::operator_t::leftbracket_))
+	while (base_type && match(x::operator_t::leftbracket_))
 	{
 		size_t dimensions = 0;
 
@@ -304,7 +347,12 @@ std::shared_ptr<x::type_node> x::parser::parse_array_type()
 		if (tk.is_integer() || tk.is_unsigned())
 		{
 			get();
-			dimensions = std::stoull(tk.value());
+			const auto value = tk.value();
+			if (std::from_chars(value.data(), value.data() + value.size(), dimensions).ec != std::errc{})
+			{
+				error("array dimension is out of range");
+				return nullptr;
+			}
 		}
 
 		if (!match(x::operator_t::rightbracket_))
@@ -326,7 +374,7 @@ std::shared_ptr<x::type_node> x::parser::parse_template_type()
 {
 	auto left_type = parse_function_type();
 
-	if (match(x::operator_t::less_))
+	if (left_type && match(x::operator_t::less_))
 	{
 		auto template_type = std::make_shared<x::template_type>(left_type->line(), left_type->column());
 		template_type->identifier = left_type;
@@ -491,7 +539,7 @@ std::shared_ptr<x::type_node> x::parser::parse_tuple_type()
 {
 	auto type_node = parse_type_node();
 
-	if (match(x::operator_t::comma_))
+	if (type_node && match(x::operator_t::comma_))
 	{
 		auto tuple_type = std::make_shared<x::tuple_type>(type_node->line(), type_node->column());
 		tuple_type->element_types.push_back(type_node);
@@ -515,6 +563,7 @@ std::shared_ptr<x::type_node> x::parser::parse_tuple_type()
 
 std::shared_ptr<x::declaration> x::parser::parse_declaration()
 {
+	const nesting_guard nesting(*this);
 	auto attributes = parse_attributes();
 	auto access_modifier = parse_access_modifier();
 
@@ -782,7 +831,7 @@ std::shared_ptr<x::declaration> x::parser::parse_function_declaration()
 		function_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
 	}
 
-	if (match(x::operator_t::leftbrace_))
+	if (check(x::operator_t::leftbrace_))
 	{
 		auto body = parse_block_statement();
 		if (!body)
@@ -842,7 +891,7 @@ std::shared_ptr<x::declaration> x::parser::parse_operator_declaration()
 		operator_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
 	}
 
-	if (match(x::operator_t::leftbrace_))
+	if (check(x::operator_t::leftbrace_))
 	{
 		auto body = parse_block_statement();
 		if (!body)
@@ -1052,6 +1101,7 @@ std::shared_ptr<x::declaration> x::parser::parse_namespace_declaration()
 
 std::shared_ptr<x::statement> x::parser::parse_statement()
 {
+	const nesting_guard nesting(*this);
 	std::shared_ptr<x::statement> statement;
 
 	if (check(x::operator_t::leftbrace_))
@@ -1129,6 +1179,8 @@ std::shared_ptr<x::statement> x::parser::parse_statement()
 	else
 	{
 		statement = parse_expression();
+		if (statement && !match(x::operator_t::semicolon_))
+			error("expected ';' after expression statement");
 	}
 
 	return statement;
@@ -1893,7 +1945,10 @@ std::shared_ptr<x::expression> x::parser::parse_expression()
 
 std::shared_ptr<x::expression> x::parser::parse_assignment()
 {
+	const nesting_guard nesting(*this);
 	auto expr = parse_ternary();
+	if (!expr)
+		return nullptr;
 
 	if (match(x::operator_t::assign_) ||
 		match(x::operator_t::addassign_) ||
@@ -1911,6 +1966,8 @@ std::shared_ptr<x::expression> x::parser::parse_assignment()
 		assignment->target = expr;
 		assignment->op = prev().get_operator();
 		assignment->value = parse_assignment();
+		if (!assignment->value)
+			error("expected a value after assignment operator");
 		return assignment;
 	}
 
@@ -1919,13 +1976,18 @@ std::shared_ptr<x::expression> x::parser::parse_assignment()
 
 std::shared_ptr<x::expression> x::parser::parse_ternary()
 {
+	const nesting_guard nesting(*this);
 	auto expr = parse_logical_or();
+	if (!expr)
+		return nullptr;
 
 	if (match(x::operator_t::question_))
 	{
 		auto ternary = std::make_shared<x::ternary_expression>(expr->line(), expr->column());
 		ternary->condition = expr;
 		ternary->true_expr = parse_expression();
+		if (!ternary->true_expr)
+			error("expected an expression after '?'");
 
 		if (!match(x::operator_t::colon_))
 		{
@@ -1934,6 +1996,8 @@ std::shared_ptr<x::expression> x::parser::parse_ternary()
 		}
 
 		ternary->false_expr = parse_ternary();
+		if (!ternary->false_expr)
+			error("expected an expression after ':'");
 		return ternary;
 	}
 
@@ -1943,6 +2007,8 @@ std::shared_ptr<x::expression> x::parser::parse_ternary()
 std::shared_ptr<x::expression> x::parser::parse_logical_or()
 {
 	auto left = parse_logical_and();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::or_))
 	{
@@ -1950,6 +2016,11 @@ std::shared_ptr<x::expression> x::parser::parse_logical_or()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_logical_and();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -1959,6 +2030,8 @@ std::shared_ptr<x::expression> x::parser::parse_logical_or()
 std::shared_ptr<x::expression> x::parser::parse_logical_and()
 {
 	auto left = parse_bitwise_or();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::and_))
 	{
@@ -1966,6 +2039,11 @@ std::shared_ptr<x::expression> x::parser::parse_logical_and()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_bitwise_or();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -1975,6 +2053,8 @@ std::shared_ptr<x::expression> x::parser::parse_logical_and()
 std::shared_ptr<x::expression> x::parser::parse_bitwise_or()
 {
 	auto left = parse_bitwise_xor();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::bitor_))
 	{
@@ -1982,6 +2062,11 @@ std::shared_ptr<x::expression> x::parser::parse_bitwise_or()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_bitwise_xor();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -1991,6 +2076,8 @@ std::shared_ptr<x::expression> x::parser::parse_bitwise_or()
 std::shared_ptr<x::expression> x::parser::parse_bitwise_xor()
 {
 	auto left = parse_bitwise_and();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::bitxor_))
 	{
@@ -1998,6 +2085,11 @@ std::shared_ptr<x::expression> x::parser::parse_bitwise_xor()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_bitwise_and();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -2007,6 +2099,8 @@ std::shared_ptr<x::expression> x::parser::parse_bitwise_xor()
 std::shared_ptr<x::expression> x::parser::parse_bitwise_and()
 {
 	auto left = parse_equality();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::bitand_))
 	{
@@ -2014,6 +2108,11 @@ std::shared_ptr<x::expression> x::parser::parse_bitwise_and()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_equality();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -2023,6 +2122,8 @@ std::shared_ptr<x::expression> x::parser::parse_bitwise_and()
 std::shared_ptr<x::expression> x::parser::parse_equality()
 {
 	auto left = parse_relational();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::equal_) || match(x::operator_t::notequal_))
 	{
@@ -2030,6 +2131,11 @@ std::shared_ptr<x::expression> x::parser::parse_equality()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_relational();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -2039,6 +2145,8 @@ std::shared_ptr<x::expression> x::parser::parse_equality()
 std::shared_ptr<x::expression> x::parser::parse_relational()
 {
 	auto left = parse_shift();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::less_) ||
 		   match(x::operator_t::lessequal_) ||
@@ -2049,6 +2157,11 @@ std::shared_ptr<x::expression> x::parser::parse_relational()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_shift();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -2058,6 +2171,8 @@ std::shared_ptr<x::expression> x::parser::parse_relational()
 std::shared_ptr<x::expression> x::parser::parse_shift()
 {
 	auto left = parse_additive();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::sleft_) || match(x::operator_t::sright_))
 	{
@@ -2065,6 +2180,11 @@ std::shared_ptr<x::expression> x::parser::parse_shift()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_additive();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -2074,6 +2194,8 @@ std::shared_ptr<x::expression> x::parser::parse_shift()
 std::shared_ptr<x::expression> x::parser::parse_additive()
 {
 	auto left = parse_multiplicative();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::add_) || match(x::operator_t::sub_))
 	{
@@ -2081,6 +2203,11 @@ std::shared_ptr<x::expression> x::parser::parse_additive()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_multiplicative();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -2090,6 +2217,8 @@ std::shared_ptr<x::expression> x::parser::parse_additive()
 std::shared_ptr<x::expression> x::parser::parse_multiplicative()
 {
 	auto left = parse_unary();
+	if (!left)
+		return nullptr;
 
 	while (match(x::operator_t::mul_) ||
 		   match(x::operator_t::div_) ||
@@ -2099,6 +2228,11 @@ std::shared_ptr<x::expression> x::parser::parse_multiplicative()
 		binary->left = left;
 		binary->op = prev().get_operator();
 		binary->right = parse_unary();
+		if (!binary->right)
+		{
+			error("expected an operand after binary operator");
+			return nullptr;
+		}
 		left = binary;
 	}
 
@@ -2107,6 +2241,7 @@ std::shared_ptr<x::expression> x::parser::parse_multiplicative()
 
 std::shared_ptr<x::expression> x::parser::parse_unary()
 {
+	const nesting_guard nesting(*this);
 	if (match(x::operator_t::not_) ||
 		match(x::operator_t::bitnot_) ||
 		match(x::operator_t::add_) ||
@@ -2117,6 +2252,8 @@ std::shared_ptr<x::expression> x::parser::parse_unary()
 		auto unary = std::make_shared<x::unary_expression>(prev().line(), prev().column());
 		unary->op = prev().get_operator();
 		unary->operand = parse_unary();
+		if (!unary->operand)
+			error("expected an operand after unary operator");
 		return unary;
 	}
 
@@ -2127,7 +2264,7 @@ std::shared_ptr<x::expression> x::parser::parse_postfix()
 {
 	auto expr = parse_primary();
 
-	while (true)
+	while (expr)
 	{
 		if (check(x::operator_t::leftparent_))
 		{
@@ -2168,6 +2305,7 @@ std::shared_ptr<x::expression> x::parser::parse_postfix()
 		{
 			auto unary = std::make_shared<x::unary_expression>(expr->line(), expr->column());
 			unary->op = prev().get_operator();
+			unary->is_prefix = false;
 			unary->operand = expr;
 			expr = unary;
 		}
@@ -2186,7 +2324,13 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 	{
 		auto tk = get();
 		auto literal = std::make_shared<x::integer_literal>(tk.line(), tk.column());
-		literal->value = std::stoll(tk.value());
+		const auto value = tk.value();
+		const auto result = std::from_chars(value.data(), value.data() + value.size(), literal->value);
+		if (result.ec != std::errc{})
+		{
+			error("integer literal is out of range");
+			return nullptr;
+		}
 		return literal;
 	}
 	else if (peek().is_unsigned())
@@ -2371,7 +2515,7 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 		identifier->name = prev().value();
 		return identifier;
 	}
-	else if (match(x::keyword_t::func_))
+	else if (check(x::keyword_t::func_))
 	{
 		return parse_closure();
 	}
@@ -2436,7 +2580,7 @@ std::shared_ptr<x::expression> x::parser::parse_closure()
 		closure_node->return_type = std::make_shared<x::base_type>(x::basetype_t::void_, peek().line(), peek().column());
 	}
 
-	if (match(x::operator_t::leftbrace_))
+	if (check(x::operator_t::leftbrace_))
 	{
 		auto body = parse_block_statement();
 		if (!body)
@@ -2638,7 +2782,7 @@ x::token x::parser::prev() const
 
 x::token x::parser::peek() const
 {
-	if (is_at_end())
+	if (_current >= _tokens.size())
 	{
 		return x::token();
 	}
@@ -2693,7 +2837,7 @@ bool x::parser::check(x::keyword_t keyword) const
 		return false;
 	}
 
-	return peek().get_keyword() == keyword;
+	return peek().is(keyword);
 }
 
 bool x::parser::check(x::operator_t op) const
@@ -2703,19 +2847,18 @@ bool x::parser::check(x::operator_t op) const
 		return false;
 	}
 
-	return peek().get_operator() == op;
+	return peek().is(op);
 }
 
 bool x::parser::is_at_end() const
 {
-	return _current >= _tokens.size();
+	return _current >= _tokens.size() || _tokens[_current].is(x::token_t::end_of_file);
 }
 
 void x::parser::error(const std::string &message)
 {
-	x::logger::source_location loc;
-	loc.path = _tokens[_current].path();
-	loc.line = _tokens[_current].line();
-	loc.column = _tokens[_current].column();
+	_has_error = true;
+	const auto &token = _tokens[_current < _tokens.size() ? _current : _tokens.size() - 1];
+	x::logger::source_location loc{std::string(token.path()), token.line(), token.column()};
 	x::logger::log_error("parse", message, loc);
 }

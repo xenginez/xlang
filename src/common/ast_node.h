@@ -12,7 +12,7 @@
 #include <vector>
 #include <string>
 
-#include "common/global.h"
+#include "global.h"
 
 namespace x
 {
@@ -282,6 +282,7 @@ namespace x
 	public:
 		struct_declaration(size_t line, size_t column) : declaration(x::astnode_t::struct_declaration, line, column) {}
 		std::string name;
+		std::shared_ptr<x::type_node> base_struct;
 		std::vector<std::shared_ptr<x::variable_declaration>> variables;
 		void accept(ast_visitor &visitor) override;
 	};
@@ -553,6 +554,7 @@ namespace x
 	public:
 		unary_expression(size_t line, size_t column) : expression(x::astnode_t::unary_expression, line, column) {}
 		x::operator_t op;
+		bool is_prefix = true;
 		std::shared_ptr<ast_node> operand;
 		void accept(ast_visitor &visitor) override;
 	};

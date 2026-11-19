@@ -2,11 +2,76 @@
 
 #include <bit>
 #include <array>
+#include <stdexcept>
 
+#define ZLIB_CONST
 #include <zlib.h>
 
 namespace
 {
+	class invalid_module : public std::runtime_error
+	{
+	public:
+		invalid_module() : std::runtime_error("invalid or truncated xlang module") {}
+	};
+
+	void require_bytes(const std::vector<std::byte> &bytes, int offset, std::size_t count)
+	{
+		if (offset < 0 || static_cast<std::size_t>(offset) > bytes.size()
+			|| count > bytes.size() - static_cast<std::size_t>(offset))
+			throw invalid_module{};
+	}
+
+	template <typename T>
+	void resize_entries(std::vector<T> &entries, std::uint32_t count,
+		const std::vector<std::byte> &bytes, int offset, std::size_t minimum_entry_size)
+	{
+		require_bytes(bytes, offset, 0);
+		if (count > (bytes.size() - static_cast<std::size_t>(offset)) / minimum_entry_size
+			|| count > x::module::max_file_size / sizeof(T))
+			throw invalid_module{};
+		entries.resize(count);
+	}
+
+	template <typename T>
+	std::uint32_t entry_count(const std::vector<T> &entries)
+	{
+		if (entries.size() > x::module::max_file_size / sizeof(T))
+			throw std::runtime_error("xlang module section has too many entries");
+		return static_cast<std::uint32_t>(entries.size());
+	}
+
+	std::vector<std::byte> decompress_module(const std::vector<std::byte> &bytes)
+	{
+		z_stream stream{};
+		if (inflateInit(&stream) != Z_OK)
+			throw invalid_module{};
+
+		const auto end_stream = [](z_stream *input) { inflateEnd(input); };
+		const std::unique_ptr<z_stream, decltype(end_stream)> cleanup(&stream, end_stream);
+		stream.next_in = reinterpret_cast<const Bytef *>(bytes.data());
+		stream.avail_in = static_cast<uInt>(bytes.size());
+
+		std::vector<std::byte> result;
+		std::array<std::byte, 16 * 1024> buffer;
+		int status;
+		do
+		{
+			stream.next_out = reinterpret_cast<Bytef *>(buffer.data());
+			stream.avail_out = static_cast<uInt>(buffer.size());
+			status = inflate(&stream, Z_NO_FLUSH);
+			if (status != Z_OK && status != Z_STREAM_END)
+				throw invalid_module{};
+			const auto produced = buffer.size() - stream.avail_out;
+			if (produced > x::module::max_file_size - result.size())
+				throw invalid_module{};
+			result.insert(result.end(), buffer.begin(), buffer.begin() + produced);
+		} while (status != Z_STREAM_END);
+		if (stream.avail_in != 0)
+			throw invalid_module{};
+		return result;
+	}
+
 	struct type_entry_writer
 	{
 		std::vector<std::byte> &bytes;
@@ -21,7 +86,7 @@ namespace
 		{
 			int size = 0;
 			size += x::module::write_u32(bytes, type.name);
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.values.size()));
+			size += x::module::write_u32(bytes, entry_count(type.values));
 			for (const auto &value : type.values)
 			{
 				size += x::module::write_u32(bytes, value);
@@ -42,19 +107,19 @@ namespace
 			size += x::module::write_u32(bytes, type.name);
 			size += x::module::write_u32(bytes, type.base_index);
 
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.interface_indices.size()));
+			size += x::module::write_u32(bytes, entry_count(type.interface_indices));
 			for (const auto &index : type.interface_indices)
 			{
 				size += x::module::write_u32(bytes, index);
 			}
 
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.global_indices.size()));
+			size += x::module::write_u32(bytes, entry_count(type.global_indices));
 			for (const auto &index : type.global_indices)
 			{
 				size += x::module::write_u32(bytes, index);
 			}
 
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.member_indices.size()));
+			size += x::module::write_u32(bytes, entry_count(type.member_indices));
 			for (const auto &index : type.member_indices)
 			{
 				size += x::module::write_u32(bytes, index);
@@ -72,7 +137,7 @@ namespace
 		int operator()(const x::module::type_section::tuple_type &type)
 		{
 			int size = 0;
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.element_types.size()));
+			size += x::module::write_u32(bytes, entry_count(type.element_types));
 			for (const auto &elem_type : type.element_types)
 			{
 				size += x::module::write_u32(bytes, elem_type);
@@ -82,12 +147,12 @@ namespace
 		int operator()(const x::module::type_section::function_type &type)
 		{
 			int size = 0;
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.params.size()));
+			size += x::module::write_u32(bytes, entry_count(type.params));
 			for (const auto &param : type.params)
 			{
 				size += x::module::write_u32(bytes, param);
 			}
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.results.size()));
+			size += x::module::write_u32(bytes, entry_count(type.results));
 			for (const auto &result : type.results)
 			{
 				size += x::module::write_u32(bytes, result);
@@ -98,7 +163,7 @@ namespace
 		{
 			int size = 0;
 			size += x::module::write_u32(bytes, type.name);
-			size += x::module::write_u32(bytes, static_cast<std::uint32_t>(type.function_indices.size()));
+			size += x::module::write_u32(bytes, entry_count(type.function_indices));
 			for (const auto &index : type.function_indices)
 			{
 				size += x::module::write_u32(bytes, index);
@@ -109,7 +174,11 @@ namespace
 		{
 			return x::module::write_u32(bytes, type.name);
 		}
-	}
+		int operator()(std::monostate)
+		{
+			throw invalid_module{};
+		}
+	};
 
 	struct type_entry_reader
 	{
@@ -117,7 +186,7 @@ namespace
 		const std::vector<std::byte> &bytes;
 
 		type_entry_reader(const std::vector<std::byte> &b, int off)
-			: bytes(b), offset(off) {}
+			: offset(off), bytes(b) {}
 
 		int operator()(x::module::type_section::base_type &type)
 		{
@@ -126,52 +195,52 @@ namespace
 		int operator()(x::module::type_section::enum_type &type)
 		{
 			int size = 0;
-			size += x::module::read_u32(bytes, offset, type.name);
+			size += x::module::read_u32(bytes, offset + size, type.name);
 			std::uint32_t values_count = 0;
-			size += x::module::read_u32(bytes, offset, values_count);
-			type.values.resize(values_count);
+			size += x::module::read_u32(bytes, offset + size, values_count);
+			resize_entries(type.values, values_count, bytes, offset + size, 4);
 			for (auto &value : type.values)
 			{
-				size += x::module::read_u32(bytes, offset, value);
+				size += x::module::read_u32(bytes, offset + size, value);
 			}
 			return size;
 		}
 		int operator()(x::module::type_section::using_type &type)
 		{
 			int size = 0;
-			size += x::module::read_u32(bytes, offset, type.name);
-			size += x::module::read_u32(bytes, offset, type.type_index);
+			size += x::module::read_u32(bytes, offset + size, type.name);
+			size += x::module::read_u32(bytes, offset + size, type.type_index);
 			return size;
 		}
 		int operator()(x::module::type_section::class_type &type)
 		{
 			int size = 0;
-			size += x::module::read_u32(bytes, offset, type.vtable);
-			size += x::module::read_u32(bytes, offset, type.name);
-			size += x::module::read_u32(bytes, offset, type.base_index);
+			size += x::module::read_u32(bytes, offset + size, type.vtable);
+			size += x::module::read_u32(bytes, offset + size, type.name);
+			size += x::module::read_u32(bytes, offset + size, type.base_index);
 
 			std::uint32_t interface_count = 0;
-			size += x::module::read_u32(bytes, offset, interface_count);
-			type.interface_indices.resize(interface_count);
+			size += x::module::read_u32(bytes, offset + size, interface_count);
+			resize_entries(type.interface_indices, interface_count, bytes, offset + size, 4);
 			for (auto &index : type.interface_indices)
 			{
-				size += x::module::read_u32(bytes, offset, index);
+				size += x::module::read_u32(bytes, offset + size, index);
 			}
 
 			std::uint32_t global_count = 0;
-			size += x::module::read_u32(bytes, offset, global_count);
-			type.global_indices.resize(global_count);
+			size += x::module::read_u32(bytes, offset + size, global_count);
+			resize_entries(type.global_indices, global_count, bytes, offset + size, 4);
 			for (auto &index : type.global_indices)
 			{
-				size += x::module::read_u32(bytes, offset, index);
+				size += x::module::read_u32(bytes, offset + size, index);
 			}
 
 			std::uint32_t member_count = 0;
-			size += x::module::read_u32(bytes, offset, member_count);
-			type.member_indices.resize(member_count);
+			size += x::module::read_u32(bytes, offset + size, member_count);
+			resize_entries(type.member_indices, member_count, bytes, offset + size, 4);
 			for (auto &index : type.member_indices)
 			{
-				size += x::module::read_u32(bytes, offset, index);
+				size += x::module::read_u32(bytes, offset + size, index);
 			}
 
 			return size;
@@ -179,19 +248,19 @@ namespace
 		int operator()(x::module::type_section::array_type &type)
 		{
 			int size = 0;
-			size += x::module::read_u32(bytes, offset, type.type_index);
-			size += x::module::read_u32(bytes, offset, type.dimensions);
+			size += x::module::read_u32(bytes, offset + size, type.type_index);
+			size += x::module::read_u32(bytes, offset + size, type.dimensions);
 			return size;
 		}
 		int operator()(x::module::type_section::tuple_type &type)
 		{
 			int size = 0;
 			std::uint32_t element_count = 0;
-			size += x::module::read_u32(bytes, offset, element_count);
-			type.element_types.resize(element_count);
+			size += x::module::read_u32(bytes, offset + size, element_count);
+			resize_entries(type.element_types, element_count, bytes, offset + size, 4);
 			for (auto &elem_type : type.element_types)
 			{
-				size += x::module::read_u32(bytes, offset, elem_type);
+				size += x::module::read_u32(bytes, offset + size, elem_type);
 			}
 			return size;
 		}
@@ -199,37 +268,41 @@ namespace
 		{
 			int size = 0;
 			std::uint32_t param_count = 0;
-			size += x::module::read_u32(bytes, offset, param_count);
-			type.params.resize(param_count);
+			size += x::module::read_u32(bytes, offset + size, param_count);
+			resize_entries(type.params, param_count, bytes, offset + size, 4);
 			for (auto &param : type.params)
 			{
-				size += x::module::read_u32(bytes, offset, param);
+				size += x::module::read_u32(bytes, offset + size, param);
 			}
 			std::uint32_t result_count = 0;
-			size += x::module::read_u32(bytes, offset, result_count);
-			type.results.resize(result_count);
+			size += x::module::read_u32(bytes, offset + size, result_count);
+			resize_entries(type.results, result_count, bytes, offset + size, 4);
 			for (auto &result : type.results)
 			{
-				size += x::module::read_u32(bytes, offset, result);
+				size += x::module::read_u32(bytes, offset + size, result);
 			}
 			return size;
 		}
 		int operator()(x::module::type_section::interface_type &type)
 		{
 			int size = 0;
-			size += x::module::read_u32(bytes, offset, type.name);
+			size += x::module::read_u32(bytes, offset + size, type.name);
 			std::uint32_t function_count = 0;
-			size += x::module::read_u32(bytes, offset, function_count);
-			type.function_indices.resize(function_count);
+			size += x::module::read_u32(bytes, offset + size, function_count);
+			resize_entries(type.function_indices, function_count, bytes, offset + size, 4);
 			for (auto &index : type.function_indices)
 			{
-				size += x::module::read_u32(bytes, offset, index);
+				size += x::module::read_u32(bytes, offset + size, index);
 			}
 			return size;
 		}
 		int operator()(x::module::type_section::namespace_type &type)
 		{
 			return x::module::read_u32(bytes, offset, type.name);
+		}
+		int operator()(std::monostate)
+		{
+			throw invalid_module{};
 		}
 	};
 }
@@ -244,7 +317,7 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._type.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::type_);
-		write_u32(bytes, (std::uint32_t)mod._type.entries.size());
+		write_u32(bytes, entry_count(mod._type.entries));
 		for (const auto &entry : mod._type.entries)
 		{
 			write_u8(bytes, static_cast<std::uint8_t>(entry.type));
@@ -254,12 +327,12 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._import.modules.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::import_);
-		write_u32(bytes, (std::uint32_t)mod._import.modules.size());
+		write_u32(bytes, entry_count(mod._import.modules));
 		for (const auto &module : mod._import.modules)
 		{
 			write_i32(bytes, module.version);
 			write_u32(bytes, module.name);
-			write_u32(bytes, (std::uint32_t)module.entries.size());
+			write_u32(bytes, entry_count(module.entries));
 			for (const auto &entry : module.entries)
 			{
 				write_u8(bytes, static_cast<std::uint8_t>(entry.type));
@@ -271,7 +344,7 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._function.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::function_);
-		write_u32(bytes, (std::uint32_t)mod._function.entries.size());
+		write_u32(bytes, entry_count(mod._function.entries));
 		for (const auto &entry : mod._function.entries)
 		{
 			write_u32(bytes, entry.type_index);
@@ -280,12 +353,12 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	}
 	if (!mod._vtable.entries.empty())
 	{
-		write_u8(bytes, (std::uint8_t)x::section_t::table_);
-		write_u32(bytes, (std::uint32_t)mod._vtable.entries.size());
+		write_u8(bytes, (std::uint8_t)x::section_t::vtable_);
+		write_u32(bytes, entry_count(mod._vtable.entries));
 		for (const auto &entry : mod._vtable.entries)
 		{
 			write_u32(bytes, entry.type_index);
-			write_u32(bytes, static_cast<std::uint32_t>(entry.function_indices.size()));
+			write_u32(bytes, entry_count(entry.function_indices));
 			for (const auto &func_index : entry.function_indices)
 			{
 				write_u32(bytes, func_index);
@@ -295,7 +368,7 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._global.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::global_);
-		write_u32(bytes, (std::uint32_t)mod._global.entries.size());
+		write_u32(bytes, entry_count(mod._global.entries));
 		for (const auto &entry : mod._global.entries)
 		{
 			write_u8(bytes, entry.is_thread ? 1 : 0);
@@ -307,7 +380,7 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._member.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::member_);
-		write_u32(bytes, (std::uint32_t)mod._member.entries.size());
+		write_u32(bytes, entry_count(mod._member.entries));
 		for (const auto &entry : mod._member.entries)
 		{
 			write_u8(bytes, entry.is_thread ? 1 : 0);
@@ -320,7 +393,7 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._export.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::export_);
-		write_u32(bytes, (std::uint32_t)mod._export.entries.size());
+		write_u32(bytes, entry_count(mod._export.entries));
 		for (const auto &entry : mod._export.entries)
 		{
 			write_u8(bytes, static_cast<std::uint8_t>(entry.type));
@@ -331,27 +404,27 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._code.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::code_);
-		write_u32(bytes, (std::uint32_t)mod._code.entries.size());
+		write_u32(bytes, entry_count(mod._code.entries));
 		for (const auto &entry : mod._code.entries)
 		{
-			write_u32(bytes, static_cast<std::uint32_t>(entry.code.size()));
+			write_u32(bytes, entry_count(entry.code));
 			bytes.insert(bytes.end(), entry.code.begin(), entry.code.end());
 		}
 	}
 	if (!mod._data.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::data_);
-		write_u32(bytes, (std::uint32_t)mod._data.entries.size());
+		write_u32(bytes, entry_count(mod._data.entries));
 		for (const auto &entry : mod._data.entries)
 		{
-			write_u32(bytes, static_cast<std::uint32_t>(entry.data.size()));
+			write_u32(bytes, entry_count(entry.data));
 			bytes.insert(bytes.end(), entry.data.begin(), entry.data.end());
 		}
 	}
 	if (!mod._string.strings.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::string_);
-		write_u32(bytes, (std::uint32_t)mod._string.strings.size());
+		write_u32(bytes, entry_count(mod._string.strings));
 		for (const auto &str : mod._string.strings)
 		{
 			write_str(bytes, str);
@@ -360,25 +433,28 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	if (!mod._custom.entries.empty())
 	{
 		write_u8(bytes, (std::uint8_t)x::section_t::custom_);
-		write_u32(bytes, (std::uint32_t)mod._custom.entries.size());
+		write_u32(bytes, entry_count(mod._custom.entries));
 		for (const auto &entry : mod._custom.entries)
 		{
 			write_str(bytes, entry.name);
-			write_u32(bytes, static_cast<std::uint32_t>(entry.data.size()));
+			write_u32(bytes, entry_count(entry.data));
 			bytes.insert(bytes.end(), entry.data.begin(), entry.data.end());
 		}
 	}
 
 	write_u8(bytes, (std::uint8_t)x::section_t::end_);
 
+	if (bytes.size() > max_file_size)
+		throw std::runtime_error("xlang module is too large");
+
 	std::vector<std::byte> compressed;
-	uLongf compressed_size = compressBound(bytes.size());
+	uLongf compressed_size = compressBound(static_cast<uLong>(bytes.size()));
 	compressed.resize(compressed_size);
 
 	int result = compress(reinterpret_cast<Bytef *>(compressed.data()), &compressed_size,
-						  reinterpret_cast<const Bytef *>(bytes.data()), bytes.size());
+						  reinterpret_cast<const Bytef *>(bytes.data()), static_cast<uLong>(bytes.size()));
 
-	if (result == Z_OK)
+	if (result == Z_OK && compressed_size < bytes.size())
 	{
 		compressed.resize(compressed_size);
 		bytes = compressed;
@@ -387,54 +463,44 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	return bytes;
 }
 
-std::shared_ptr<module> x::module::load_from_memory(const std::vector<std::byte> &bytes)
+std::shared_ptr<x::module> x::module::load_from_memory(const std::vector<std::byte> &bytes)
+try
 {
-	if (bytes.size() < 8)
-	{
+	if (bytes.size() < 8 || bytes.size() > max_file_size)
 		return nullptr;
-	}
 
-	std::shared_ptr<module> mod = std::make_shared<module>();
-
-	std::vector<std::byte> decompressed;
-	uLongf decompressed_size = bytes.size() * 10;
-
-	decompressed.resize(decompressed_size);
-	int result = uncompress(reinterpret_cast<Bytef *>(decompressed.data()), &decompressed_size,
-							reinterpret_cast<const Bytef *>(bytes.data()), bytes.size());
-
-	if (result == Z_OK)
-	{
-		decompressed.resize(decompressed_size);
-	}
-	else
-	{
-		decompressed = bytes;
-	}
-
+	std::int32_t header = 0;
+	read_i32(bytes, 0, header);
+	const auto inflated = header == x::magic ? std::vector<std::byte>{} : decompress_module(bytes);
+	const auto &decompressed = header == x::magic ? bytes : inflated;
 	int offset = 0;
-	std::int32_t magic = 0;
-	offset += read_i32(decompressed, offset, magic);
-	if (magic != x::magic)
-	{
+	offset += read_i32(decompressed, offset, header);
+	if (header != x::magic)
 		return nullptr;
-	}
 
+	auto mod = std::make_shared<module>();
 	offset += read_i32(decompressed, offset, mod->_version);
 
 	if (decompressed.size() > offset)
 	{
+		std::array<bool, 256> seen{};
 		std::uint8_t section_type = 0;
 		while (offset < decompressed.size())
 		{
 			offset += read_u8(decompressed, offset, section_type);
+			if (section_type == static_cast<std::uint8_t>(section_t::end_))
+				return offset == decompressed.size() ? mod : nullptr;
+			if (seen[section_type])
+				return nullptr;
+			seen[section_type] = true;
+
 			std::uint32_t section_size = 0;
 			offset += read_u32(decompressed, offset, section_size);
 
 			switch (static_cast<section_t>(section_type))
 			{
 			case section_t::type_:
-				mod->_type.entries.resize(section_size);
+				resize_entries(mod->_type.entries, section_size, decompressed, offset, 5);
 				for (auto &entry : mod->_type.entries)
 				{
 					std::uint8_t type = 0;
@@ -474,40 +540,40 @@ std::shared_ptr<module> x::module::load_from_memory(const std::vector<std::byte>
 				}
 				break;
 			case section_t::import_:
-				mod->_import.modules.resize(section_size);
+				resize_entries(mod->_import.modules, section_size, decompressed, offset, 12);
 				for (auto &module : mod->_import.modules)
 				{
 					offset += read_i32(decompressed, offset, module.version);
 					offset += read_u32(decompressed, offset, module.name);
 					std::uint32_t entry_count = 0;
 					offset += read_u32(decompressed, offset, entry_count);
-					module.entries.resize(entry_count);
+					resize_entries(module.entries, entry_count, decompressed, offset, 9);
 					for (auto &entry : module.entries)
 					{
 						std::uint8_t type = 0;
 						offset += read_u8(decompressed, offset, type);
-						entry.type = static_cast<import_section::entry::type_t>(type);
+						entry.type = static_cast<import_section::import_t>(type);
 						offset += read_u32(decompressed, offset, entry.name);
 						offset += read_u32(decompressed, offset, entry.index);
 					}
 				}
 				break;
 			case section_t::function_:
-				mod->_function.entries.resize(section_size);
+				resize_entries(mod->_function.entries, section_size, decompressed, offset, 8);
 				for (auto &entry : mod->_function.entries)
 				{
 					offset += read_u32(decompressed, offset, entry.type_index);
 					offset += read_u32(decompressed, offset, entry.code_index);
 				}
 				break;
-			case section_t::table_:
-				mod->_vtable.entries.resize(section_size);
+			case section_t::vtable_:
+				resize_entries(mod->_vtable.entries, section_size, decompressed, offset, 8);
 				for (auto &entry : mod->_vtable.entries)
 				{
 					offset += read_u32(decompressed, offset, entry.type_index);
 					std::uint32_t func_count = 0;
 					offset += read_u32(decompressed, offset, func_count);
-					entry.function_indices.resize(func_count);
+					resize_entries(entry.function_indices, func_count, decompressed, offset, 4);
 					for (auto &func_index : entry.function_indices)
 					{
 						offset += read_u32(decompressed, offset, func_index);
@@ -515,7 +581,7 @@ std::shared_ptr<module> x::module::load_from_memory(const std::vector<std::byte>
 				}
 				break;
 			case section_t::global_:
-				mod->_global.entries.resize(section_size);
+				resize_entries(mod->_global.entries, section_size, decompressed, offset, 10);
 				for (auto &entry : mod->_global.entries)
 				{
 					std::uint8_t is_thread = 0;
@@ -529,7 +595,7 @@ std::shared_ptr<module> x::module::load_from_memory(const std::vector<std::byte>
 				}
 				break;
 			case section_t::member_:
-				mod->_member.entries.resize(section_size);
+				resize_entries(mod->_member.entries, section_size, decompressed, offset, 14);
 				for (auto &entry : mod->_member.entries)
 				{
 					std::uint8_t is_thread = 0;
@@ -544,65 +610,70 @@ std::shared_ptr<module> x::module::load_from_memory(const std::vector<std::byte>
 				}
 				break;
 			case section_t::export_:
-				mod->_export.entries.resize(section_size);
+				resize_entries(mod->_export.entries, section_size, decompressed, offset, 6);
 				for (auto &entry : mod->_export.entries)
 				{
 					std::uint8_t type = 0;
 					offset += read_u8(decompressed, offset, type);
-					entry.type = static_cast<export_section::entry::type_t>(type);
+					entry.type = static_cast<export_section::export_t>(type);
 					offset += read_u32(decompressed, offset, entry.index);
 					std::uint8_t modifier = 0;
 					offset += read_u8(decompressed, offset, modifier);
-					entry.modifier = static_cast<export_section::entry::modifier_t>(modifier);
+					entry.modifier = static_cast<access_modifier_t>(modifier);
 				}
 				break;
 			case section_t::code_:
-				mod->_code.entries.resize(section_size);
+				resize_entries(mod->_code.entries, section_size, decompressed, offset, 4);
 				for (auto &entry : mod->_code.entries)
 				{
 					std::uint32_t code_size = 0;
 					offset += read_u32(decompressed, offset, code_size);
+					require_bytes(decompressed, offset, code_size);
 					entry.code.assign(decompressed.begin() + offset, decompressed.begin() + offset + code_size);
 					offset += code_size;
 				}
 				break;
 			case section_t::data_:
-				mod->_data.entries.resize(section_size);
+				resize_entries(mod->_data.entries, section_size, decompressed, offset, 4);
 				for (auto &entry : mod->_data.entries)
 				{
 					std::uint32_t data_size = 0;
 					offset += read_u32(decompressed, offset, data_size);
+					require_bytes(decompressed, offset, data_size);
 					entry.data.assign(decompressed.begin() + offset, decompressed.begin() + offset + data_size);
 					offset += data_size;
 				}
 				break;
 			case section_t::string_:
-				mod->_string.strings.resize(section_size);
+				resize_entries(mod->_string.strings, section_size, decompressed, offset, 4);
 				for (auto &str : mod->_string.strings)
 				{
 					offset += read_str(decompressed, offset, str);
 				}
 				break;
 			case section_t::custom_:
-				mod->_custom.entries.resize(section_size);
+				resize_entries(mod->_custom.entries, section_size, decompressed, offset, 8);
 				for (auto &entry : mod->_custom.entries)
 				{
 					offset += read_str(decompressed, offset, entry.name);
 					std::uint32_t data_size = 0;
 					offset += read_u32(decompressed, offset, data_size);
+					require_bytes(decompressed, offset, data_size);
 					entry.data.assign(decompressed.begin() + offset, decompressed.begin() + offset + data_size);
 					offset += data_size;
 				}
 				break;
-			case section_t::end_:
-				return mod;
 			default:
 				return nullptr; // Unknown section type
 			}
 		}
 	}
 
-	return mod;
+	return nullptr;
+}
+catch (const invalid_module &)
+{
+	return nullptr;
 }
 
 int x::module::write_i8(std::vector<std::byte> &bytes, std::int8_t value)
@@ -725,18 +796,21 @@ int x::module::write_str(std::vector<std::byte> &bytes, const std::string &value
 
 int x::module::read_i8(const std::vector<std::byte> &bytes, int offset, std::int8_t &value)
 {
+	require_bytes(bytes, offset, 1);
 	value = std::bit_cast<std::int8_t>(bytes[offset]);
 	return 1;
 }
 
 int x::module::read_u8(const std::vector<std::byte> &bytes, int offset, std::uint8_t &value)
 {
+	require_bytes(bytes, offset, 1);
 	value = std::bit_cast<std::uint8_t>(bytes[offset]);
 	return 1;
 }
 
 int x::module::read_i16(const std::vector<std::byte> &bytes, int offset, std::int16_t &value)
 {
+	require_bytes(bytes, offset, 2);
 	std::array<std::byte, 2> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -754,6 +828,7 @@ int x::module::read_i16(const std::vector<std::byte> &bytes, int offset, std::in
 
 int x::module::read_u16(const std::vector<std::byte> &bytes, int offset, std::uint16_t &value)
 {
+	require_bytes(bytes, offset, 2);
 	std::array<std::byte, 2> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -771,6 +846,7 @@ int x::module::read_u16(const std::vector<std::byte> &bytes, int offset, std::ui
 
 int x::module::read_i32(const std::vector<std::byte> &bytes, int offset, std::int32_t &value)
 {
+	require_bytes(bytes, offset, 4);
 	std::array<std::byte, 4> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -792,6 +868,7 @@ int x::module::read_i32(const std::vector<std::byte> &bytes, int offset, std::in
 
 int x::module::read_u32(const std::vector<std::byte> &bytes, int offset, std::uint32_t &value)
 {
+	require_bytes(bytes, offset, 4);
 	std::array<std::byte, 4> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -813,6 +890,7 @@ int x::module::read_u32(const std::vector<std::byte> &bytes, int offset, std::ui
 
 int x::module::read_i64(const std::vector<std::byte> &bytes, int offset, std::int64_t &value)
 {
+	require_bytes(bytes, offset, 8);
 	std::array<std::byte, 8> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -842,6 +920,7 @@ int x::module::read_i64(const std::vector<std::byte> &bytes, int offset, std::in
 
 int x::module::read_u64(const std::vector<std::byte> &bytes, int offset, std::uint64_t &value)
 {
+	require_bytes(bytes, offset, 8);
 	std::array<std::byte, 8> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -871,6 +950,7 @@ int x::module::read_u64(const std::vector<std::byte> &bytes, int offset, std::ui
 
 int x::module::read_f32(const std::vector<std::byte> &bytes, int offset, float &value)
 {
+	require_bytes(bytes, offset, 4);
 	std::array<std::byte, 4> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -892,6 +972,7 @@ int x::module::read_f32(const std::vector<std::byte> &bytes, int offset, float &
 
 int x::module::read_f64(const std::vector<std::byte> &bytes, int offset, double &value)
 {
+	require_bytes(bytes, offset, 8);
 	std::array<std::byte, 8> data;
 	if constexpr (std::endian::native == std::endian::little)
 	{
@@ -925,6 +1006,7 @@ int x::module::read_str(const std::vector<std::byte> &bytes, int offset, std::st
 	int read_bytes = read_u32(bytes, offset, length);
 	offset += read_bytes;
 
+	require_bytes(bytes, offset, length);
 	value.clear();
 	value.reserve(length);
 	for (std::uint32_t i = 0; i < length; ++i)

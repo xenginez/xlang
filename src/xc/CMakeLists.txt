@@ -1,13 +1,23 @@
-cmake_minimum_required(VERSION 3.10)
-
-project(xc)
-
-file(GLOB_RECURSE SRC_FILES *.cpp)
-add_executable(xc ${SRC_FILES})
-target_compile_definitions(xc PRIVATE)
-target_include_directories(xc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../ ${THIRD_PARTY_INCLUDE_DIRS})
-target_link_libraries(xc PRIVATE zlib CLI11 LLVMCore)
-set_property(TARGET xc PROPERTY CXX_STANDARD 20)
-set_property(TARGET xc PROPERTY CMAKE_CXX_STANDARD_REQUIRED ON)
-
+add_executable(xc
+	main.cpp
+	../common/ast_node.cpp
+	../common/hir_node.cpp
+	../common/logger.cpp
+	../common/mir_node.cpp
+	../common/symbol_table.cpp
+	../common/token.cpp
+	../frontend/ast_visitor.cpp
+	../frontend/hir_generation.cpp
+	../frontend/mir_generation.cpp
+	../frontend/parser.cpp
+	../frontend/scanner.cpp
+	../frontend/source_module.cpp
+	../frontend/semantic_analysis.cpp
+	../frontend/symbol_resolution.cpp
+	../frontend/type_checker.cpp
+	../frontend/type_resolution.cpp
+	../backend/code_generation.cpp
+)
+target_include_directories(xc PRIVATE .. ../common ../frontend)
+target_link_libraries(xc PRIVATE xlang_module CLI11::CLI11)
 install(TARGETS xc RUNTIME DESTINATION ${INSTALL_BIN_DIR})
