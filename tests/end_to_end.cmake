@@ -732,3 +732,48 @@ expect_command(1 "" "object does not match the requested cast type" "${X}" run i
 
 file(WRITE "${work}/invalid_reference_test.x" "class C {} func main() { var okay = 1 is C; }")
 expect_command(1 "" "'is' and 'as' require class or interface types" "${XC}" invalid_reference_test.x)
+
+file(WRITE "${work}/abstract_classes.x" [=[
+interface Measure { func area() -> int32; func label() -> string; }
+abstract class Shape : Measure {
+	protected var width: int32;
+	protected construct(width: int32) { this.width = width; }
+	public func abstract area() -> int32;
+}
+abstract class Intermediate : Shape {
+	protected construct(width: int32) { super(width); }
+	public func abstract override area() -> int32;
+}
+class Rectangle : Intermediate {
+	construct(width: int32) { base(width); }
+	public func override area() -> int32 { return this.width * 3; }
+	public func label() -> string { return "rectangle"; }
+}
+func main() -> int32 {
+	var shape: Shape = Rectangle(7);
+	var view: Measure = shape;
+	return view.label() == "rectangle" ? shape.area() + view.area() : 99;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" abstract_classes.x)
+expect_command(42 "" "^$" "${X}" run abstract_classes.xmod)
+
+file(WRITE "${work}/construct_abstract.x" "abstract class A {} func main() { var a = new A(); }")
+expect_command(1 "" "cannot instantiate abstract class 'A'" "${XC}" construct_abstract.x)
+
+file(WRITE "${work}/unimplemented_abstract.x" [=[
+abstract class A { public func abstract run(); }
+class B : A {}
+func main() {}
+]=])
+expect_command(1 "" "must implement abstract method 'run'" "${XC}" unimplemented_abstract.x)
+
+file(WRITE "${work}/abstract_with_body.x" "abstract class A { public func abstract run() {} } func main() {}")
+expect_command(1 "" "abstract methods require an abstract class, no body" "${XC}" abstract_with_body.x)
+
+file(WRITE "${work}/abstract_base_call.x" [=[
+abstract class A { public func abstract run(); }
+class B : A { public func override run() { base.run(); } }
+func main() {}
+]=])
+expect_command(1 "" "cannot call an abstract method through 'base'" "${XC}" abstract_base_call.x)

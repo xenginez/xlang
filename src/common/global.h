@@ -495,6 +495,7 @@ namespace x
 		virtual_ = 1 << 4,
 		override_ = 1 << 5,
 		thread_local_ = 1 << 6,
+		abstract_ = 1 << 7,
 	};
 
 	enum class type_kind_t

@@ -25,9 +25,16 @@ namespace
 				const auto index = static_cast<std::uint32_t>(_functions.size());
 				_functions.emplace(function.get(), index);
 			}
+			module::custom_section::entry abstract_classes{std::string(abstract_classes_section_name), {}};
 			for (const auto &[name, type] : mir.types)
 				if (type->kind == type_kind_t::class_)
+				{
 					write_class_fields(*type);
+					if (type->is_abstract)
+						module::write_u32(abstract_classes.data, type_index(*type));
+				}
+			if (!abstract_classes.data.empty())
+				_module._custom.entries.push_back(std::move(abstract_classes));
 			for (const auto &function : mir.functions)
 				write_signature(*function, _functions.at(function.get()));
 
@@ -246,7 +253,8 @@ namespace
 					const auto &callee = static_cast<const mir_function_operand &>(*inst.operands[1]);
 					for (std::size_t i = 2; i < inst.operands.size(); ++i)
 						load(*inst.operands[i]);
-					write(callee.function->is_abstract ? opcode::callinterface_ : opcode::callvirt_,
+					const auto receiver_kind = callee.function->parameters.front()->type()->kind;
+					write(receiver_kind == type_kind_t::interface_ ? opcode::callinterface_ : opcode::callvirt_,
 						_owner._functions.at(callee.function));
 					return;
 				}

@@ -64,6 +64,7 @@ namespace x
 		std::string name;
 		x::type_kind_t kind;
 		x::basetype_t base_type = x::basetype_t::void_;
+		bool is_abstract = false;
 		std::vector<std::int32_t> enum_values;
 
 		// for array type

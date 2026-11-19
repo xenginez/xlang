@@ -297,6 +297,7 @@ namespace
 				declaration->set_location(node.line(), node.column());
 				declaration->access = object->access_modifier;
 				declaration->is_final = object->is_final;
+				declaration->is_abstract = object->is_abstract;
 				declaration->type = std::make_shared<hir_type>(name, type_kind_t::class_);
 				declaration->type->fullname = std::format("{}:{}", _source_index, name);
 				_classes[_source_index].emplace(name, declaration.get());
@@ -383,17 +384,23 @@ namespace
 			const std::string &fullname, hir_node *owner = nullptr, const class_declaration *class_source = nullptr)
 		{
 			const auto *contract = dynamic_cast<hir_interface_decl *>(owner);
+			const auto *object = dynamic_cast<hir_class_decl *>(owner);
+			const bool abstract_method = source.qualifiers & qualified_t::abstract_;
 			if (contract && (source.body || source.is_constructor || source.qualifiers != qualified_t::none_
 				|| source.access_modifier != access_modifier_t::public_))
 				fail(source, "interface members must be public method signatures");
-			if (!contract && (!source.body || source.body->ast_type() != astnode_t::block_statement))
+			if (abstract_method && (!object || !object->is_abstract || source.body ||
+				(source.qualifiers & (qualified_t::static_ | qualified_t::final_))))
+				fail(source, "abstract methods require an abstract class, no body and no static or final modifier");
+			if (!contract && !abstract_method && (!source.body || source.body->ast_type() != astnode_t::block_statement))
 				fail(source, "function declarations must have a body");
 			if (!source.attributes.empty())
 				fail(source, "function attributes are not supported");
 			const bool overrides = source.qualifiers & qualified_t::override_;
 			const bool virtual_method = source.qualifiers & qualified_t::virtual_;
 			const bool static_method = source.qualifiers & qualified_t::static_;
-			const auto method_modifiers = qualified_t::virtual_ | qualified_t::override_ | qualified_t::final_ | qualified_t::static_;
+			const auto method_modifiers = qualified_t::virtual_ | qualified_t::override_ | qualified_t::final_ |
+				qualified_t::static_ | qualified_t::abstract_;
 			if ((static_cast<std::uint32_t>(source.qualifiers) & ~static_cast<std::uint32_t>(method_modifiers))
 				|| (source.qualifiers != qualified_t::none_ && (!owner || source.is_constructor))
 				|| (overrides && virtual_method) || ((source.qualifiers & qualified_t::final_) && !overrides))
@@ -406,9 +413,9 @@ namespace
 			function->set_location(source.line(), source.column());
 			function->access = source.access_modifier;
 			function->is_constructor = source.is_constructor;
-			function->is_abstract = contract != nullptr;
+			function->is_abstract = contract || abstract_method;
 			function->qualified = source.qualifiers;
-			function->is_virtual = virtual_method || overrides;
+			function->is_virtual = virtual_method || overrides || abstract_method;
 			function->is_override = overrides;
 			function->is_static = static_method;
 			if (owner)
@@ -418,7 +425,7 @@ namespace
 				{
 					function->receiver = at<hir_parameter>(source);
 					function->receiver->name = "this";
-					function->receiver->type = contract ? contract->type : static_cast<hir_class_decl *>(owner)->type;
+					function->receiver->type = contract ? contract->type : object->type;
 				}
 			}
 			_namespace = scope;
@@ -435,7 +442,7 @@ namespace
 				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (function->receiver ? 1 : 0);
 				function->parameters.push_back(std::move(parameter));
 			}
-			if (!contract)
+			if (!function->is_abstract)
 				_definitions.push_back({&source, function.get(), _source_index, scope, class_source});
 			_module->add_function(function);
 			return function;
@@ -555,6 +562,12 @@ namespace
 				definition.default_constructor = ctor;
 				owner.constructor = declare_function(*ctor, definition.scope, owner.fullname() + ".<construct>", &owner, &source).get();
 			}
+			if (!owner.is_abstract)
+				for (auto *method : owner.virtual_methods)
+					if (method->is_abstract)
+						fail(source, std::format("class '{}' must implement abstract method '{}'",
+							owner.fullname(), method->name()));
+
 			for (const auto &contract_type : owner.interfaces)
 			{
 				const auto &contract = *_interface_types.at(contract_type.get());
@@ -563,6 +576,11 @@ namespace
 				{
 					const auto implementation = std::find_if(owner.methods.begin(), owner.methods.end(),
 						[&](const auto &method) { return method->name() == signature->name(); });
+					if (implementation == owner.methods.end() && owner.is_abstract)
+					{
+						binding.methods.push_back(signature.get());
+						continue;
+					}
 					if (implementation == owner.methods.end() || (*implementation)->is_static ||
 						(*implementation)->access != access_modifier_t::public_ ||
 						!same_signature(**implementation, *signature))
@@ -1035,6 +1053,8 @@ namespace
 		std::shared_ptr<hir_new_expr> construct(const ast_node &source, hir_class_decl &owner,
 			const std::vector<std::shared_ptr<x::expression>> &arguments)
 		{
+			if (owner.is_abstract)
+				fail(source, std::format("cannot instantiate abstract class '{}'", owner.fullname()));
 			const auto &ctor = *owner.constructor;
 			check_member_access(source, owner, ctor.access, "construct");
 			check_argument_count(source, owner.fullname(), arguments.size(), ctor.parameters.size());
@@ -1117,6 +1137,8 @@ namespace
 				const auto &methods = contract != _interface_types.end() ? contract->second->methods
 					: object_class(*member->object, type)->methods;
 				node->resolved_function = find_method(*member, type, methods);
+				if (node->direct_dispatch && node->resolved_function->is_abstract)
+					fail(*member, "cannot call an abstract method through 'base'");
 				if (node->resolved_function->is_static)
 					fail(*member, "static method must be called on a class name");
 				name = member->member;

@@ -378,6 +378,7 @@ namespace
 				invalid("unsupported module section in the interpreter");
 			if (mod._function.entries.size() != mod._code.entries.size())
 				invalid("function and code section sizes differ");
+			read_abstract_classes();
 			for (std::uint32_t index = 0; index < mod._type.entries.size(); ++index)
 			{
 				const auto &entry = mod._type.entries[index];
@@ -448,7 +449,7 @@ namespace
 						frame.pc = static_cast<int>(arg);
 					break;
 				case opcode::call_: call(_functions[arg]); break;
-				case opcode::halt_: invalid("cannot execute an interface signature");
+				case opcode::halt_: invalid("cannot execute an abstract method");
 				case opcode::callvirt_: case opcode::callinterface_:
 				{
 					const auto &target = _functions[arg];
@@ -578,6 +579,29 @@ namespace
 		}
 
 	private:
+		void read_abstract_classes()
+		{
+			_abstract_classes.resize(_module._type.entries.size());
+			bool found = false;
+			for (const auto &metadata : _module._custom.entries)
+			{
+				if (metadata.name != abstract_classes_section_name)
+					continue;
+				if (found || metadata.data.size() % sizeof(std::uint32_t) != 0)
+					invalid("invalid abstract class metadata");
+				found = true;
+				int offset = 0;
+				while (static_cast<std::size_t>(offset) < metadata.data.size())
+				{
+					const auto index = read_u32(metadata.data, offset);
+					class_type(_module, index);
+					if (_abstract_classes[index])
+						invalid("duplicate abstract class index");
+					_abstract_classes[index] = true;
+				}
+			}
+		}
+
 		void validate_class(std::uint32_t index, const module::type_section::class_type &object)
 		{
 			if (object.name >= _module._string.strings.size() || !object.global_indices.empty())
@@ -661,6 +685,8 @@ namespace
 
 		object_ref allocate_object(std::uint32_t index)
 		{
+			if (_abstract_classes[index])
+				invalid("cannot instantiate abstract class");
 			const auto &layout = class_type(_module, index).member_indices;
 			const auto slots = layout.size() + 1;
 			if (slots > max_values - _object_slots)
@@ -788,6 +814,7 @@ namespace
 		const module &_module;
 		std::ostream &_output;
 		std::vector<function> _functions;
+		std::vector<bool> _abstract_classes;
 		std::size_t _object_slots = 0;
 		// Storage records update this counter when the last array reference is released.
 		std::size_t _array_slots = 0;

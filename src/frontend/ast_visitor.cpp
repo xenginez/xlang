@@ -954,6 +954,7 @@ void x::copy_visitor::visit(class_declaration &node)
 	_node->name = node.name;
 	_node->access_modifier = node.access_modifier;
 	_node->is_final = node.is_final;
+	_node->is_abstract = node.is_abstract;
 	if (node.base_class)
 	{
 		node.base_class->accept(*this);

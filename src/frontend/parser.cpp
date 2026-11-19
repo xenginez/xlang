@@ -581,13 +581,17 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 	{
 		declaration = parse_class_declaration();
 	}
-	else if (match(x::keyword_t::final_))
+	else if (check(x::keyword_t::final_) || (peek().is_identifier() && peek().value() == "abstract"))
 	{
+		const bool is_final = get().is(x::keyword_t::final_);
 		auto object = std::dynamic_pointer_cast<x::class_declaration>(parse_class_declaration());
 		if (!object)
-			error("expected 'class' after 'final'");
+			error("expected 'class' after class modifier");
 		else
-			object->is_final = true;
+		{
+			object->is_final = is_final;
+			object->is_abstract = !is_final;
+		}
 		declaration = std::move(object);
 	}
 	else if (check(x::keyword_t::var_))
@@ -830,6 +834,12 @@ std::shared_ptr<x::declaration> x::parser::parse_function_declaration(bool const
 			else if (match(x::keyword_t::const_)) qualifier = x::qualified_t::const_;
 			else if (match(x::keyword_t::final_)) qualifier = x::qualified_t::final_;
 			else if (match(x::keyword_t::async_)) qualifier = x::qualified_t::async_;
+			else if (peek().is_identifier() && peek().value() == "abstract" && _current + 1 < _tokens.size()
+				&& !_tokens[_current + 1].is(x::operator_t::leftparent_))
+			{
+				get();
+				qualifier = x::qualified_t::abstract_;
+			}
 			else break;
 			if (function_node->qualifiers & qualifier)
 			{

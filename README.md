@@ -52,6 +52,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 对类和接口引用，`value is T` 检查实际对象是否属于目标类或实现目标接口，`null` 得到 `false`。`value as T` 返回匹配的引用，转换失败得到 `null`。`cast<T>(value)` 在非空对象类型不匹配时报运行时错误，空引用转换后仍为空。
 
+`abstract class Shape` 可声明 `public func abstract area() -> int32;`，也可包含字段、构造器和普通方法。抽象类可作为引用类型，可将尚未实现的方法和接口交给派生类。具体派生类必须实现所有抽象方法和接口方法，且实例必须由具体类创建。
+
 下文记录完整语言设计。泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述
