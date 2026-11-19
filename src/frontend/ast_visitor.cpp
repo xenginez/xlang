@@ -952,6 +952,8 @@ void x::copy_visitor::visit(class_declaration &node)
 {
 	auto _node = std::make_shared<class_declaration>(node.line(), node.column());
 	_node->name = node.name;
+	_node->access_modifier = node.access_modifier;
+	_node->is_final = node.is_final;
 	if (node.base_class)
 	{
 		node.base_class->accept(*this);

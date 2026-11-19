@@ -284,6 +284,7 @@ namespace x
 
 		std::vector<std::shared_ptr<hir_local_stmt>> fields;
 		std::vector<std::shared_ptr<hir_function>> methods;
+		std::vector<hir_function *> virtual_methods;
 		std::vector<std::shared_ptr<hir_function>> operators;
 		std::vector<std::shared_ptr<hir_class_decl>> nested_classes;
 		std::vector<std::shared_ptr<hir_struct_decl>> nested_structs;
@@ -474,6 +475,7 @@ namespace x
 		std::string name;
 		std::shared_ptr<hir_type> type;
 		std::shared_ptr<hir_expression> init_value;
+		hir_class_decl *declaring_class = nullptr;
 		x::access_modifier_t access = x::access_modifier_t::private_;
 		x::qualified_t qualified = x::qualified_t::none_;
 	};
@@ -799,6 +801,7 @@ namespace x
 		std::vector<std::shared_ptr<hir_expression>> arguments;
 		std::vector<std::shared_ptr<hir_type>> template_args;
 		hir_function *resolved_function = nullptr;
+		bool direct_dispatch = false;
 	};
 
 	// HIR member expression

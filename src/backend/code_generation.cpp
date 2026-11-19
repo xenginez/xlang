@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/bytecode.h"
 #include "common/mir_node.h"
@@ -23,8 +24,12 @@ namespace
 			{
 				const auto index = static_cast<std::uint32_t>(_functions.size());
 				_functions.emplace(function.get(), index);
-				write_signature(*function, index);
 			}
+			for (const auto &[name, type] : mir.types)
+				if (type->kind == type_kind_t::class_)
+					write_class_fields(*type);
+			for (const auto &function : mir.functions)
+				write_signature(*function, _functions.at(function.get()));
 
 			auto &metadata = _module._custom.entries.emplace_back();
 			metadata.name = entry_section_name;
@@ -61,14 +66,15 @@ namespace
 				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
 			else if (type.kind == type_kind_t::class_)
 			{
-				types::class_type object{no_module_index, string_index(type.name), no_module_index, {}, {}, {}};
-				for (std::uint32_t offset = 0; offset < type.fields.size(); ++offset)
+				const auto base = type.base_class ? type_index(*type.base_class) : no_module_index;
+				types::class_type object{no_module_index, string_index(type.name), base, {}, {}, {}};
+				if (!type.virtual_methods.empty())
 				{
-					const auto &field = type.fields[offset];
-					const auto field_type = type_index(*field.type.lock());
-					const auto field_index = static_cast<std::uint32_t>(_module._member.entries.size());
-					_module._member.entries.push_back({false, field.is_mutable, string_index(field.name), field_type, offset});
-					object.member_indices.push_back(field_index);
+					object.vtable = static_cast<std::uint32_t>(_module._vtable.entries.size());
+					module::vtable_section::entry table{index, {}};
+					for (const auto *method : type.virtual_methods)
+						table.function_indices.push_back(_functions.at(method));
+					_module._vtable.entries.push_back(std::move(table));
 				}
 				item = {types::type_t::class_, std::move(object)};
 			}
@@ -76,6 +82,28 @@ namespace
 				item = {types::type_t::base_, types::base_type{string_index(type.name)}};
 			_module._type.entries[index] = std::move(item);
 			return index;
+		}
+
+		void write_class_fields(const mir_type &type)
+		{
+			if (!_class_layouts.insert(&type).second)
+				return;
+			const auto index = type_index(type);
+			std::vector<std::uint32_t> fields;
+			if (type.base_class)
+			{
+				write_class_fields(*type.base_class);
+				const auto base = type_index(*type.base_class);
+				fields = std::get<module::type_section::class_type>(_module._type.entries[base].info).member_indices;
+			}
+			for (auto offset = static_cast<std::uint32_t>(fields.size()); offset < type.fields.size(); ++offset)
+			{
+				const auto &field = type.fields[offset];
+				const auto field_type = type_index(*field.type.lock());
+				fields.push_back(static_cast<std::uint32_t>(_module._member.entries.size()));
+				_module._member.entries.push_back({false, field.is_mutable, string_index(field.name), field_type, offset});
+			}
+			std::get<module::type_section::class_type>(_module._type.entries[index].info).member_indices = std::move(fields);
 		}
 
 		void write_signature(const mir_function &function, std::uint32_t code_index)
@@ -331,6 +359,7 @@ namespace
 		std::unordered_map<std::string, std::uint32_t> _strings;
 		std::unordered_map<std::string, std::uint32_t> _types;
 		std::unordered_map<const mir_function *, std::uint32_t> _functions;
+		std::unordered_set<const mir_type *> _class_layouts;
 	};
 }
 

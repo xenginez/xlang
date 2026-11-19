@@ -504,3 +504,73 @@ expect_command(1 "" "requires a mutable variable, field or array element" "${XC}
 file(WRITE "${work}/class_null_method.x" "class C { public func test() -> bool { return true; } } func main() { var c: C = null; c.test(); }")
 expect_command(0 "" "^$" "${XC}" class_null_method.x)
 expect_command(1 "" "method call requires a non-null object" "${X}" run class_null_method.xmod)
+
+file(WRITE "${work}/inheritance.x" [=[
+class Top : Derived {
+	construct(value: int32) { base(value); }
+	public func final override score() -> int32 { return base.score() + 3; }
+}
+
+class Derived : Base {
+	public var const snapshot: int32 = base.read();
+	construct(value: int32) { super(value); this.bump(); }
+	private func bump() { ++this.value; }
+	public func override score() -> int32 { return base.score() + this.snapshot; }
+}
+
+class Base {
+	protected var value: int32;
+	public var child: Top;
+	protected construct(value: int32) { this.value = value; }
+	public func read() -> int32 { return this.value; }
+	public func virtual score() -> int32 { return this.value; }
+}
+
+class DefaultBase {
+	public var amount: int32 = 3;
+}
+
+class DefaultDerived : DefaultBase {}
+
+func evaluate(value: Base) -> int32 { return value.score(); }
+
+func main() -> int32 {
+	var top = new Top(19);
+	var subject: Base = top;
+	var fallback = DefaultDerived();
+	if (top != subject || subject.child != null || fallback.amount != 3 || subject.read() != 20) {
+		return 99;
+	}
+	subject.child = top;
+	return evaluate(subject.child);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" inheritance.x)
+expect_command(42 "" "^$" "${X}" run inheritance.xmod)
+
+file(WRITE "${work}/inheritance_cycle.x" "class A : B {} class B : A {} func main() {}")
+expect_command(1 "" "cyclic class inheritance" "${XC}" inheritance_cycle.x)
+
+file(WRITE "${work}/inheritance_final.x" "final class A {} class B : A {} func main() {}")
+expect_command(1 "" "cannot inherit a final class" "${XC}" inheritance_final.x)
+
+file(WRITE "${work}/override_signature.x" [=[
+class A { public func virtual run(n: int32) {} }
+class B : A { public func override run(n: bool) {} }
+func main() {}
+]=])
+expect_command(1 "" "override must match the inherited method's signature" "${XC}" override_signature.x)
+
+file(WRITE "${work}/override_final.x" [=[
+class A { public func virtual run() {} }
+class B : A { public func final override run() {} }
+class C : B { public func override run() {} }
+func main() {}
+]=])
+expect_command(1 "" "cannot override a final method" "${XC}" override_final.x)
+
+file(WRITE "${work}/missing_super.x" "class A { construct(n: int32) {} } class B : A {} func main() {}")
+expect_command(1 "" "base constructor requires an explicit first" "${XC}" missing_super.x)
+
+file(WRITE "${work}/protected_field.x" "class A { protected var value: int32; } class B : A {} func main() { var b = B(); b.value = 0; }")
+expect_command(1 "" "member 'A.value' is not accessible" "${XC}" protected_field.x)

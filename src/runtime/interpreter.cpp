@@ -5,6 +5,7 @@
 #include <limits>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 
 #include "common/bytecode.h"
@@ -152,6 +153,27 @@ namespace
 		invalid("invalid class type index");
 	}
 
+	bool class_is_a(const module &mod, std::uint32_t actual, std::uint32_t expected)
+	{
+		while (actual != no_module_index)
+		{
+			if (actual == expected)
+				return true;
+			actual = class_type(mod, actual).base_index;
+		}
+		return false;
+	}
+
+	std::span<const std::uint32_t> class_table(const module &mod, std::uint32_t index)
+	{
+		const auto table_index = class_type(mod, index).vtable;
+		if (table_index == no_module_index)
+			return {};
+		if (table_index >= mod._vtable.entries.size() || mod._vtable.entries[table_index].type_index != index)
+			invalid("invalid class virtual table");
+		return mod._vtable.entries[table_index].function_indices;
+	}
+
 	function read_function(const module &mod, const module::function_section::entry &entry, std::size_t remaining_parameters)
 	{
 		if (entry.type_index >= mod._type.entries.size() || entry.code_index >= mod._code.entries.size())
@@ -273,10 +295,13 @@ namespace
 		invalid("unexpected uninitialized value");
 	}
 
-	void expect_type(const value &input, value_type type)
+	void expect_type(const module &mod, const value &input, value_type type)
 	{
-		if (const auto *object = std::get_if<object_ref>(&input); object && !*object && type.object_index)
-			return;
+		if (const auto *object = std::get_if<object_ref>(&input); object && type.object_index)
+		{
+			if (!*object || class_is_a(mod, (*object)->type_index, *type.object_index))
+				return;
+		}
 		if (type_of(input) != type)
 			invalid("unexpected value type in bytecode");
 	}
@@ -313,19 +338,20 @@ namespace
 		{
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
-			if (!mod._import.modules.empty() || !mod._vtable.entries.empty() || !mod._global.entries.empty()
+			if (!mod._import.modules.empty() || !mod._global.entries.empty()
 				|| !mod._data.entries.empty())
 				invalid("unsupported module section in the interpreter");
 			if (mod._function.entries.size() != mod._code.entries.size())
 				invalid("function and code section sizes differ");
-			for (const auto &entry : mod._type.entries)
+			for (std::uint32_t index = 0; index < mod._type.entries.size(); ++index)
 			{
+				const auto &entry = mod._type.entries[index];
 				if (const auto *type = std::get_if<module::type_section::enum_type>(&entry.info);
 					type && (type->name >= mod._string.strings.size() || type->values.empty()
 					|| !std::is_sorted(type->values.begin(), type->values.end())))
 					invalid("invalid enum type in module");
 				if (const auto *object = std::get_if<module::type_section::class_type>(&entry.info))
-					validate_class(*object);
+					validate_class(index, *object);
 			}
 			std::vector<bool> seen_code(mod._code.entries.size());
 			std::size_t remaining_parameters = max_values;
@@ -370,7 +396,7 @@ namespace
 				case opcode::starg_:
 				{
 					auto input = pop();
-					expect_type(input, frame.target->parameters[arg]);
+					expect_type(_module, input, frame.target->parameters[arg]);
 					frame.arguments[arg] = input;
 					break;
 				}
@@ -389,7 +415,7 @@ namespace
 					const auto *object = std::get_if<object_ref>(&_stack[_stack.size() - count]);
 					if (!object || !*object)
 						invalid("method call requires a non-null object");
-					call(target);
+					call(dispatch_method(arg, **object));
 					break;
 				}
 				case opcode::callnative_:
@@ -416,7 +442,7 @@ namespace
 					const auto input = pop();
 					auto &field = field_at(pop_as<object_ref>(), arg);
 					const auto &declaration = _module._member.entries[arg];
-					expect_type(input, read_type(_module, declaration.type_index));
+					expect_type(_module, input, read_type(_module, declaration.type_index));
 					if (!declaration.is_mutable && !std::holds_alternative<std::monostate>(field))
 						invalid("cannot overwrite a const field");
 					field = input;
@@ -449,7 +475,7 @@ namespace
 					const auto input = pop();
 					const auto index = pop_as<std::int32_t>();
 					const auto array = pop_as<array_ref>();
-					expect_type(input, {array->element_type});
+					expect_type(_module, input, {array->element_type});
 					element_at(array, index) = input;
 					break;
 				}
@@ -463,7 +489,7 @@ namespace
 					if (expects_value)
 					{
 						returned = pop();
-						expect_type(returned, result);
+						expect_type(_module, returned, result);
 					}
 					_slot_count -= frame.locals.size() + frame.arguments.size();
 					_frames.pop_back();
@@ -490,11 +516,29 @@ namespace
 		}
 
 	private:
-		void validate_class(const module::type_section::class_type &object)
+		void validate_class(std::uint32_t index, const module::type_section::class_type &object)
 		{
-			if (object.name >= _module._string.strings.size() || object.vtable != no_module_index ||
-				object.base_index != no_module_index || !object.interface_indices.empty() || !object.global_indices.empty())
+			if (object.name >= _module._string.strings.size() || !object.interface_indices.empty() || !object.global_indices.empty())
 				invalid("unsupported class metadata");
+			auto ancestor = object.base_index;
+			for (std::uint32_t depth = 1; ancestor != no_module_index; ++depth)
+			{
+				if (depth >= max_inheritance_depth)
+					invalid("invalid class inheritance chain");
+				ancestor = class_type(_module, ancestor).base_index;
+			}
+			const auto table = class_table(_module, index);
+			for (auto method : table)
+				if (method >= _module._function.entries.size())
+					invalid("invalid virtual method index");
+			if (object.base_index != no_module_index)
+			{
+				const auto &base = class_type(_module, object.base_index);
+				if (object.member_indices.size() < base.member_indices.size() ||
+					!std::equal(base.member_indices.begin(), base.member_indices.end(), object.member_indices.begin()) ||
+					table.size() < class_table(_module, object.base_index).size())
+					invalid("invalid inherited layout");
+			}
 			for (std::size_t offset = 0; offset < object.member_indices.size(); ++offset)
 			{
 				const auto index = object.member_indices[offset];
@@ -505,6 +549,25 @@ namespace
 					invalid("invalid class field layout");
 				read_type(_module, field.type_index);
 			}
+		}
+
+		const function &dispatch_method(std::uint32_t index, const object_storage &object)
+		{
+			const auto &declared = _functions[index];
+			const auto owner = *declared.parameters.front().object_index;
+			if (!class_is_a(_module, object.type_index, owner))
+				invalid("instance has the wrong class for this method");
+			const auto base_table = class_table(_module, owner);
+			const auto slot = std::find(base_table.begin(), base_table.end(), index);
+			if (slot == base_table.end())
+				return declared;
+			const auto runtime_table = class_table(_module, object.type_index);
+			const auto offset = static_cast<std::size_t>(slot - base_table.begin());
+			const auto &implementation = _functions[runtime_table[offset]];
+			if (implementation.result != declared.result || implementation.parameters.size() != declared.parameters.size() ||
+				!std::equal(declared.parameters.begin() + 1, declared.parameters.end(), implementation.parameters.begin() + 1))
+				invalid("invalid virtual method signature");
+			return implementation;
 		}
 
 		object_ref allocate_object(std::uint32_t index)
@@ -574,7 +637,7 @@ namespace
 				invalid("call stack limit exceeded");
 			const auto base = _stack.size() - count;
 			for (std::size_t i = 0; i < count; ++i)
-				expect_type(_stack[base + i], target.parameters[i]);
+				expect_type(_module, _stack[base + i], target.parameters[i]);
 			_frames.push_back({&target, base,
 				{_stack.begin() + base, _stack.end()}, std::vector<value>(target.local_count)});
 			_stack.resize(base);

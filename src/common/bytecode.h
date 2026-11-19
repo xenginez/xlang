@@ -8,6 +8,7 @@ namespace x
 {
 	inline constexpr std::int32_t module_version = 1;
 	inline constexpr std::uint32_t no_module_index = UINT32_MAX;
+	inline constexpr std::uint32_t max_inheritance_depth = 128;
 	inline constexpr std::string_view entry_section_name = "entry";
 
 	// Version 1 has a one-byte opcode followed by a little-endian u32

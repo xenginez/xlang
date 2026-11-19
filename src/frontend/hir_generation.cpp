@@ -1,5 +1,6 @@
 #include "hir_generation.h"
 
+#include <algorithm>
 #include <format>
 #include <limits>
 #include <map>
@@ -50,13 +51,7 @@ namespace
 				for (const auto &parameter : _function->parameters)
 					_scopes.back().emplace(parameter->name, binding{parameter.get(), parameter->type});
 				const auto &body = static_cast<const block_statement &>(*definition.source->body);
-				_function->body = block(body);
-				if (initializers)
-				{
-					for (auto &statement : _function->body->statements)
-						initializers->statements.push_back(std::move(statement));
-					_function->body = std::move(initializers);
-				}
+				_function->body = initializers ? constructor_body(body, *initializers) : block(body);
 				_scopes.pop_back();
 			}
 		}
@@ -80,6 +75,9 @@ namespace
 			std::size_t source_index;
 			std::string scope;
 			std::shared_ptr<function_declaration> default_constructor;
+			std::size_t depth = 0;
+			bool visiting = false;
+			bool complete = false;
 		};
 
 		struct binding
@@ -168,12 +166,20 @@ namespace
 		void require_type(const ast_node &node, const std::shared_ptr<hir_type> &actual,
 			const std::shared_ptr<hir_type> &expected) const
 		{
-			if (actual != expected)
+			if (!assignable(actual, expected))
 			{
 				if (actual->name == expected->name)
 					fail(node, std::format("incompatible declarations of type '{}'", actual->name));
 				fail(node, std::format("expected {}, got {}", expected->name, actual->name));
 			}
+		}
+
+		static bool assignable(const std::shared_ptr<hir_type> &actual, const std::shared_ptr<hir_type> &expected)
+		{
+			for (auto type = actual; type; type = type->base_class)
+				if (type == expected)
+					return true;
+			return false;
 		}
 
 		std::int32_t checked_enum_value(const ast_node &node, std::int64_t value) const
@@ -254,10 +260,12 @@ namespace
 				declaration->set_fullname(name);
 				declaration->set_location(node.line(), node.column());
 				declaration->access = object->access_modifier;
+				declaration->is_final = object->is_final;
 				declaration->type = std::make_shared<hir_type>(name, type_kind_t::class_);
 				declaration->type->fullname = std::format("{}:{}", _source_index, name);
 				_classes[_source_index].emplace(name, declaration.get());
 				_class_types.emplace(declaration->type.get(), declaration.get());
+				_class_indices.emplace(declaration.get(), _class_definitions.size());
 				_class_definitions.push_back({object, declaration.get(), _source_index, scope, {}});
 				_module->add_type(declaration->type);
 				_module->classes.push_back(std::move(declaration));
@@ -335,7 +343,12 @@ namespace
 				fail(source, "function declarations must have a body");
 			if (!source.attributes.empty())
 				fail(source, "function attributes are not supported");
-			if (source.qualifiers != qualified_t::none_)
+			const bool overrides = source.qualifiers & qualified_t::override_;
+			const bool virtual_method = source.qualifiers & qualified_t::virtual_;
+			const auto method_modifiers = qualified_t::virtual_ | qualified_t::override_ | qualified_t::final_;
+			if ((static_cast<std::uint32_t>(source.qualifiers) & ~static_cast<std::uint32_t>(method_modifiers))
+				|| (source.qualifiers != qualified_t::none_ && (!owner || source.is_constructor))
+				|| (overrides && virtual_method) || ((source.qualifiers & qualified_t::final_) && !overrides))
 				fail(source, "this function modifier is not supported");
 			auto function = std::make_shared<hir_function>(source.name);
 			function->source_path = _sources[_source_index].program->path();
@@ -343,6 +356,9 @@ namespace
 			function->set_location(source.line(), source.column());
 			function->access = source.access_modifier;
 			function->is_constructor = source.is_constructor;
+			function->qualified = source.qualifiers;
+			function->is_virtual = virtual_method || overrides;
+			function->is_override = overrides;
 			if (owner)
 			{
 				function->parent = owner;
@@ -369,14 +385,40 @@ namespace
 			return function;
 		}
 
-		void declare_members(class_definition &definition)
+		void declare_members(class_definition &definition, std::size_t visiting_depth = 1)
 		{
+			if (definition.complete)
+				return;
 			_source_index = definition.source_index;
 			_namespace = definition.scope;
 			const auto &source = *definition.source;
 			auto &owner = *definition.declaration;
-			if (source.base_class || !source.interfaces.empty())
-				fail(source, "base classes and interfaces are not supported yet");
+			if (definition.visiting)
+				fail(source, "cyclic class inheritance");
+			if (visiting_depth > max_inheritance_depth)
+				fail(source, "class inheritance depth exceeded");
+			definition.visiting = true;
+			definition.depth = 1;
+			if (!source.interfaces.empty())
+				fail(source, "interfaces are not supported yet");
+			if (source.base_class)
+			{
+				auto base_type = type(*source.base_class, false);
+				const auto *base = object_class(*source.base_class, base_type);
+				if (base->is_final)
+					fail(*source.base_class, "cannot inherit a final class");
+				auto &base_definition = _class_definitions[_class_indices.at(base)];
+				declare_members(base_definition, visiting_depth + 1);
+				_source_index = definition.source_index;
+				_namespace = definition.scope;
+				definition.depth = base_definition.depth + 1;
+				if (definition.depth > max_inheritance_depth)
+					fail(source, "class inheritance depth exceeded");
+				owner.type->base_class = owner.base_class = std::move(base_type);
+				owner.fields = base->fields;
+				owner.methods = base->methods;
+				owner.virtual_methods = base->virtual_methods;
+			}
 
 			std::set<std::string> members;
 			for (const auto &input : source.members)
@@ -387,13 +429,16 @@ namespace
 						fail(*field, "fields require an explicit type and no attributes");
 					if (field->is_const && !field->initializer)
 						fail(*field, "a const field requires an initializer");
-					if (!members.insert(field->name).second)
+					if (!members.insert(field->name).second ||
+						std::any_of(owner.fields.begin(), owner.fields.end(), [&](const auto &other) { return other->name == field->name; }) ||
+						std::any_of(owner.methods.begin(), owner.methods.end(), [&](const auto &other) { return other->name() == field->name; }))
 						fail(*field, std::format("duplicate class member '{}'", field->name));
 					auto declaration = at<hir_local_stmt>(*field);
 					declaration->name = field->name;
 					declaration->access = field->access_modifier;
 					declaration->qualified = field->is_const ? qualified_t::const_ : qualified_t::none_;
 					declaration->type = type(*field->type, false);
+					declaration->declaring_class = &owner;
 					owner.fields.push_back(std::move(declaration));
 				}
 				else if (const auto *method = dynamic_cast<const function_declaration *>(input.get()))
@@ -404,7 +449,7 @@ namespace
 					if (method->is_constructor)
 						owner.constructor = lowered.get();
 					else
-						owner.methods.push_back(std::move(lowered));
+						add_method(*method, owner, std::move(lowered));
 				}
 				else
 					fail(*input, "class members must be fields, methods or one constructor");
@@ -420,6 +465,45 @@ namespace
 				definition.default_constructor = ctor;
 				owner.constructor = declare_function(*ctor, definition.scope, owner.fullname() + ".<construct>", &owner, &source).get();
 			}
+			definition.visiting = false;
+			definition.complete = true;
+		}
+
+		static bool same_signature(const hir_function &lhs, const hir_function &rhs)
+		{
+			return lhs.return_type == rhs.return_type &&
+				std::equal(lhs.parameters.begin(), lhs.parameters.end(), rhs.parameters.begin(), rhs.parameters.end(),
+					[](const auto &a, const auto &b) { return a->type == b->type; });
+		}
+
+		void add_method(const function_declaration &source, hir_class_decl &owner, std::shared_ptr<hir_function> method)
+		{
+			if (std::any_of(owner.fields.begin(), owner.fields.end(), [&](const auto &field) { return field->name == method->name(); }))
+				fail(source, std::format("duplicate class member '{}'", method->name()));
+			const auto inherited = std::find_if(owner.methods.begin(), owner.methods.end(),
+				[&](const auto &other) { return other->name() == method->name(); });
+			if (method->is_virtual && method->access == access_modifier_t::private_)
+				fail(source, "virtual methods must be public or protected");
+			if (method->is_override)
+			{
+				if (inherited == owner.methods.end() || !(*inherited)->is_virtual)
+					fail(source, "override requires an inherited virtual method");
+				if ((*inherited)->qualified & qualified_t::final_)
+					fail(source, "cannot override a final method");
+				if (!same_signature(**inherited, *method))
+					fail(source, "override must match the inherited method's signature");
+				if ((*inherited)->access == access_modifier_t::public_ && method->access != access_modifier_t::public_)
+					fail(source, "override cannot reduce method visibility");
+				const auto slot = std::find(owner.virtual_methods.begin(), owner.virtual_methods.end(), inherited->get());
+				*slot = method.get();
+				*inherited = std::move(method);
+				return;
+			}
+			if (inherited != owner.methods.end())
+				fail(source, "redeclaring an inherited method requires override");
+			if (method->is_virtual)
+				owner.virtual_methods.push_back(method.get());
+			owner.methods.push_back(std::move(method));
 		}
 
 		hir_function *select_entry() const
@@ -510,8 +594,11 @@ namespace
 
 		void check_member_access(const ast_node &node, const hir_class_decl &owner, access_modifier_t access, std::string_view name)
 		{
-			if (access != access_modifier_t::public_ && current_class() != &owner)
-				fail(node, std::format("member '{}.{}' is not accessible here", owner.fullname(), name));
+			if (access == access_modifier_t::public_ || current_class() == &owner)
+				return;
+			if (access == access_modifier_t::protected_ && current_class() && assignable(current_class()->type, owner.type))
+				return;
+			fail(node, std::format("member '{}.{}' is not accessible here", owner.fullname(), name));
 		}
 
 		std::shared_ptr<hir_this_expr> receiver(const ast_node &source)
@@ -528,7 +615,7 @@ namespace
 			std::shared_ptr<hir_expression> object, const hir_class_decl &owner, std::size_t index)
 		{
 			const auto &field = owner.fields[index];
-			check_member_access(source, owner, field->access, field->name);
+			check_member_access(source, *field->declaring_class, field->access, field->name);
 			auto node = at<hir_member_expr>(source);
 			node->object = std::move(object);
 			node->member_name = field->name;
@@ -542,7 +629,8 @@ namespace
 		std::shared_ptr<hir_block_stmt> initialize_fields(const class_declaration &source)
 		{
 			auto body = at<hir_block_stmt>(source);
-			std::size_t index = 0;
+			const auto *owner = current_class();
+			std::size_t index = owner->base_class ? _class_types.at(owner->base_class.get())->fields.size() : 0;
 			for (const auto &member : source.members)
 			{
 				const auto *field = dynamic_cast<const variable_declaration *>(member.get());
@@ -551,7 +639,7 @@ namespace
 				if (field->initializer)
 				{
 					auto assign = at<hir_assign_expr>(*field);
-					assign->target = field_reference(*field, receiver(*field), *current_class(), index);
+					assign->target = field_reference(*field, receiver(*field), *owner, index);
 					assign->result_type = assign->target->result_type;
 					assign->value = expression(*field->initializer, assign->result_type);
 					require_type(*field->initializer, assign->value->result_type, assign->result_type);
@@ -562,6 +650,52 @@ namespace
 				++index;
 			}
 			return body;
+		}
+
+		std::shared_ptr<hir_block_stmt> constructor_body(const block_statement &source, hir_block_stmt &initializers)
+		{
+			auto result = at<hir_block_stmt>(source);
+			const auto *owner = current_class();
+			auto body = source.statements.begin();
+			const auto *call = body != source.statements.end() ? dynamic_cast<const call_expression *>(body->get()) : nullptr;
+			const auto *name = call ? dynamic_cast<const identifier_expression *>(call->callee.get()) : nullptr;
+			const bool explicit_base = call && (call->callee->ast_type() == astnode_t::base_expression ||
+				(name && name->name == "super"));
+			if (owner->base_class)
+			{
+				const auto *base = _class_types.at(owner->base_class.get());
+				const auto &site = explicit_base ? static_cast<const ast_node &>(*call) : static_cast<const ast_node &>(source);
+				check_member_access(site, *base, base->constructor->access, "construct");
+				auto invoke = at<hir_call_expr>(site);
+				invoke->receiver = receiver(site);
+				invoke->direct_dispatch = true;
+				invoke->resolved_function = base->constructor;
+				invoke->result_type = _module->type_void;
+				const auto &parameters = base->constructor->parameters;
+				if (!explicit_base && !parameters.empty())
+					fail(site, "base constructor requires an explicit first super(...) or base(...) call");
+				if (explicit_base)
+				{
+					check_argument_count(site, base->fullname(), call->arguments.size(), parameters.size());
+					for (std::size_t i = 0; i < parameters.size(); ++i)
+					{
+						auto argument = expression(*call->arguments[i], parameters[i]->type);
+						require_type(*call->arguments[i], argument->result_type, parameters[i]->type);
+						invoke->arguments.push_back(std::move(argument));
+					}
+					++body;
+				}
+				auto statement = at<hir_expr_stmt>(site);
+				statement->expression = std::move(invoke);
+				result->statements.push_back(std::move(statement));
+			}
+			else if (explicit_base)
+				fail(*call, "class has no base constructor");
+			for (auto &initializer : initializers.statements)
+				result->statements.push_back(std::move(initializer));
+			for (; body != source.statements.end(); ++body)
+				result->statements.push_back(statement(**body));
+			return result;
 		}
 
 		std::shared_ptr<hir_block_stmt> block(const block_statement &source)
@@ -855,12 +989,13 @@ namespace
 			else if (const auto *member = dynamic_cast<const member_expression *>(input.callee.get()))
 			{
 				node->receiver = expression(*member->object);
+				node->direct_dispatch = member->object->ast_type() == astnode_t::base_expression;
 				const auto *owner = object_class(*member->object, node->receiver->result_type);
 				for (const auto &method : owner->methods)
 				{
 					if (method->name() != member->member)
 						continue;
-					check_member_access(*member, *owner, method->access, method->name());
+					check_member_access(*member, *static_cast<const hir_class_decl *>(method->parent), method->access, method->name());
 					node->resolved_function = method.get();
 					break;
 				}
@@ -976,6 +1111,16 @@ namespace
 			}
 			case astnode_t::this_expression:
 				return receiver(source);
+			case astnode_t::base_expression:
+			{
+				const auto *owner = current_class();
+				if (!_function->receiver || !owner || !owner->base_class)
+					fail(source, "'base' requires a derived instance method or constructor");
+				auto node = at<hir_base_expr>(source);
+				node->result_type = owner->base_class;
+				node->resolved_base_class = _class_types.at(owner->base_class.get());
+				return node;
+			}
 			case astnode_t::null_expression:
 			{
 				if (!expected || expected->kind != type_kind_t::class_)
@@ -1061,6 +1206,9 @@ namespace
 				node->then_expr = expression(*input.true_expr, expected);
 				node->else_expr = expression(*input.false_expr, expected);
 				node->result_type = node->then_expr->result_type;
+				if (expected && expected->kind == type_kind_t::class_)
+					node->result_type = expected;
+				require_type(source, node->then_expr->result_type, node->result_type);
 				if (node->result_type->is_void())
 					fail(source, "conditional expressions must produce a value");
 				require_type(source, node->else_expr->result_type, node->result_type);
@@ -1113,7 +1261,9 @@ namespace
 			}
 			node->op = input.op;
 			auto type = node->left->result_type;
-			require_type(input, node->right->result_type, type);
+			const bool equality = node->op == operator_t::equal_ || node->op == operator_t::notequal_;
+			if (!equality || !assignable(type, node->right->result_type))
+				require_type(input, node->right->result_type, type);
 			switch (node->op)
 			{
 			case operator_t::add_: case operator_t::sub_: case operator_t::mul_:
@@ -1147,6 +1297,7 @@ namespace
 		std::vector<std::map<std::string, hir_class_decl *>> _classes;
 		std::vector<class_definition> _class_definitions;
 		std::map<const hir_type *, hir_class_decl *> _class_types;
+		std::map<const hir_class_decl *, std::size_t> _class_indices;
 		std::vector<std::set<std::string>> _io_aliases;
 		std::vector<std::map<std::string, binding>> _scopes;
 		hir_function *_function = nullptr;

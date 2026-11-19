@@ -409,6 +409,7 @@ namespace
 			case hirnode_t::expr_member:
 				return load(location(node));
 			case hirnode_t::expr_this:
+			case hirnode_t::expr_base:
 				return _builder.create_load(_target.parameters.front())->result;
 			case hirnode_t::expr_null:
 			{
@@ -515,8 +516,10 @@ namespace
 				std::vector<operand> arguments;
 				for (const auto &arg : call.arguments)
 					arguments.push_back(expression(*arg));
-				if (receiver)
+				if (receiver && !call.direct_dispatch)
 					return _builder.create_callvirt(receiver, _functions.at(call.resolved_function), arguments)->result;
+				if (receiver)
+					arguments.insert(arguments.begin(), receiver);
 				if (call.resolved_function)
 					return _builder.create_call(_functions.at(call.resolved_function), arguments)->result;
 				const auto &native = static_cast<const hir_identifier_expr &>(*call.callee);
@@ -569,6 +572,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &object : hir.classes)
 	{
 		auto type = result->find_type(object->type->fullname);
+		if (object->base_class)
+			type->base_class = result->find_type(object->base_class->fullname);
 		for (const auto &field : object->fields)
 			type->fields.push_back({field->name, result->find_type(field->type->fullname), !(field->qualified & qualified_t::const_)});
 	}
@@ -596,6 +601,13 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		}
 		functions.emplace(source.get(), target.get());
 		result->add_function(std::move(target));
+	}
+
+	for (const auto &object : hir.classes)
+	{
+		auto type = result->find_type(object->type->fullname);
+		for (const auto *method : object->virtual_methods)
+			type->virtual_methods.push_back(functions.at(method));
 	}
 
 	for (const auto &source : hir.functions)

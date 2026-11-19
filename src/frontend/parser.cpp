@@ -581,6 +581,15 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration()
 	{
 		declaration = parse_class_declaration();
 	}
+	else if (match(x::keyword_t::final_))
+	{
+		auto object = std::dynamic_pointer_cast<x::class_declaration>(parse_class_declaration());
+		if (!object)
+			error("expected 'class' after 'final'");
+		else
+			object->is_final = true;
+		declaration = std::move(object);
+	}
 	else if (check(x::keyword_t::var_))
 	{
 		declaration = parse_variable_declaration();

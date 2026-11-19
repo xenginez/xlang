@@ -75,6 +75,7 @@ namespace x
 		std::shared_ptr<mir_type> base_class;
 		std::vector<std::shared_ptr<mir_type>> interfaces;
 		std::vector<mir_field> fields;
+		std::vector<mir_function *> virtual_methods;
 	};
 
 	// MIR operand - represents values in MIR

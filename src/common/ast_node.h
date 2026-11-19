@@ -272,6 +272,7 @@ namespace x
 	public:
 		class_declaration(size_t line, size_t column) : declaration(x::astnode_t::class_declaration, line, column) {}
 		std::string name;
+		bool is_final = false;
 		std::shared_ptr<x::type_node> base_class;
 		std::vector<std::shared_ptr<x::type_node>> interfaces;
 		std::vector<std::shared_ptr<x::ast_node>> members;
