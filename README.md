@@ -26,6 +26,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `for (var i = 0; i < len(items); i++) { ... }` 支持可选的初始化、条件和步进。初始化声明的变量只在循环内可见。`continue` 执行步进后再检查条件，省略条件表示一直循环，直到 `break` 或 `return`。
 
+`foreach (item : items) { ... }` 按索引顺序遍历数组，`foreach (item, index : items) { ... }` 同时提供从零开始的索引。数组表达式在进入循环时求值一次。元素和索引变量是当前迭代的局部副本。
+
 下文记录完整语言设计。类、泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述

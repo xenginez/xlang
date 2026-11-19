@@ -1486,9 +1486,15 @@ std::shared_ptr<x::statement> x::parser::parse_foreach_statement()
 
 	foreach_node->iterator = prev().value();
 
+	const bool has_comma = match(x::operator_t::comma_);
 	if (match(x::token_t::identifier))
 	{
 		foreach_node->index = prev().value();
+	}
+	else if (has_comma)
+	{
+		error("expected index identifier after ',' in foreach statement");
+		return foreach_node;
 	}
 
 	if (!match(x::operator_t::colon_))

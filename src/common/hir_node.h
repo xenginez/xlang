@@ -533,8 +533,8 @@ namespace x
 		void accept(hir_visitor &visitor) override;
 
 	public:
-		std::string variable_name;
-		std::shared_ptr<hir_type> variable_type;
+		std::shared_ptr<hir_local_stmt> value_variable;
+		std::shared_ptr<hir_local_stmt> index_variable;
 		std::shared_ptr<hir_expression> iterable;
 		std::shared_ptr<hir_statement> body;
 	};

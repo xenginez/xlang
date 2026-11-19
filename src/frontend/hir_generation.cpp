@@ -351,6 +351,8 @@ namespace
 				if (_loop_depth == 0)
 					fail(source, "'break' requires a loop");
 				return at<hir_break_stmt>(source);
+			case astnode_t::foreach_statement:
+				return lower_foreach(static_cast<const foreach_statement &>(source));
 			case astnode_t::continue_statement:
 				if (_loop_depth == 0)
 					fail(source, "'continue' requires a loop");
@@ -377,6 +379,34 @@ namespace
 				}
 				fail(source, "unsupported statement");
 			}
+		}
+
+		std::shared_ptr<hir_foreach_stmt> lower_foreach(const foreach_statement &input)
+		{
+			auto node = at<hir_foreach_stmt>(input);
+			node->iterable = expression(*input.collection);
+			if (node->iterable->result_type->kind != type_kind_t::array_)
+				fail(*input.collection, "foreach requires an array");
+			if (!input.index.empty() && input.index == input.iterator)
+				fail(input, "foreach value and index require different names");
+
+			_scopes.emplace_back();
+			node->value_variable = at<hir_local_stmt>(input);
+			node->value_variable->name = input.iterator;
+			node->value_variable->type = node->iterable->result_type->element_type;
+			_scopes.back().emplace(input.iterator, binding{node->value_variable.get(), node->value_variable->type});
+			if (!input.index.empty())
+			{
+				node->index_variable = at<hir_local_stmt>(input);
+				node->index_variable->name = input.index;
+				node->index_variable->type = _module->type_int32;
+				_scopes.back().emplace(input.index, binding{node->index_variable.get(), _module->type_int32});
+			}
+			++_loop_depth;
+			node->body = scoped_statement(*input.body);
+			--_loop_depth;
+			_scopes.pop_back();
+			return node;
 		}
 
 		std::shared_ptr<hir_literal_expr> integer(const ast_node &node, std::int64_t value)

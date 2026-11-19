@@ -242,3 +242,39 @@ expect_command(1 "" "unknown variable 'i'" "${XC}" for_scope.x)
 
 file(WRITE "${work}/for_type.x" "func main() { for (; 1; ) {} }")
 expect_command(1 "" "expected bool, got int32" "${XC}" for_type.x)
+
+file(WRITE "${work}/foreach_loop.x" [=[
+func collect(calls: int32[]) -> int32[] {
+	calls[0]++;
+	return [5, 7, 11, 15, 19];
+}
+
+func main() -> int32 {
+	var calls = [0];
+	var total = 0;
+	foreach (item, index : collect(calls)) {
+		if (index == 1) { continue; }
+		if (index == 4) { break; }
+		total += item + index;
+		item = 100;
+		index = 99;
+	}
+	var values = [4];
+	foreach (item : values) { item = 7; }
+	foreach (item index : [1]) { total += item + index; }
+	var empty: int32[] = [];
+	foreach (item : empty) { return 99; }
+	return total + values[0] + calls[0];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" foreach_loop.x)
+expect_command(42 "" "^$" "${X}" run foreach_loop.xmod)
+
+file(WRITE "${work}/foreach_type.x" "func main() { foreach (item : 42) {} }")
+expect_command(1 "" "foreach requires an array" "${XC}" foreach_type.x)
+
+file(WRITE "${work}/foreach_scope.x" "func main() -> int32 { foreach (item : [1]) {} return item; }")
+expect_command(1 "" "unknown variable 'item'" "${XC}" foreach_scope.x)
+
+file(WRITE "${work}/foreach_names.x" "func main() { foreach (item, item : [1]) {} }")
+expect_command(1 "" "foreach value and index require different names" "${XC}" foreach_names.x)

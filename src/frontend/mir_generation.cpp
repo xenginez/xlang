@@ -70,6 +70,9 @@ namespace
 			case hirnode_t::stmt_for:
 				lower_for(static_cast<const hir_for_stmt &>(node));
 				return;
+			case hirnode_t::stmt_foreach:
+				lower_foreach(static_cast<const hir_foreach_stmt &>(node));
+				return;
 			case hirnode_t::stmt_break:
 				_builder.create_jmp(_loops.back().exit);
 				break;
@@ -147,22 +150,66 @@ namespace
 		{
 			if (node.init)
 				statement(*node.init);
+			counted_loop(
+				[&] { return node.condition ? expression(*node.condition) : operand{}; },
+				[&] { statement(*node.body); },
+				[&] { if (node.increment) expression(*node.increment); });
+		}
 
-			auto *test = _target.create_basic_block("for.test");
-			auto *body = _target.create_basic_block("for.body");
-			auto *increment = _target.create_basic_block("for.increment");
-			auto *exit = _target.create_basic_block("for.end");
+		void lower_foreach(const hir_foreach_stmt &node)
+		{
+			auto array = expression(*node.iterable);
+			const auto int_type = _target.parent()->type_int32;
+			auto counter = _target.create_local("", int_type);
+			_builder.create_store(counter, _builder.create_const_int(0, int_type));
+			auto length = _builder.create_arrlen(array)->result;
+
+			auto item = _target.create_local(node.value_variable->name, array->type()->element_type);
+			_variables.emplace(node.value_variable.get(), item);
+			operand index;
+			if (node.index_variable)
+			{
+				index = _target.create_local(node.index_variable->name, int_type);
+				_variables.emplace(node.index_variable.get(), index);
+			}
+
+			counted_loop(
+				[&] { return _builder.create_lt(_builder.create_load(counter)->result, length)->result; },
+				[&]
+				{
+					auto current = _builder.create_load(counter)->result;
+					auto value = _builder.create_ldelem(array, current)->result;
+					_builder.create_store(item, value);
+					if (index)
+						_builder.create_store(index, current);
+					statement(*node.body);
+				},
+				[&]
+				{
+					auto current = _builder.create_load(counter)->result;
+					auto next = _builder.create_add(current, _builder.create_const_int(1, int_type))->result;
+					_builder.create_store(counter, next);
+				});
+		}
+
+		template<typename Condition, typename Body, typename Advance>
+		void counted_loop(Condition condition, Body execute_body, Advance advance)
+		{
+			auto *test = _target.create_basic_block("loop.test");
+			auto *body = _target.create_basic_block("loop.body");
+			auto *increment = _target.create_basic_block("loop.increment");
+			auto *exit = _target.create_basic_block("loop.end");
 			_builder.create_jmp(test);
 
 			_builder.set_insert_point(test);
-			if (node.condition)
-				_builder.create_jz(expression(*node.condition), body, exit);
+			if (auto value = condition())
+				_builder.create_jz(value, body, exit);
 			else
 				_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
 			_loops.push_back({increment, exit});
-			statement(*node.body);
+			execute_body();
 			_loops.pop_back();
 			jump_if_reachable(increment);
 
@@ -172,8 +219,7 @@ namespace
 			else
 			{
 				_builder.set_insert_point(increment);
-				if (node.increment)
-					expression(*node.increment);
+				advance();
 				_builder.create_jmp(test);
 			}
 
