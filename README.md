@@ -46,6 +46,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `interface Measurable { func measure() -> int32; }` 声明公开的方法签名。`class Item : Base, Measurable, Printable` 可以同时继承一个基类并实现多个接口，也可以从接口直接开始。每个接口方法都需要签名匹配的 `public func`，可以由基类提供。接口可用作参数、返回值和字段，通过接口调用时会选择实际对象的实现。
 
+`func static` 声明类方法，使用 `Factory.make(...)` 调用。静态方法遵守成员访问权限，可由派生类继承。`this` 和 `base` 需要实例接收者。
+
 下文记录完整语言设计。泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述

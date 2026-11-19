@@ -392,11 +392,14 @@ namespace
 				fail(source, "function attributes are not supported");
 			const bool overrides = source.qualifiers & qualified_t::override_;
 			const bool virtual_method = source.qualifiers & qualified_t::virtual_;
-			const auto method_modifiers = qualified_t::virtual_ | qualified_t::override_ | qualified_t::final_;
+			const bool static_method = source.qualifiers & qualified_t::static_;
+			const auto method_modifiers = qualified_t::virtual_ | qualified_t::override_ | qualified_t::final_ | qualified_t::static_;
 			if ((static_cast<std::uint32_t>(source.qualifiers) & ~static_cast<std::uint32_t>(method_modifiers))
 				|| (source.qualifiers != qualified_t::none_ && (!owner || source.is_constructor))
 				|| (overrides && virtual_method) || ((source.qualifiers & qualified_t::final_) && !overrides))
 				fail(source, "this function modifier is not supported");
+			if (static_method && (virtual_method || overrides))
+				fail(source, "static methods cannot be virtual or override an instance method");
 			auto function = std::make_shared<hir_function>(source.name);
 			function->source_path = _sources[_source_index].program->path();
 			function->set_fullname(_source_index == 0 ? fullname : function->source_path + ":" + fullname);
@@ -407,12 +410,16 @@ namespace
 			function->qualified = source.qualifiers;
 			function->is_virtual = virtual_method || overrides;
 			function->is_override = overrides;
+			function->is_static = static_method;
 			if (owner)
 			{
 				function->parent = owner;
-				function->receiver = at<hir_parameter>(source);
-				function->receiver->name = "this";
-				function->receiver->type = contract ? contract->type : static_cast<hir_class_decl *>(owner)->type;
+				if (!static_method)
+				{
+					function->receiver = at<hir_parameter>(source);
+					function->receiver->name = "this";
+					function->receiver->type = contract ? contract->type : static_cast<hir_class_decl *>(owner)->type;
+				}
 			}
 			_namespace = scope;
 			function->return_type = type(*source.return_type, true);
@@ -425,7 +432,7 @@ namespace
 				auto parameter = at<hir_parameter>(*input);
 				parameter->name = input->name;
 				parameter->type = type(*input->type, false);
-				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (owner ? 1 : 0);
+				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (function->receiver ? 1 : 0);
 				function->parameters.push_back(std::move(parameter));
 			}
 			if (!contract)
@@ -556,7 +563,8 @@ namespace
 				{
 					const auto implementation = std::find_if(owner.methods.begin(), owner.methods.end(),
 						[&](const auto &method) { return method->name() == signature->name(); });
-					if (implementation == owner.methods.end() || (*implementation)->access != access_modifier_t::public_ ||
+					if (implementation == owner.methods.end() || (*implementation)->is_static ||
+						(*implementation)->access != access_modifier_t::public_ ||
 						!same_signature(**implementation, *signature))
 						fail(source, std::format("class '{}' must implement public method '{}.{}' with a matching signature",
 							owner.fullname(), contract.fullname(), signature->name()));
@@ -1047,6 +1055,7 @@ namespace
 		{
 			auto name = qualified_name(*input.callee);
 			auto node = at<hir_call_expr>(input);
+			const auto *member = dynamic_cast<const member_expression *>(input.callee.get());
 			if (!name.empty())
 			{
 				node->resolved_function = find_declaration(input, name, _functions, "function");
@@ -1056,6 +1065,17 @@ namespace
 						return construct(input, *object, input.arguments);
 					if (find_declaration(input, name, _interfaces, "interface"))
 						fail(input, "cannot instantiate an interface");
+					if (member)
+					{
+						const auto class_name = qualified_name(*member->object);
+						if (const auto *owner = find_declaration(*member, class_name, _classes, "class"))
+						{
+							node->resolved_function = find_method(*member, owner->type, owner->methods);
+							if (!node->resolved_function->is_static)
+								fail(*member, "instance method requires an object receiver");
+							name = member->member;
+						}
+					}
 				}
 			}
 			if (!node->resolved_function && name == array_length_name)
@@ -1087,7 +1107,7 @@ namespace
 				node->result_type = _module->type_void;
 				parameter_count = 1;
 			}
-			else if (const auto *member = dynamic_cast<const member_expression *>(input.callee.get()))
+			else if (member)
 			{
 				node->receiver = expression(*member->object);
 				node->direct_dispatch = member->object->ast_type() == astnode_t::base_expression;
@@ -1095,17 +1115,9 @@ namespace
 				const auto contract = _interface_types.find(type.get());
 				const auto &methods = contract != _interface_types.end() ? contract->second->methods
 					: object_class(*member->object, type)->methods;
-				for (const auto &method : methods)
-				{
-					if (method->name() != member->member)
-						continue;
-					if (const auto *owner = dynamic_cast<const hir_class_decl *>(method->parent))
-						check_member_access(*member, *owner, method->access, method->name());
-					node->resolved_function = method.get();
-					break;
-				}
-				if (!node->resolved_function)
-					fail(*member, std::format("type '{}' has no method '{}'", type->name, member->member));
+				node->resolved_function = find_method(*member, type, methods);
+				if (node->resolved_function->is_static)
+					fail(*member, "static method must be called on a class name");
 				name = member->member;
 				parameter_count = node->resolved_function->parameters.size();
 				node->result_type = node->resolved_function->return_type;
@@ -1125,6 +1137,20 @@ namespace
 				node->arguments.push_back(std::move(argument));
 			}
 			return node;
+		}
+
+		hir_function *find_method(const member_expression &source, const std::shared_ptr<hir_type> &type,
+			const std::vector<std::shared_ptr<hir_function>> &methods)
+		{
+			for (const auto &method : methods)
+			{
+				if (method->name() != source.member)
+					continue;
+				if (const auto *owner = dynamic_cast<const hir_class_decl *>(method->parent))
+					check_member_access(source, *owner, method->access, method->name());
+				return method.get();
+			}
+			fail(source, std::format("type '{}' has no method '{}'", type->name, source.member));
 		}
 
 		hir_class_decl *object_class(const ast_node &source, const std::shared_ptr<hir_type> &type)

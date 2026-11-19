@@ -639,3 +639,34 @@ expect_command(1 "" "cannot instantiate an interface" "${XC}" construct_interfac
 file(WRITE "${work}/interface_null.x" "interface I { func run(); } func main() { var i: I = null; i.run(); }")
 expect_command(0 "" "^$" "${XC}" interface_null.x)
 expect_command(1 "" "method call requires a non-null object" "${X}" run interface_null.xmod)
+
+file(WRITE "${work}/dependencies/static_methods.x" [=[
+public class Item {
+	var value: int32;
+	construct(value: int32) { this.value = value; }
+	public func read() -> int32 { return this.value; }
+}
+public class Factory {
+	private func static offset(value: int32) -> int32 { return value + 2; }
+	public func static make(value: int32) -> Item { return new Item(Factory.offset(value)); }
+}
+]=])
+file(WRITE "${work}/static_methods.x" [=[
+import "./dependencies/static_methods.x" as tools;
+class DerivedFactory : tools.Factory {}
+func main() -> int32 { return DerivedFactory.make(40).read(); }
+]=])
+expect_command(0 "" "^$" "${XC}" static_methods.x)
+expect_command(42 "" "^$" "${X}" run static_methods.xmod)
+
+file(WRITE "${work}/static_this.x" "class C { public func static make() -> C { return this; } } func main() {}")
+expect_command(1 "" "'this' requires an instance method or constructor" "${XC}" static_this.x)
+
+file(WRITE "${work}/static_instance_call.x" "class C { public func static run() {} } func main() { var c = C(); c.run(); }")
+expect_command(1 "" "static method must be called on a class name" "${XC}" static_instance_call.x)
+
+file(WRITE "${work}/instance_type_call.x" "class C { public func run() {} } func main() { C.run(); }")
+expect_command(1 "" "instance method requires an object receiver" "${XC}" instance_type_call.x)
+
+file(WRITE "${work}/static_interface.x" "interface I { func run(); } class C : I { public func static run() {} } func main() {}")
+expect_command(1 "" "must implement public method 'I.run'" "${XC}" static_interface.x)
