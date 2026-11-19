@@ -1603,6 +1603,7 @@ void x::copy_visitor::visit(identifier_expression &node)
 void x::copy_visitor::visit(cast_expression &node)
 {
 	auto _node = std::make_shared<cast_expression>(node.line(), node.column());
+	_node->mode = node.mode;
 	if (node.target_type)
 	{
 		node.target_type->accept(*this);

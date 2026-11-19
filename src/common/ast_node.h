@@ -651,6 +651,7 @@ namespace x
 	{
 	public:
 		cast_expression(size_t line, size_t column) : expression(x::astnode_t::cast_expression, line, column) {}
+		cast_mode mode = cast_mode::checked_;
 		std::shared_ptr<x::type_node> target_type;
 		std::shared_ptr<ast_node> operand;
 		void accept(ast_visitor &visitor) override;

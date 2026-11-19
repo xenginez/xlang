@@ -249,6 +249,7 @@ namespace x
 		std::shared_ptr<mir_operand> result;
 		std::vector<std::shared_ptr<mir_operand>> operands;
 		std::shared_ptr<mir_type> result_type;
+		std::shared_ptr<mir_type> type_operand;
 
 		// for phi instruction
 		std::vector<std::pair<mir_basic_block *, std::shared_ptr<mir_operand>>> phi_values;
@@ -460,7 +461,8 @@ namespace x
 
 		// Type conversions
 		std::shared_ptr<mir_instruction> create_conv(std::shared_ptr<mir_operand> value, std::shared_ptr<mir_type> target_type);
-		std::shared_ptr<mir_instruction> create_cast(std::shared_ptr<mir_operand> value, std::shared_ptr<mir_type> target_type);
+		std::shared_ptr<mir_instruction> create_cast(std::shared_ptr<mir_operand> value,
+			std::shared_ptr<mir_type> target_type, cast_mode mode = cast_mode::checked_);
 
 		// Function calls
 		std::shared_ptr<mir_instruction> create_call(mir_function *callee, const std::vector<std::shared_ptr<mir_operand>> &args);

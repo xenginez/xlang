@@ -2224,11 +2224,29 @@ std::shared_ptr<x::expression> x::parser::parse_relational()
 	if (!left)
 		return nullptr;
 
-	while (match(x::operator_t::less_) ||
-		   match(x::operator_t::lessequal_) ||
-		   match(x::operator_t::gre_) ||
-		   match(x::operator_t::greequal_))
+	while (true)
 	{
+		const auto next = peek();
+		const bool type_test = next.is_identifier() && next.value() == "is";
+		if (type_test || next.is(x::keyword_t::as_))
+		{
+			get();
+			auto cast = std::make_shared<x::cast_expression>(next.line(), next.column());
+			cast->mode = type_test ? x::cast_mode::test_ : x::cast_mode::nullable_;
+			cast->operand = left;
+			cast->target_type = parse_type_node();
+			if (!cast->target_type)
+			{
+				error("expected a type after 'is' or 'as'");
+				return nullptr;
+			}
+			left = cast;
+			continue;
+		}
+		if (!(match(x::operator_t::less_) || match(x::operator_t::lessequal_) ||
+			  match(x::operator_t::gre_) || match(x::operator_t::greequal_)))
+			break;
+
 		auto binary = std::make_shared<x::binary_expression>(left->line(), left->column());
 		binary->left = left;
 		binary->op = prev().get_operator();

@@ -453,6 +453,16 @@ namespace x
 		// 异常处理指令
 		throw_,	  // 抛出异常
 		rethrow_, // 重新抛出异常
+
+		isinst_,
+		trycast_,
+	};
+
+	enum class cast_mode
+	{
+		checked_,
+		test_,
+		nullable_,
 	};
 
 	enum class basetype_t
@@ -635,6 +645,8 @@ namespace x
 
 		inst_conv,
 		inst_cast,
+		inst_type_test,
+		inst_trycast,
 
 		inst_newarr,
 		inst_ldelem,

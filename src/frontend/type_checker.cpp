@@ -430,7 +430,12 @@ void x::type_checker::visit(cast_expression &node)
 	}
 
 	// 检查类型转换合法性
-	if (!is_cast_valid(source_type, target_type))
+	const auto is_reference = [](const auto &type)
+	{
+		return type->kind == x::type_kind_t::class_ || type->kind == x::type_kind_t::interface_;
+	};
+	const bool references = is_reference(source_type) && is_reference(target_type);
+	if (!references && (node.mode != x::cast_mode::checked_ || !is_cast_valid(source_type, target_type)))
 	{
 		error(std::format("Type checking failed: cannot cast from type '{}' to type '{}'",
 						  source_type->name, target_type->name),

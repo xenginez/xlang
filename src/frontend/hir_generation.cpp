@@ -1266,14 +1266,18 @@ namespace
 			{
 				const auto &input = static_cast<const cast_expression &>(source);
 				auto node = at<hir_cast_expr>(input);
+				node->mode = input.mode;
 				node->target_type = type(*input.target_type, false);
-				node->operand = expression(*input.operand);
+				node->operand = expression(*input.operand, node->target_type);
 				const auto from = node->operand->result_type;
 				const auto to = node->target_type;
-				if (!((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
+				const bool reference_types = object_reference(from) && object_reference(to);
+				if (input.mode != cast_mode::checked_ && !reference_types)
+					fail(input, "'is' and 'as' require class or interface types");
+				if (!reference_types && !((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
 					(from->kind == type_kind_t::enum_ && to == _module->type_int32)))
-					fail(input, "casts are supported between an enum and int32");
-				node->result_type = to;
+					fail(input, "casts require object references or a conversion between int32 and an enum");
+				node->result_type = input.mode == cast_mode::test_ ? _module->type_bool : to;
 				return node;
 			}
 			case astnode_t::index_expression:

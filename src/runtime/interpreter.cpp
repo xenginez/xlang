@@ -100,6 +100,7 @@ namespace
 		case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callvirt_: case opcode::callnative_:
 		case opcode::callinterface_:
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
+		case opcode::isinst_: case opcode::trycast_:
 			return {op, read_u32(code, offset)};
 		case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
 		case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
@@ -263,8 +264,15 @@ namespace
 					invalid("array allocation requires an array type");
 				break;
 			case opcode::cast_:
-				if (!read_type(mod, arg).enum_index)
-					invalid("cast requires an enum type");
+			{
+				const auto type = read_type(mod, arg);
+				if (!type.enum_index && !type.object_index)
+					invalid("cast requires an enum or reference type");
+				break;
+			}
+			case opcode::isinst_: case opcode::trycast_:
+				if (!read_type(mod, arg).object_index)
+					invalid("reference type required by bytecode");
 				break;
 			case opcode::newobj_:
 				class_type(mod, arg);
@@ -485,11 +493,30 @@ namespace
 				}
 				case opcode::cast_:
 				{
-					const auto number = pop_as<std::int32_t>();
-					const auto &type = std::get<module::type_section::enum_type>(_module._type.entries[arg].info);
-					if (!std::binary_search(type.values.begin(), type.values.end(), number))
-						invalid("integer does not correspond to a member of the enum");
-					push(enum_value{arg, number});
+					if (const auto *type = std::get_if<module::type_section::enum_type>(&_module._type.entries[arg].info))
+					{
+						const auto number = pop_as<std::int32_t>();
+						if (!std::binary_search(type->values.begin(), type->values.end(), number))
+							invalid("integer does not correspond to a member of the enum");
+						push(enum_value{arg, number});
+					}
+					else
+					{
+						const auto object = pop_as<object_ref>();
+						if (object && !class_is_a(_module, object->type_index, arg))
+							invalid("object does not match the requested cast type");
+						push(object);
+					}
+					break;
+				}
+				case opcode::isinst_: case opcode::trycast_:
+				{
+					const auto object = pop_as<object_ref>();
+					const bool matches = object && class_is_a(_module, object->type_index, arg);
+					if (op == opcode::isinst_)
+						push(matches);
+					else
+						push(matches ? object : static_cast<object_ref>(nullptr));
 					break;
 				}
 				case opcode::conv_i32_:

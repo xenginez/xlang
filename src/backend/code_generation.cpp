@@ -160,7 +160,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::rethrow_) < 256);
+				static_assert(static_cast<unsigned>(opcode::trycast_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -338,7 +338,15 @@ namespace
 				}
 				case instruction::inst_cast:
 					load(*args[0]);
-					write(opcode::cast_, _owner.type_index(*inst.result_type));
+					write(opcode::cast_, _owner.type_index(*inst.type_operand));
+					break;
+				case instruction::inst_type_test:
+					load(*args[0]);
+					write(opcode::isinst_, _owner.type_index(*inst.type_operand));
+					break;
+				case instruction::inst_trycast:
+					load(*args[0]);
+					write(opcode::trycast_, _owner.type_index(*inst.type_operand));
 					break;
 				default:
 					for (const auto &arg : args)

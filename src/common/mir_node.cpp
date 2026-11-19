@@ -907,11 +907,18 @@ std::shared_ptr<x::mir_instruction> x::mir_builder::create_conv(std::shared_ptr<
 	return insert_instruction(inst);
 }
 
-std::shared_ptr<x::mir_instruction> x::mir_builder::create_cast(std::shared_ptr<x::mir_operand> value, std::shared_ptr<x::mir_type> target_type)
+std::shared_ptr<x::mir_instruction> x::mir_builder::create_cast(std::shared_ptr<x::mir_operand> value,
+	std::shared_ptr<x::mir_type> target_type, x::cast_mode mode)
 {
-	auto inst = std::make_shared<mir_instruction>(x::mirnode_t::inst_cast);
+	auto operation = x::mirnode_t::inst_cast;
+	if (mode == x::cast_mode::test_)
+		operation = x::mirnode_t::inst_type_test;
+	else if (mode == x::cast_mode::nullable_)
+		operation = x::mirnode_t::inst_trycast;
+	auto inst = std::make_shared<mir_instruction>(operation);
 	inst->operands.push_back(value);
-	create_result(inst, target_type);
+	inst->type_operand = target_type;
+	create_result(inst, mode == x::cast_mode::test_ ? _function->parent()->type_bool : target_type);
 	return insert_instruction(inst);
 }
 

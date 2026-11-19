@@ -50,6 +50,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `var const name = value;` 声明初始化后不能重新赋值的局部变量，仍可推断类型。若值是数组或对象，`const` 限定该变量本身，针对可变元素或成员的写入仍然有效。
 
+对类和接口引用，`value is T` 检查实际对象是否属于目标类或实现目标接口，`null` 得到 `false`。`value as T` 返回匹配的引用，转换失败得到 `null`。`cast<T>(value)` 在非空对象类型不匹配时报运行时错误，空引用转换后仍为空。
+
 下文记录完整语言设计。泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述

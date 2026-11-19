@@ -751,7 +751,7 @@ void x::type_resolution::visit(cast_expression &node)
 		return;
 	}
 
-	_table->insert_type_cache(node.shared_from_this(), target_type);
+	_table->insert_type_cache(node.shared_from_this(), node.mode == x::cast_mode::test_ ? _table->lookup_type("bool") : target_type);
 }
 
 void x::type_resolution::visit(new_expression &node)

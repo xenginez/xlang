@@ -693,3 +693,42 @@ expect_command(1 "" "increment or decrement requires a mutable variable" "${XC}"
 
 file(WRITE "${work}/const_uninitialized.x" "func main() { var const value: int32; }")
 expect_command(1 "" "local variables require an initializer" "${XC}" const_uninitialized.x)
+
+file(WRITE "${work}/reference_casts.x" [=[
+interface Measurable { func measure() -> int32; }
+class Base {}
+class Item : Base, Measurable {
+	public func measure() -> int32 { return 21; }
+}
+class Other : Base {}
+
+func main() -> int32 {
+	var base_value: Base = Item();
+	var empty: Base = null;
+	var is = 0;
+	if (!(base_value is Item) || !(base_value is Measurable) || (base_value is Other) || (empty is Measurable)) {
+		return 99;
+	}
+	var view = base_value as Measurable;
+	var missing = base_value as Other;
+	var still_empty = cast<Item>(empty);
+	if (view == null || missing != null || still_empty != null) {
+		return 98;
+	}
+	var narrowed = cast<Item>(view);
+	return narrowed.measure() + cast<Measurable>(base_value).measure() + is;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" reference_casts.x)
+expect_command(42 "" "^$" "${X}" run reference_casts.xmod)
+
+file(WRITE "${work}/invalid_reference_cast.x" [=[
+class Base {}
+class Child : Base {}
+func main() { var item: Base = Base(); var child = cast<Child>(item); }
+]=])
+expect_command(0 "" "^$" "${XC}" invalid_reference_cast.x)
+expect_command(1 "" "object does not match the requested cast type" "${X}" run invalid_reference_cast.xmod)
+
+file(WRITE "${work}/invalid_reference_test.x" "class C {} func main() { var okay = 1 is C; }")
+expect_command(1 "" "'is' and 'as' require class or interface types" "${XC}" invalid_reference_test.x)

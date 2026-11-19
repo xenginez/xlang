@@ -885,6 +885,7 @@ namespace x
 		std::shared_ptr<hir_expression> operand;
 		std::shared_ptr<hir_type> target_type;
 		bool is_implicit = false;
+		cast_mode mode = cast_mode::checked_;
 	};
 
 	// HIR new expression

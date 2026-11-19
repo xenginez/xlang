@@ -449,9 +449,9 @@ namespace
 				const auto &cast = static_cast<const hir_cast_expr &>(node);
 				auto type = _target.parent()->find_type(cast.target_type->fullname);
 				auto value = expression(*cast.operand);
-				if (type->kind == type_kind_t::enum_)
-					return _builder.create_cast(value, type)->result;
-				return _builder.create_conv(value, type)->result;
+				if (type == _target.parent()->type_int32)
+					return _builder.create_conv(value, type)->result;
+				return _builder.create_cast(value, type, cast.mode)->result;
 			}
 			case hirnode_t::expr_binary:
 			{
