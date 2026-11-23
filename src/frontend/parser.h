@@ -10,6 +10,7 @@
 
 #include <span>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "token.h"
@@ -97,6 +98,8 @@ namespace x
 		std::shared_ptr<x::expression> parse_closure();
 		std::shared_ptr<x::expression> parse_primary();
 		std::shared_ptr<x::expression> parse_interpolation(const token &source);
+		std::shared_ptr<x::expression> parse_match_expression();
+		std::optional<match_pattern> parse_match_pattern();
 
 	private:
 		access_modifier_t parse_access_modifier();

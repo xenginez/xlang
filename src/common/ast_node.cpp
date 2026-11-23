@@ -336,3 +336,8 @@ void x::interpolation_expression::accept(ast_visitor &visitor)
 {
 	visitor.visit(*this);
 }
+
+void x::match_expression::accept(ast_visitor &visitor)
+{
+	visitor.visit(*this);
+}

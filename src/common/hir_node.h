@@ -62,6 +62,7 @@ namespace x
 	class hir_unary_expr;
 	class hir_assign_expr;
 	class hir_ternary_expr;
+	class hir_match_expr;
 	class hir_call_expr;
 	class hir_member_expr;
 	class hir_index_expr;
@@ -837,6 +838,30 @@ namespace x
 		std::shared_ptr<hir_expression> else_expr;
 	};
 
+	struct hir_match_pattern
+	{
+		std::shared_ptr<hir_local_stmt> binding;
+		std::shared_ptr<hir_expression> value;
+		std::shared_ptr<hir_expression> range_end;
+		bool range_inclusive = false;
+		std::vector<hir_match_pattern> elements;
+	};
+
+	class hir_match_expr : public hir_expression
+	{
+	public:
+		hir_match_expr();
+		void accept(hir_visitor &visitor) override;
+		struct arm
+		{
+			hir_match_pattern pattern;
+			std::shared_ptr<hir_expression> guard;
+			std::shared_ptr<hir_expression> result;
+		};
+		std::shared_ptr<hir_expression> subject;
+		std::vector<arm> arms;
+	};
+
 	// HIR call expression
 	class hir_call_expr : public hir_expression
 	{
@@ -1064,6 +1089,7 @@ namespace x
 		virtual void visit(hir_unary_expr &node) = 0;
 		virtual void visit(hir_assign_expr &node) = 0;
 		virtual void visit(hir_ternary_expr &node) = 0;
+		virtual void visit(hir_match_expr &node) = 0;
 		virtual void visit(hir_call_expr &node) = 0;
 		virtual void visit(hir_member_expr &node) = 0;
 		virtual void visit(hir_index_expr &node) = 0;

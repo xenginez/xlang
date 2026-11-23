@@ -89,6 +89,7 @@ bool x::token::is(x::keyword_t keyword) const
 			CASE(override);
 			CASE(operator);
 			CASE(thread_local);
+			CASE(match);
 		}
 #undef CASE
 	}
@@ -146,6 +147,7 @@ bool x::token::is(x::operator_t operator_) const
 			CASE(dot, ".");
 			CASE(range, "..");
 			CASE(range_inclusive, "..=");
+			CASE(match_arrow, "=>");
 			CASE(varargs, "...");
 			CASE(leftparent, "(");
 			CASE(rightparent, ")");
@@ -311,6 +313,7 @@ x::keyword_t x::token::get_keyword() const
 		CASE(override);
 		CASE(operator);
 		CASE(thread_local);
+		CASE(match);
 #undef CASE
 	}
 
@@ -365,6 +368,7 @@ x::operator_t x::token::get_operator() const
 		CASE(dot, ".");
 		CASE(range, "..");
 		CASE(range_inclusive, "..=");
+		CASE(match_arrow, "=>");
 		CASE(varargs, "...");
 		CASE(leftparent, "(");
 		CASE(rightparent, ")");

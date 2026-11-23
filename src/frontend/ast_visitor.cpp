@@ -684,6 +684,26 @@ void x::ast_visitor::visit(interpolation_expression &node)
 		part->accept(*this);
 }
 
+void x::ast_visitor::visit(match_expression &node)
+{
+	const auto visit_pattern = [&](auto &self, const match_pattern &pattern) -> void {
+		if (pattern.value)
+			pattern.value->accept(*this);
+		if (pattern.range_end)
+			pattern.range_end->accept(*this);
+		for (const auto &element : pattern.elements)
+			self(self, element);
+	};
+	node.subject->accept(*this);
+	for (const auto &arm : node.arms)
+	{
+		visit_pattern(visit_pattern, arm.pattern);
+		if (arm.guard)
+			arm.guard->accept(*this);
+		arm.result->accept(*this);
+	}
+}
+
 void x::scope_visitor::visitor(const std::shared_ptr<x::symbol_table> &symbol_table)
 {
 	_table = symbol_table;
@@ -1776,6 +1796,28 @@ void x::copy_visitor::visit(interpolation_expression &node)
 		part->accept(*this);
 		result->parts.push_back(std::static_pointer_cast<expression>(pop()));
 	}
+	push(result);
+}
+
+void x::copy_visitor::visit(match_expression &node)
+{
+	const auto copy_expression = [&](const std::shared_ptr<expression> &source) -> std::shared_ptr<expression> {
+		if (!source)
+			return {};
+		source->accept(*this);
+		return std::static_pointer_cast<expression>(pop());
+	};
+	const auto copy_pattern = [&](auto &self, const match_pattern &pattern) -> match_pattern {
+		match_pattern copy{pattern.binding, copy_expression(pattern.value), copy_expression(pattern.range_end),
+			pattern.range_inclusive};
+		for (const auto &element : pattern.elements)
+			copy.elements.push_back(self(self, element));
+		return copy;
+	};
+	auto result = std::make_shared<match_expression>(node.line(), node.column());
+	result->subject = copy_expression(node.subject);
+	for (const auto &arm : node.arms)
+		result->arms.push_back({copy_pattern(copy_pattern, arm.pattern), copy_expression(arm.guard), copy_expression(arm.result)});
 	push(result);
 }
 

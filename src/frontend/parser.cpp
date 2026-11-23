@@ -2592,6 +2592,114 @@ std::shared_ptr<x::expression> x::parser::parse_interpolation(const token &sourc
 	return result;
 }
 
+std::optional<x::match_pattern> x::parser::parse_match_pattern()
+{
+	const nesting_guard nesting(*this);
+	match_pattern pattern;
+	if (match(keyword_t::var_))
+	{
+		if (!match(token_t::identifier))
+		{
+			error("expected a name after 'var' in a pattern");
+			return {};
+		}
+		pattern.binding = prev().value();
+	}
+	else if (check(token_t::identifier) && peek().value() == "_")
+		get();
+	else if (match(operator_t::leftparent_))
+	{
+		auto first = parse_match_pattern();
+		if (!first)
+			return {};
+		if (match(operator_t::rightparent_))
+			return first;
+		pattern.elements.push_back(std::move(*first));
+		while (match(operator_t::comma_))
+		{
+			auto element = parse_match_pattern();
+			if (!element)
+				return {};
+			pattern.elements.push_back(std::move(*element));
+		}
+		if (pattern.elements.size() < 2 || !match(operator_t::rightparent_))
+		{
+			error("expected ',' between tuple patterns or ')' after the final pattern");
+			return {};
+		}
+	}
+	else
+	{
+		pattern.value = parse_expression();
+		if (!pattern.value)
+		{
+			error("expected a match pattern");
+			return {};
+		}
+		if (match(operator_t::range_) || match(operator_t::range_inclusive_))
+		{
+			pattern.range_inclusive = prev().is(operator_t::range_inclusive_);
+			pattern.range_end = parse_expression();
+			if (!pattern.range_end)
+			{
+				error("expected an upper bound in the range pattern");
+				return {};
+			}
+		}
+	}
+	return pattern;
+}
+
+std::shared_ptr<x::expression> x::parser::parse_match_expression()
+{
+	const auto start = prev();
+	auto result = std::make_shared<match_expression>(start.line(), start.column());
+	if (!match(operator_t::leftparent_))
+	{
+		error("expected '(' after 'match'");
+		return result;
+	}
+	result->subject = parse_expression();
+	if (!result->subject || !match(operator_t::rightparent_) || !match(operator_t::leftbrace_))
+	{
+		error("expected a match subject followed by ')' and '{'");
+		return result;
+	}
+	while (!check(operator_t::rightbrace_))
+	{
+		auto pattern = parse_match_pattern();
+		if (!pattern)
+			return result;
+		match_expression::arm arm{std::move(*pattern)};
+		if (match(keyword_t::if_))
+		{
+			arm.guard = parse_expression();
+			if (!arm.guard)
+			{
+				error("expected an expression after 'if' in the match arm");
+				return result;
+			}
+		}
+		if (!match(operator_t::match_arrow_))
+		{
+			error("expected '=>' after the match pattern");
+			return result;
+		}
+		arm.result = parse_expression();
+		if (!arm.result)
+		{
+			error("expected a result expression after '=>'");
+			return result;
+		}
+		result->arms.push_back(std::move(arm));
+		if (!match(operator_t::comma_))
+			break;
+	}
+	if (!match(operator_t::rightbrace_))
+		error("expected '}' after match arms");
+	return result;
+}
+
 std::shared_ptr<x::expression> x::parser::parse_primary()
 {
 	if (peek().is_integer())
@@ -2640,6 +2748,10 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 	else if (check(token_t::interpolated_string))
 	{
 		return parse_interpolation(get());
+	}
+	else if (match(keyword_t::match_))
+	{
+		return parse_match_expression();
 	}
 	else if (match(x::keyword_t::null_))
 	{

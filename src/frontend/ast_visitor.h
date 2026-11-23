@@ -104,6 +104,7 @@ namespace x
 		virtual void visit(floating_literal &node);
 		virtual void visit(string_literal &node);
 		virtual void visit(interpolation_expression &node);
+		virtual void visit(match_expression &node);
 	};
 
 	class scope_visitor : public ast_visitor
@@ -225,6 +226,7 @@ namespace x
 		void visit(floating_literal &node) override;
 		void visit(string_literal &node) override;
 		void visit(interpolation_expression &node) override;
+		void visit(match_expression &node) override;
 
 	public:
 		void push(const std::shared_ptr<ast_node> &node);

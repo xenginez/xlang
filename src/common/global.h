@@ -127,6 +127,7 @@ namespace x
 		floating_literal,
 		string_literal,
 		interpolation_expression,
+		match_expression,
 	};
 
 	enum class section_t
@@ -211,6 +212,7 @@ namespace x
 		override_,
 		operator_,
 		thread_local_,
+		match_,
 	};
 
 	enum class operator_t
@@ -256,6 +258,7 @@ namespace x
 		dot_,		   // dot operator '.'
 		range_,		   // half-open range '..'
 		range_inclusive_, // closed range '..='
+		match_arrow_, // match branch '=>'
 		varargs_,	   // variadic arguments '...'
 		leftparent_,   // left parenthesis '('
 		rightparent_,  // right parenthesis ')'
@@ -638,6 +641,7 @@ namespace x
 		expr_null,
 		expr_sizeof,
 		expr_typeof,
+		expr_match,
 		expr_tuple,
 	};
 

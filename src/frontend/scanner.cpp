@@ -427,6 +427,7 @@ x::token x::scanner::scan_operator()
 		(ch == U'/' && next_ch == U'=') ||
 		(ch == U'%' && next_ch == U'=') ||
 		(ch == U'=' && next_ch == U'=') ||
+		(ch == U'=' && next_ch == U'>') ||
 		(ch == U'!' && next_ch == U'=') ||
 		(ch == U'<' && next_ch == U'=') ||
 		(ch == U'>' && next_ch == U'=') ||
@@ -473,6 +474,7 @@ x::token x::scanner::scan_identifier_or_keyword()
 		KEYWORD(for),
 		KEYWORD(foreach),
 		KEYWORD(switch),
+		KEYWORD(match),
 		KEYWORD(case),
 		KEYWORD(break),
 		KEYWORD(continue),

@@ -91,6 +91,7 @@ namespace x
 	class floating_literal;
 	class string_literal;
 	class interpolation_expression;
+	class match_expression;
 
 	class ast_node : public std::enable_shared_from_this<ast_node>
 	{
@@ -761,6 +762,30 @@ namespace x
 		interpolation_expression(size_t line, size_t column)
 			: expression(astnode_t::interpolation_expression, line, column) {}
 		std::vector<std::shared_ptr<expression>> parts;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	struct match_pattern
+	{
+		std::string binding;
+		std::shared_ptr<expression> value;
+		std::shared_ptr<expression> range_end;
+		bool range_inclusive = false;
+		std::vector<match_pattern> elements;
+	};
+
+	class match_expression : public expression
+	{
+	public:
+		match_expression(size_t line, size_t column) : expression(astnode_t::match_expression, line, column) {}
+		struct arm
+		{
+			match_pattern pattern;
+			std::shared_ptr<expression> guard;
+			std::shared_ptr<expression> result;
+		};
+		std::shared_ptr<expression> subject;
+		std::vector<arm> arms;
 		void accept(ast_visitor &visitor) override;
 	};
 }

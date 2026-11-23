@@ -3001,6 +3001,80 @@ namespace
 			return owner->second;
 		}
 
+		hir_match_pattern lower_pattern(const ast_node &source, const match_pattern &input, const std::shared_ptr<hir_type> &type)
+		{
+			hir_match_pattern pattern;
+			if (!input.binding.empty())
+			{
+				pattern.binding = at<hir_local_stmt>(source);
+				pattern.binding->name = input.binding;
+				pattern.binding->type = type;
+				pattern.binding->qualified = qualified_t::const_;
+				if (!_scopes.back().emplace(input.binding, binding{pattern.binding.get(), type, false}).second)
+					fail(source, "duplicate pattern binding '" + input.binding + "'");
+			}
+			else if (input.value)
+			{
+				pattern.value = expression(*input.value, type);
+				require_type(*input.value, pattern.value->result_type, type);
+				if (!dynamic_cast<const hir_literal_expr *>(pattern.value.get()))
+					fail(*input.value, "match pattern requires a literal or enum member");
+				if (input.range_end)
+				{
+					if (!type->is_integer())
+						fail(*input.value, "range patterns require integers");
+					pattern.range_end = expression(*input.range_end, type);
+					require_type(*input.range_end, pattern.range_end->result_type, type);
+					if (!dynamic_cast<const hir_literal_expr *>(pattern.range_end.get()))
+						fail(*input.range_end, "range pattern bounds must be integer literals");
+					pattern.range_inclusive = input.range_inclusive;
+				}
+			}
+			else if (!input.elements.empty())
+			{
+				if (type->kind != type_kind_t::tuple_ || type->element_types.size() != input.elements.size())
+					fail(source, "tuple pattern requires a tuple with the same number of elements");
+				for (std::size_t index = 0; index < input.elements.size(); ++index)
+					pattern.elements.push_back(lower_pattern(source, input.elements[index], type->element_types[index]));
+			}
+			return pattern;
+		}
+
+		static bool irrefutable(const hir_match_pattern &pattern)
+		{
+			return !pattern.value && std::ranges::all_of(pattern.elements, irrefutable);
+		}
+
+		std::shared_ptr<hir_expression> lower_match(const match_expression &input, const std::shared_ptr<hir_type> &expected)
+		{
+			auto result = at<hir_match_expr>(input);
+			result->subject = expression(*input.subject);
+			const auto &subject_type = result->subject->result_type;
+			if (subject_type->is_void())
+				fail(*input.subject, "cannot match a void expression");
+			bool exhaustive = false;
+			for (const auto &arm : input.arms)
+			{
+				if (exhaustive)
+					fail(*arm.result, "unreachable match arm");
+				_scopes.emplace_back();
+				auto pattern = lower_pattern(*arm.result, arm.pattern, subject_type);
+				auto guard = arm.guard ? condition(*arm.guard) : nullptr;
+				auto value = expression(*arm.result, result->result_type ? result->result_type : expected);
+				if (value->result_type->is_void())
+					fail(*arm.result, "match arm must produce a value");
+				if (!result->result_type)
+					result->result_type = value->result_type;
+				require_type(*arm.result, value->result_type, result->result_type);
+				exhaustive = !guard && irrefutable(pattern);
+				result->arms.push_back({std::move(pattern), std::move(guard), std::move(value)});
+				_scopes.pop_back();
+			}
+			if (!exhaustive)
+				fail(input, "match requires a final unguarded pattern that covers all remaining values");
+			return result;
+		}
+
 		std::shared_ptr<hir_expression> interpolate(const interpolation_expression &input, std::size_t first, std::size_t last)
 		{
 			if (first == last)
@@ -3085,6 +3159,8 @@ namespace
 				const auto &input = static_cast<const interpolation_expression &>(source);
 				return interpolate(input, 0, input.parts.size());
 			}
+			case astnode_t::match_expression:
+				return lower_match(static_cast<const match_expression &>(source), expected);
 			case astnode_t::identifier_expression:
 			{
 				const auto &input = static_cast<const identifier_expression &>(source);

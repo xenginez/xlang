@@ -1239,6 +1239,40 @@ func main() { var text = $"invalid }"; }
 ]=])
 expect_command(1 "" "unescaped '}' in interpolated string" "${XC}" interpolation_brace.x)
 
+file(WRITE "${work}/match_patterns.x" [=[
+enum Choice { Yes = 1, No = 2 }
+var subject_calls = 0;
+var guard_calls = 0;
+func subject() -> (int32, (string, int32)) {
+	subject_calls++;
+	return 5, ("ready", 20);
+}
+func guard(n: int32) -> bool { guard_calls++; return n == 20; }
+template<T> func passthrough(value: T) -> T { return match (value) { var captured => captured }; }
+func main() -> int32 {
+	var n = match (subject()) {
+		(0..5, (_, var candidate)) if guard(candidate) => -1,
+		(5..=5, ("waiting", var candidate)) => -2,
+		(5, ("ready", var candidate)) if guard(candidate) => candidate,
+		(_, (_, _)) => -3,
+	};
+	var extra = match (Choice.Yes) { Choice.Yes => 10, _ => 0 };
+	var signed_case = match (-3) { -3..-1 => 12, _ => 0 };
+	if (subject_calls != 1 || guard_calls != 1) { return 0; }
+	return passthrough<int32>(n + extra + signed_case);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" match_patterns.x)
+expect_command(42 "" "^$" "${X}" run match_patterns.xmod)
+file(WRITE "${work}/incomplete_match.x" "func main() -> int32 { return match (1) { 1 => 42 }; }")
+expect_command(1 "" "match requires a final unguarded pattern" "${XC}" incomplete_match.x)
+file(WRITE "${work}/unreachable_match.x" "func main() -> int32 { return match (1) { _ => 42, 1 => 0 }; }")
+expect_command(1 "" "unreachable match arm" "${XC}" unreachable_match.x)
+file(WRITE "${work}/duplicate_match_binding.x" "func main() -> int32 { return match ((1, 2)) { (var n, var n) => n }; }")
+expect_command(1 "" "duplicate pattern binding 'n'" "${XC}" duplicate_match_binding.x)
+file(WRITE "${work}/wrong_match_shape.x" "func main() -> int32 { return match (1) { (_, _) => 42 }; }")
+expect_command(1 "" "tuple pattern requires a tuple with the same number of elements" "${XC}" wrong_match_shape.x)
+
 file(WRITE "${work}/dependencies/global_state.x" [=[
 import "std.io" as io;
 namespace state {

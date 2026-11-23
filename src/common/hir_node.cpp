@@ -711,6 +711,15 @@ void x::hir_ternary_expr::accept(hir_visitor &visitor)
 	visitor.visit(*this);
 }
 
+x::hir_match_expr::hir_match_expr() : hir_expression(hirnode_t::expr_match)
+{
+}
+
+void x::hir_match_expr::accept(hir_visitor &visitor)
+{
+	visitor.visit(*this);
+}
+
 // hir_call_expr implementation
 x::hir_call_expr::hir_call_expr()
 	: hir_expression(x::hirnode_t::expr_call)

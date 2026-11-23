@@ -588,6 +588,58 @@ namespace
 				_builder.create_store(target.base, value);
 		}
 
+		void require_match(const operand &condition, mir_basic_block *failure)
+		{
+			auto *success = _target.create_basic_block("match.test");
+			_builder.create_jz(condition, success, failure);
+			_builder.set_insert_point(success);
+		}
+
+		void lower_pattern(const hir_match_pattern &pattern, const operand &subject, mir_basic_block *failure)
+		{
+			if (pattern.binding)
+				_builder.create_store(local_slot(*pattern.binding, subject->type()), subject);
+			if (pattern.value)
+			{
+				const auto first = expression(*pattern.value);
+				if (pattern.range_end)
+				{
+					require_match(_builder.create_ge(subject, first)->result, failure);
+					const auto last = expression(*pattern.range_end);
+					const auto upper = pattern.range_inclusive ? _builder.create_le(subject, last) : _builder.create_lt(subject, last);
+					require_match(upper->result, failure);
+				}
+				else
+					require_match(_builder.create_eq(subject, first)->result, failure);
+			}
+			for (std::size_t index = 0; index < pattern.elements.size(); ++index)
+			{
+				const auto &element = pattern.elements[index];
+				if (element.binding || element.value || !element.elements.empty())
+					lower_pattern(element, _builder.create_tuple_element(subject, index), failure);
+			}
+		}
+
+		operand lower_match(const hir_match_expr &node)
+		{
+			auto subject = expression(*node.subject);
+			auto *join = _target.create_basic_block("match.end");
+			auto result = _target.create_local("", _target.parent()->find_type(node.result_type->fullname));
+			for (std::size_t index = 0; index < node.arms.size(); ++index)
+			{
+				const auto &arm = node.arms[index];
+				auto *next = index + 1 < node.arms.size() ? _target.create_basic_block("match.next") : nullptr;
+				lower_pattern(arm.pattern, subject, next);
+				if (arm.guard)
+					require_match(expression(*arm.guard), next);
+				_builder.create_store(result, expression(*arm.result));
+				_builder.create_jmp(join);
+				_builder.set_insert_point(next);
+			}
+			_builder.set_insert_point(join);
+			return _builder.create_load(result)->result;
+		}
+
 		operand expression(const hir_expression &node)
 		{
 			switch (node.kind())
@@ -744,6 +796,8 @@ namespace
 				return conditional(value, _target.parent()->find_type(node.result_type->fullname),
 					[&] { return expression(*input.then_expr); }, [&] { return expression(*input.else_expr); });
 			}
+			case hirnode_t::expr_match:
+				return lower_match(static_cast<const hir_match_expr &>(node));
 			case hirnode_t::expr_call:
 			{
 				const auto &call = static_cast<const hir_call_expr &>(node);
