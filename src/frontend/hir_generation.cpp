@@ -196,6 +196,7 @@ namespace
 				{
 				case basetype_t::bool_: return _module->type_bool;
 				case basetype_t::string_: return _module->type_string;
+				case basetype_t::object_: return _module->type_object;
 				case basetype_t::void_:
 					if (allow_void)
 						return _module->type_void;
@@ -299,10 +300,17 @@ namespace
 
 		static bool assignable(const std::shared_ptr<hir_type> &actual, const std::shared_ptr<hir_type> &expected)
 		{
+			if (dynamic_object(expected))
+				return !actual->is_void();
 			for (auto type = actual; type; type = type->base_class)
 				if (type == expected || std::find(type->interfaces.begin(), type->interfaces.end(), expected) != type->interfaces.end())
 					return true;
 			return false;
+		}
+
+		static bool dynamic_object(const std::shared_ptr<hir_type> &type)
+		{
+			return type && type->is_base() && type->base_type == basetype_t::object_;
 		}
 
 		static bool object_reference(const std::shared_ptr<hir_type> &type)
@@ -1994,6 +2002,16 @@ namespace
 					}
 				}
 			}
+			if (name == typeof_name)
+			{
+				check_argument_count(input, name, input.arguments.size(), 1);
+				auto value = at<hir_typeof_expr>(input);
+				value->target_expr = expression(*input.arguments.front(), _module->type_object);
+				if (value->target_expr->result_type->is_void())
+					fail(input, "typeof requires a value");
+				value->result_type = _module->type_string;
+				return value;
+			}
 			if (name == array_length_name)
 			{
 				if (input.arguments.size() != 1)
@@ -2183,8 +2201,8 @@ namespace
 			}
 			case astnode_t::null_expression:
 			{
-				if (!object_reference(expected))
-					fail(source, "'null' requires an expected class or interface type");
+				if (!object_reference(expected) && !dynamic_object(expected))
+					fail(source, "'null' requires an expected object, class or interface type");
 				auto node = at<hir_null_expr>(source);
 				node->result_type = expected;
 				return node;
@@ -2199,10 +2217,15 @@ namespace
 				const auto from = node->operand->result_type;
 				const auto to = node->target_type;
 				const bool reference_types = object_reference(from) && object_reference(to);
+				const bool dynamic_types = dynamic_object(from) || dynamic_object(to);
 				const bool numeric_types = is_numeric(from) && is_numeric(to);
-				if (input.mode != cast_mode::checked_ && !reference_types)
+				if (from->is_void())
+					fail(input, "cannot cast or test a void expression");
+				if (input.mode != cast_mode::checked_ && !reference_types && !dynamic_types)
 					fail(input, "'is' and 'as' require class or interface types");
-				if (!reference_types && !numeric_types && !((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
+				if (input.mode == cast_mode::nullable_ && !object_reference(to) && !dynamic_object(to))
+					fail(input, "'as' requires a nullable object, class or interface target");
+				if (!reference_types && !dynamic_types && !numeric_types && !((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
 					(from->kind == type_kind_t::enum_ && to == _module->type_int32)))
 					fail(input, "casts require numeric types, object references or a conversion between int32 and an enum");
 				node->result_type = input.mode == cast_mode::test_ ? _module->type_bool : to;
@@ -2284,7 +2307,7 @@ namespace
 				node->then_expr = expression(*input.true_expr, expected);
 				node->else_expr = expression(*input.false_expr, expected);
 				node->result_type = node->then_expr->result_type;
-				if (object_reference(expected))
+				if (object_reference(expected) || dynamic_object(expected))
 					node->result_type = expected;
 				require_type(source, node->then_expr->result_type, node->result_type);
 				if (node->result_type->is_void())

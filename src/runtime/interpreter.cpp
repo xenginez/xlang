@@ -150,6 +150,11 @@ namespace
 		std::optional<std::uint32_t> tuple_index;
 		std::optional<std::uint32_t> function_index;
 		bool operator==(const value_type &) const = default;
+
+		bool is_dynamic() const
+		{
+			return base == basetype_t::object_ && !array_index && !object_index && !tuple_index && !function_index;
+		}
 	};
 
 	struct array_storage : owned_storage
@@ -305,6 +310,7 @@ namespace
 		case opcode::callinterface_:
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
 		case opcode::isinst_: case opcode::trycast_:
+		case opcode::dynamic_cast_: case opcode::dynamic_is_: case opcode::dynamic_as_:
 		case opcode::newtuple_: case opcode::ldtuple_:
 		case opcode::call_indirect_:
 		case opcode::wide_integer_binary_: case opcode::wide_integer_unary_: case opcode::convert_integer_:
@@ -319,6 +325,7 @@ namespace
 		case opcode::concat_str_:
 		case opcode::throw_: case opcode::leave_handler_: case opcode::ret_cleanup_:
 		case opcode::floating_negate_:
+		case opcode::typeof_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
 		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_: case opcode::conv_i32_:
 			return {op};
@@ -345,6 +352,7 @@ namespace
 				return format.type;
 		if (name == "bool") return basetype_t::bool_;
 		if (name == "string") return basetype_t::string_;
+		if (name == "object") return basetype_t::object_;
 		invalid("unsupported scalar type in module");
 	}
 
@@ -559,6 +567,16 @@ namespace
 				if (!read_type(mod, arg).object_index)
 					invalid("reference type required by bytecode");
 				break;
+			case opcode::dynamic_cast_: case opcode::dynamic_is_:
+				read_type(mod, arg);
+				break;
+			case opcode::dynamic_as_:
+			{
+				const auto type = read_type(mod, arg);
+				if (!type.object_index && !type.is_dynamic())
+					invalid("nullable target required by bytecode");
+				break;
+			}
 			case opcode::newobj_:
 				class_type(mod, arg);
 				break;
@@ -663,6 +681,8 @@ namespace
 
 	void expect_type(const module &mod, const value &input, value_type type)
 	{
+		if (type.is_dynamic() && !std::holds_alternative<std::monostate>(input))
+			return;
 		if (const auto *object = std::get_if<object_ref>(&input); object && type.object_index)
 		{
 			if (!*object || class_is_a(mod, (*object)->type_index, *type.object_index))
@@ -674,7 +694,7 @@ namespace
 
 	value default_value(value_type type)
 	{
-		if (type.object_index)
+		if (type.object_index || type.is_dynamic())
 			return static_cast<object_ref>(nullptr);
 		if (type.array_index || type.enum_index || type.tuple_index || type.function_index)
 			return std::monostate{};
@@ -905,6 +925,12 @@ namespace
 				case opcode::conv_i32_:
 					push(pop_as<enum_value>().number);
 					break;
+				case opcode::dynamic_cast_: case opcode::dynamic_is_: case opcode::dynamic_as_:
+					dynamic_cast_value(op, read_type(_module, arg));
+					break;
+				case opcode::typeof_:
+					reflect_type(pop());
+					break;
 				case opcode::convert_integer_: convert_integer(checked_integer_format(arg)); break;
 				case opcode::wide_integer_binary_: wide_binary(static_cast<numeric_operation>(arg)); break;
 				case opcode::wide_integer_unary_: wide_unary(static_cast<numeric_operation>(arg)); break;
@@ -1005,19 +1031,13 @@ namespace
 				{
 					const auto input = pop();
 					const auto type = read_type(_module, arg);
-					if (const auto *object = std::get_if<object_ref>(&input); object && type.object_index)
-						push(*object && class_is_a(_module, (*object)->type_index, *type.object_index));
-					else
-						push(type_of(input) == type);
+					push(matches_type(input, type) || type.is_dynamic());
 					break;
 				}
 				case opcode::eq_: case opcode::ne_:
 				{
 					const auto right = pop();
 					const auto left = pop();
-					if (!(std::holds_alternative<object_ref>(left) && std::holds_alternative<object_ref>(right))
-						&& type_of(left) != type_of(right))
-						invalid("cannot compare different types");
 					push(equal_values(left, right) == (op == opcode::eq_));
 					break;
 				}
@@ -1030,6 +1050,129 @@ namespace
 		}
 
 	private:
+		bool matches_type(const value &input, const value_type &type) const
+		{
+			const auto *object = std::get_if<object_ref>(&input);
+			if (object && !*object)
+				return false;
+			if (type.is_dynamic())
+				return !std::holds_alternative<std::monostate>(input);
+			if (object && type.object_index)
+				return class_is_a(_module, (*object)->type_index, *type.object_index);
+			return type_of(input) == type;
+		}
+
+		void dynamic_cast_value(opcode op, const value_type &type)
+		{
+			auto input = pop();
+			if (op == opcode::dynamic_is_)
+				push(matches_type(input, type));
+			else if (op == opcode::dynamic_as_)
+				push(matches_type(input, type) ? std::move(input) : value(static_cast<object_ref>(nullptr)));
+			else
+			{
+				const auto *object = std::get_if<object_ref>(&input);
+				const bool nullable = type.is_dynamic() || type.object_index.has_value();
+				if (!(nullable && object && !*object) && !matches_type(input, type))
+					invalid("object value does not match the requested cast type");
+				push(std::move(input));
+			}
+		}
+
+		std::string_view nominal_name(std::uint32_t index) const
+		{
+			const auto &info = _module._type.entries[index].info;
+			std::uint32_t name;
+			if (const auto *object = std::get_if<module::type_section::class_type>(&info))
+				name = object->name;
+			else if (const auto *enumeration = std::get_if<module::type_section::enum_type>(&info))
+				name = enumeration->name;
+			else
+				name = std::get<module::type_section::interface_type>(info).name;
+			auto text = std::string_view(_module._string.strings.at(name));
+			const auto separator = text.find(':');
+			if (separator != std::string_view::npos && separator > 0 &&
+				text.substr(0, separator).find_first_not_of("0123456789") == std::string_view::npos)
+				text.remove_prefix(separator + 1);
+			return text;
+		}
+
+		void append_type_name(std::string &text, const value_type &type, std::size_t depth) const
+		{
+			if (depth >= max_inheritance_depth)
+				invalid("reflected type nesting limit exceeded");
+			const auto append = [&](std::string_view part) {
+				if (part.size() > module::max_file_size - _string_bytes - text.size())
+					invalid("string allocation limit exceeded");
+				text.append(part);
+			};
+			const auto append_elements = [&](const std::vector<std::uint32_t> &elements) {
+				for (std::size_t i = 0; i < elements.size(); ++i)
+				{
+					if (i)
+						append(", ");
+					append_type_name(text, read_type(_module, elements[i]), depth + 1);
+				}
+			};
+			if (type.enum_index)
+				append(nominal_name(*type.enum_index));
+			else if (type.object_index)
+				append(nominal_name(*type.object_index));
+			else if (type.array_index)
+			{
+				const auto &array = std::get<module::type_section::array_type>(_module._type.entries[*type.array_index].info);
+				const auto element = read_type(_module, array.type_index);
+				if (element.function_index)
+					append("(");
+				append_type_name(text, element, depth + 1);
+				append(element.function_index ? ")[]" : "[]");
+			}
+			else if (type.tuple_index)
+			{
+				const auto &tuple = std::get<module::type_section::tuple_type>(_module._type.entries[*type.tuple_index].info);
+				append("(");
+				append_elements(tuple.element_types);
+				append(")");
+			}
+			else if (type.function_index)
+			{
+				const auto &signature = function_signature(_module, *type.function_index);
+				append("func(");
+				append_elements(signature.params);
+				append(") -> ");
+				if (signature.results.empty())
+					append("void");
+				else
+					append_type_name(text, read_type(_module, signature.results.front()), depth + 1);
+			}
+			else if (const auto *integer = integer_format_of(type.base))
+				append(integer->name);
+			else if (const auto *floating = floating_format_of(type.base))
+				append(floating->name);
+			else if (type.is_dynamic())
+				append("object");
+			else if (type.base == basetype_t::bool_)
+				append("bool");
+			else if (type.base == basetype_t::string_)
+				append("string");
+			else
+				invalid("cannot reflect this type");
+		}
+
+		void reflect_type(const value &input)
+		{
+			const auto *object = std::get_if<object_ref>(&input);
+			if (object && !*object)
+			{
+				push(string_value{"null"});
+				return;
+			}
+			std::string text;
+			append_type_name(text, type_of(input), 0);
+			auto storage = std::make_shared<string_storage>(text, std::string_view{}, _string_bytes);
+			push(string_value{storage->text, storage});
+		}
+
 		std::uint16_t validate_aggregate(std::uint32_t index, std::vector<std::uint16_t> &depths, std::size_t level)
 		{
 			constexpr auto visiting = std::numeric_limits<std::uint16_t>::max();

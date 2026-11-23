@@ -112,7 +112,7 @@ namespace
 			{
 				const auto &local = static_cast<const hir_local_stmt &>(node);
 				auto value = expression(*local.init_value);
-				_builder.create_store(local_slot(local, value->type()), value);
+				_builder.create_store(local_slot(local, _target.parent()->find_type(local.type->fullname)), value);
 				return;
 			}
 			case hirnode_t::stmt_if:
@@ -610,10 +610,15 @@ namespace
 				const auto &cast = static_cast<const hir_cast_expr &>(node);
 				auto type = _target.parent()->find_type(cast.target_type->fullname);
 				auto value = expression(*cast.operand);
+				if ((cast.operand->result_type->is_base() && cast.operand->result_type->base_type == basetype_t::object_) ||
+					type == _target.parent()->type_object)
+					return _builder.create_cast(value, type, cast.mode, true)->result;
 				if (type->is_integer() || type->is_floating())
 					return _builder.create_conv(value, type)->result;
 				return _builder.create_cast(value, type, cast.mode)->result;
 			}
+			case hirnode_t::expr_typeof:
+				return _builder.create_typeof(expression(*static_cast<const hir_typeof_expr &>(node).target_expr));
 			case hirnode_t::expr_binary:
 			{
 				const auto &input = static_cast<const hir_binary_expr &>(node);

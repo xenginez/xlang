@@ -191,7 +191,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::convert_floating_) < 256);
+				static_assert(static_cast<unsigned>(opcode::dynamic_as_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -427,6 +427,21 @@ namespace
 				case instruction::inst_trycast:
 					load(*args[0]);
 					write(opcode::trycast_, _owner.type_index(*inst.type_operand));
+					break;
+				case instruction::inst_dynamic_cast: case instruction::inst_dynamic_is: case instruction::inst_dynamic_as:
+				{
+					load(*args[0]);
+					auto op = opcode::dynamic_cast_;
+					if (inst.opcode() == instruction::inst_dynamic_is)
+						op = opcode::dynamic_is_;
+					else if (inst.opcode() == instruction::inst_dynamic_as)
+						op = opcode::dynamic_as_;
+					write(op, _owner.type_index(*inst.type_operand));
+					break;
+				}
+				case instruction::inst_typeof:
+					load(*args[0]);
+					write(opcode::typeof_);
 					break;
 				case instruction::inst_enter_catch:
 					jump(opcode::enter_catch_, *args[0]);

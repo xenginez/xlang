@@ -1577,3 +1577,54 @@ expect_command(1 "" "uint64 arithmetic overflow" "${X}" run float_unsigned_range
 
 file(WRITE "${work}/float_exponent.x" "func main() { var n = 1e+; }")
 expect_command(1 "" "expected digits in floating-point exponent" "${XC}" float_exponent.x)
+
+file(WRITE "${work}/dynamic_objects.x" [=[
+using Pair = (int32, bool);
+using Callback = func(int32) -> int32;
+namespace model {
+	interface Readable { func read() -> int32; }
+	class Base {}
+	class Item : Base, Readable { public func read() -> int32 { return 40; } }
+}
+class Holder { public var data: object; }
+enum Mode { Ready = 2 }
+var data: object = Mode.Ready;
+func echo(x: object) -> object { return x; }
+func choose(n: object) -> int32 { return 0; }
+func choose(n: int32) -> int32 { return n; }
+
+func main() -> int32 {
+	var h = Holder();
+	if (typeof(h.data) != "null" || h.data is object || typeof(null) != "null") { return 0; }
+	var item: model.Base = model.Item();
+	h.data = echo(item);
+	if (!(h.data is model.Readable) || typeof(h.data) != "model.Item") { return 0; }
+	var reader = h.data as model.Readable;
+	var values = new object[](4);
+	values[0] = data;
+	values[1] = (42, true);
+	values[2] = func(n: int32) -> int32 { return n + 1; };
+	values[3] = values;
+	if (!(values[0] is Mode) || values[0] is int32 || typeof(values[0]) != "Mode") { return 0; }
+	if (typeof(values[1]) != "(int32, bool)" || cast<Pair>(values[1]) != (42, true)) { return 0; }
+	if (typeof(values[2]) != "func(int32) -> int32" || cast<Callback>(values[2])(1) != 2) { return 0; }
+	if (!(values[3] is object[]) || typeof(values[3]) != "object[]" || values[3] != values) { return 0; }
+	var v: object = 2;
+	if (v != 2 || v == true || v as model.Readable != null || typeof(cast<uint64>(1)) != "uint64") { return 0; }
+	try { throw v; } catch (thrown: object) {
+		return reader.read() + choose(cast<int32>(thrown));
+	}
+}
+]=])
+expect_command(0 "" "^$" "${XC}" dynamic_objects.x)
+expect_command(42 "" "^$" "${X}" run dynamic_objects.xmod)
+
+file(WRITE "${work}/bad_dynamic_cast.x" "func main() { var x: object = true; var n = cast<int32>(x); }")
+expect_command(0 "" "^$" "${XC}" bad_dynamic_cast.x)
+expect_command(1 "" "object value does not match the requested cast type" "${X}" run bad_dynamic_cast.xmod)
+
+file(WRITE "${work}/bad_dynamic_as.x" "func main() { var x: object = 1; var n = x as int32; }")
+expect_command(1 "" "'as' requires a nullable object, class or interface target" "${XC}" bad_dynamic_as.x)
+
+file(WRITE "${work}/reflect_void.x" "func f() {} func main() { var name = typeof(f()); }")
+expect_command(1 "" "typeof requires a value" "${XC}" reflect_void.x)

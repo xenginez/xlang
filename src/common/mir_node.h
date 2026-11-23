@@ -464,7 +464,8 @@ namespace x
 		// Type conversions
 		std::shared_ptr<mir_instruction> create_conv(std::shared_ptr<mir_operand> value, std::shared_ptr<mir_type> target_type);
 		std::shared_ptr<mir_instruction> create_cast(std::shared_ptr<mir_operand> value,
-			std::shared_ptr<mir_type> target_type, cast_mode mode = cast_mode::checked_);
+			std::shared_ptr<mir_type> target_type, cast_mode mode = cast_mode::checked_, bool dynamic = false);
+		std::shared_ptr<mir_operand> create_typeof(std::shared_ptr<mir_operand> value);
 
 		// Function calls
 		std::shared_ptr<mir_instruction> create_call(mir_function *callee, const std::vector<std::shared_ptr<mir_operand>> &args);

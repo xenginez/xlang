@@ -476,6 +476,9 @@ namespace x
 		floating_binary_,
 		floating_negate_,
 		convert_floating_,
+		dynamic_cast_,
+		dynamic_is_,
+		dynamic_as_,
 	};
 
 	enum class cast_mode
@@ -669,6 +672,10 @@ namespace x
 		inst_cast,
 		inst_type_test,
 		inst_trycast,
+		inst_dynamic_cast,
+		inst_dynamic_is,
+		inst_dynamic_as,
+		inst_typeof,
 
 		inst_newarr,
 		inst_ldelem,

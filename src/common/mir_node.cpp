@@ -904,18 +904,26 @@ std::shared_ptr<x::mir_instruction> x::mir_builder::create_conv(std::shared_ptr<
 }
 
 std::shared_ptr<x::mir_instruction> x::mir_builder::create_cast(std::shared_ptr<x::mir_operand> value,
-	std::shared_ptr<x::mir_type> target_type, x::cast_mode mode)
+	std::shared_ptr<x::mir_type> target_type, x::cast_mode mode, bool dynamic)
 {
-	auto operation = x::mirnode_t::inst_cast;
+	auto operation = dynamic ? mirnode_t::inst_dynamic_cast : mirnode_t::inst_cast;
 	if (mode == x::cast_mode::test_)
-		operation = x::mirnode_t::inst_type_test;
+		operation = dynamic ? mirnode_t::inst_dynamic_is : mirnode_t::inst_type_test;
 	else if (mode == x::cast_mode::nullable_)
-		operation = x::mirnode_t::inst_trycast;
+		operation = dynamic ? mirnode_t::inst_dynamic_as : mirnode_t::inst_trycast;
 	auto inst = std::make_shared<mir_instruction>(operation);
 	inst->operands.push_back(value);
 	inst->type_operand = target_type;
 	create_result(inst, mode == x::cast_mode::test_ ? _function->parent()->type_bool : target_type);
 	return insert_instruction(inst);
+}
+
+std::shared_ptr<x::mir_operand> x::mir_builder::create_typeof(std::shared_ptr<mir_operand> value)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_typeof);
+	inst->operands.push_back(std::move(value));
+	create_result(inst, _function->parent()->type_string);
+	return insert_instruction(inst)->result;
 }
 
 // Function calls
