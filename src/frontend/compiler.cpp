@@ -4,6 +4,7 @@
 
 #include "ast_node.h"
 #include "backend/code_generation.h"
+#include "backend/escape_analysis.h"
 #include "build_fingerprint.h"
 #include "common/bytecode.h"
 #include "common/module_file.h"
@@ -77,6 +78,7 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 	{
 		const auto hir = generate_hir(sources, options.library, options.entry, directory);
 		const auto mir = generate_mir(*hir);
+		eliminate_nonescaping_aggregates(*mir);
 		result.bytecode = generate_bytecode(*mir);
 		if (options.previous_output)
 			result.bytecode._custom.entries.push_back({std::string(fingerprint_section), std::move(key)});

@@ -28,6 +28,7 @@ add_library(xlang_compiler STATIC
 	../frontend/type_checker.cpp
 	../frontend/type_resolution.cpp
 	../backend/code_generation.cpp
+	../backend/escape_analysis.cpp
 )
 target_include_directories(xlang_compiler PRIVATE ../common ../frontend "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(xlang_compiler PUBLIC xlang_module)

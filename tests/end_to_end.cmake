@@ -1305,6 +1305,22 @@ file(WRITE "${work}/struct_const.x" "struct Item { const key: int32; } func main
 expect_command(1 "" "assignment target must be a mutable" "${XC}" struct_const.x)
 file(WRITE "${work}/struct_nominal.x" "struct A { x: int32; } struct B { x: int32; } func main() { var n: A = B(42); }")
 expect_command(1 "" "expected A, got B" "${XC}" struct_nominal.x)
+file(WRITE "${work}/escape_analysis.x" [=[
+struct Pair { first: int32; second: int32; }
+var calls = 0;
+func remember(n: int32) -> int32 { calls = calls * 10 + n; return n; }
+func local_field() -> int32 {
+	var pair = Pair(remember(4), remember(2));
+	return pair.first * 10 + pair.second;
+}
+func main() -> int32 {
+	var value = local_field();
+	if (calls != 42) { return 0; }
+	return value;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" escape_analysis.x)
+expect_command(42 "" "^$" "${X}" run escape_analysis.xmod)
 
 file(WRITE "${work}/dependencies/global_state.x" [=[
 import "std.io" as io;

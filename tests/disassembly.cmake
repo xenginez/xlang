@@ -59,3 +59,28 @@ endif()
 run(1 "function index is out of range" "${XD}" disasm app.xmod --function 99999)
 file(WRITE "${work}/broken.xmod" "invalid")
 run(1 "invalid or truncated xlang module" "${XD}" disasm broken.xmod)
+
+file(WRITE "${work}/aggregates.x" [=[
+struct Point { x: int32; y: int32; }
+func direct(n: int32) -> int32 { return Point(n, 0).x; }
+func local(n: int32) -> int32 { var p = Point(n, 0); return p.x + p.y; }
+func returned(n: int32) -> Point { return Point(n, 0); }
+func reassigned(n: int32) -> int32 { var p = Point(1, 0); p = Point(n, 0); return p.x; }
+func main() -> int32 { return direct(42) + local(0) + returned(0).x + reassigned(0); }
+]=])
+run(0 "^$" "${XC}" aggregates.x)
+run(0 "^$" "${XD}" disasm aggregates.xmod)
+set(module_dump "${output}")
+foreach(fn IN ITEMS direct local returned reassigned)
+	if(NOT module_dump MATCHES "fn #([0-9]+) \"${fn}\"")
+		message(FATAL_ERROR "Missing function ${fn}: ${module_dump}")
+	endif()
+	run(0 "^$" "${XD}" disasm aggregates.xmod --function "${CMAKE_MATCH_1}")
+	if(fn STREQUAL "direct" OR fn STREQUAL "local")
+		if(output MATCHES "newtuple|ldtuple")
+			message(FATAL_ERROR "Non-escaping aggregate remained in ${fn}: ${output}")
+		endif()
+	elseif(NOT output MATCHES "newtuple")
+		message(FATAL_ERROR "Missing aggregate in ${fn}: ${output}")
+	endif()
+endforeach()
