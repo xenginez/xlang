@@ -12,6 +12,7 @@ namespace x
 	enum class standard_function : std::uint32_t
 	{
 		print, println, read_line, to_bytes, from_bytes, sqrt, pow, floor, ceil, round, exp, log,
+		regex_matches, regex_search, regex_replace,
 	};
 
 	struct standard_signature
@@ -43,6 +44,9 @@ namespace x
 		{"round", standard_type::float64_, {standard_type::float64_}},
 		{"exp", standard_type::float64_, {standard_type::float64_}},
 		{"log", standard_type::float64_, {standard_type::float64_}},
+		{"regexMatches", standard_type::bool_, {standard_type::string_, standard_type::string_}},
+		{"regexSearch", standard_type::int32_, {standard_type::string_, standard_type::string_}},
+		{"regexReplace", standard_type::string_, {standard_type::string_, standard_type::string_, standard_type::string_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

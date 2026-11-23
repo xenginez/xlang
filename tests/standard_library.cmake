@@ -16,7 +16,7 @@ function(expect_command expected output_pattern error_pattern)
 	endif()
 endfunction()
 
-foreach(module IN ITEMS io numeric encoding fmt container json)
+foreach(module IN ITEMS io numeric encoding fmt container json regex)
 	expect_command(0 "^$" "^$" "${XC}" --library "${LIB}/${module}.x" -o "compiled/${module}.xmod")
 endforeach()
 
@@ -81,3 +81,18 @@ func main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" collections.x)
 expect_command(42 "^$" "^$" "${X}" run collections.xmod)
+
+file(WRITE "${work}/patterns.x" [=[
+import "std.regex" as regex;
+func main() -> int32 {
+	if (!regex.matches("^(猫|😀)+[a-z]?[0-9]+$", "猫😀b42")) { return 1; }
+	if (!regex.matches("\\w+\\s+\\d+", "value 42") || regex.matches("a+", "ba")) { return 2; }
+	if (regex.search("😀", "猫😀") != 3 || regex.search("z", "a") != -1) { return 3; }
+	if (regex.replaceAll("a*", "猫a😀", ".") != ".猫..😀.") { return 4; }
+	if (regex.replaceAll("(x|xy)", "xyx", "$") != "$$") { return 5; }
+	try { regex.matches("[z-a]", "x"); return 6; } catch (error: string) {}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" patterns.x)
+expect_command(42 "^$" "^$" "${X}" run patterns.xmod)

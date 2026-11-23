@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "common/module.h"
+#include "standard_regex.h"
 
 namespace
 {
@@ -66,6 +67,9 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::round: return std::round(number(0));
 	case fn::exp: return finite(std::exp(number(0)));
 	case fn::log: return finite(std::log(number(0)));
+	case fn::regex_matches: return regex_matches(text(0), text(1));
+	case fn::regex_search: return regex_search(text(0), text(1));
+	case fn::regex_replace: return regex_replace(text(0), text(1), text(2));
 	}
 	throw std::logic_error("unknown standard library function");
 }
