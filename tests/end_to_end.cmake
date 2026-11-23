@@ -1973,3 +1973,34 @@ expect_command(1 "" "uncaught task exception: unobserved" "${X}" run unobserved_
 
 file(WRITE "${work}/await_non_task.x" "func main() { await 42; }")
 expect_command(1 "" "'await' requires a task" "${XC}" await_non_task.x)
+
+file(WRITE "${work}/async_timers.x" [=[
+import "std.async" as tasks;
+import "std.io" as io;
+var ran = false;
+
+func async work() { ran = true; }
+func async tail() {
+	await tasks.sleep(0);
+	io.println("timer finished");
+}
+func main() -> int32 {
+	var later: task<void> = tasks.sleep(15);
+	var immediate = tasks.sleep(0);
+	work();
+	await later;
+	await immediate;
+	if (!ran) { return 0; }
+	tail();
+	return 42;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" async_timers.x)
+expect_command(42 "timer finished\n" "^$" "${X}" run async_timers.xmod)
+
+file(WRITE "${work}/negative_timer.x" [=[
+import "std.async" as tasks;
+func main() { await tasks.sleep(-1); }
+]=])
+expect_command(0 "" "^$" "${XC}" negative_timer.x)
+expect_command(1 "" "sleep duration cannot be negative" "${X}" run negative_timer.xmod)

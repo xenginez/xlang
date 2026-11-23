@@ -90,8 +90,8 @@ namespace
 						throw std::runtime_error("duplicate import alias '" + import->alias + "'");
 					if (import->import_type != import_t::source_ || !import->version.empty()
 						|| import->arch != arch_t::none || import->platform != platform_t::none)
-						throw std::runtime_error("only local .x sources and std.io can be imported");
-					if (import->source == "std.io")
+						throw std::runtime_error("only local .x sources and built-in modules can be imported");
+					if (import->source == "std.io" || import->source == "std.async")
 						continue;
 					if (import->source.find('\0') != std::string::npos)
 						throw std::runtime_error("import paths cannot contain NUL bytes");

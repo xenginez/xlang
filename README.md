@@ -64,6 +64,8 @@ VM 在分配时触发两代标记清除。对象、数组、元组、闭包及�
 
 模块级函数可用 `func async work() -> int32 { ... }` 声明。调用会将任务排入队列并返回 `task<int32>`，`await work()` 等待结果并重新抛出任务中的异常。同步函数也可以等待任务，`main` 可声明为异步函数。VM 按队列顺序协作调度，`yield;` 主动让出执行权。主函数返回后会继续执行已排入队列的任务，等待环和无人处理的任务异常会报运行时错误。
 
+`import "std.async" as tasks;` 提供 `tasks.sleep(milliseconds)`。它返回 `task<void>`，可同时启动多个计时器。任务等待计时器时，调度器继续运行其他就绪任务。
+
 `class Derived : Base` 使用单继承并可赋给基类变量。`protected` 成员可在本类和派生类内访问。`func virtual` 声明虚方法，`func override` 必须匹配基类签名。执行时按对象的实际类型选择实现，`base.method()` 显式调用基类实现。`final class` 禁止继承，`func final override` 禁止再次重写。
 
 构造器先执行基类构造器，再初始化本类字段并执行构造器主体。基类需要参数时，将 `super(...)` 或 `base(...)` 写为第一条语句。可访问的无参基类构造器可省略调用。

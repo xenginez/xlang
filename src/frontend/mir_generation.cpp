@@ -710,7 +710,8 @@ namespace
 				const auto &native = static_cast<const hir_identifier_expr &>(*call.callee);
 				if (native.fullname == array_length_name)
 					return _builder.create_arrlen(arguments.front())->result;
-				return _builder.create_callnative(native.fullname, arguments, _target.parent()->type_void)->result;
+				return _builder.create_callnative(native.fullname, arguments,
+					_target.parent()->find_type(node.result_type->fullname))->result;
 			}
 			default:
 				throw std::logic_error("unsupported HIR expression in MIR generation");

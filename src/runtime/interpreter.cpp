@@ -3,13 +3,16 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <deque>
 #include <limits>
+#include <map>
 #include <optional>
 #include <ostream>
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -333,6 +336,7 @@ namespace
 		case opcode::ld_dynamic_field_: case opcode::st_dynamic_field_:
 		case opcode::newtuple_: case opcode::ldtuple_:
 		case opcode::call_indirect_:
+		case opcode::sleep_task_:
 		case opcode::wide_integer_binary_: case opcode::wide_integer_unary_: case opcode::convert_integer_:
 		case opcode::floating_binary_: case opcode::convert_floating_:
 		case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::exception_matches_:
@@ -545,6 +549,10 @@ namespace
 				if (arg >= mod._function.entries.size())
 					invalid("invalid task function");
 				task_result(mod, extra);
+				break;
+			case opcode::sleep_task_:
+				if (task_result(mod, arg).base != basetype_t::void_)
+					invalid("timer requires a void task type");
 				break;
 			case opcode::call_indirect_:
 				function_signature(mod, arg);
@@ -842,8 +850,14 @@ namespace
 			{
 				if (!_active)
 				{
+					wake_timers();
 					if (_ready_tasks.empty())
-						return finish_run();
+					{
+						if (_timers.empty())
+							return finish_run();
+						std::this_thread::sleep_until(_timers.begin()->first);
+						continue;
+					}
 					_active = _ready_tasks.front();
 					_ready_tasks.pop_front();
 					if (auto *awaited = std::exchange(_active->awaiting, nullptr))
@@ -1041,6 +1055,7 @@ namespace
 				case opcode::newtuple_: allocate_tuple(arg); break;
 				case opcode::newclosure_: allocate_closure(arg, extra); break;
 				case opcode::spawn_task_: spawn_task(arg, extra); break;
+				case opcode::sleep_task_: sleep_task(arg); break;
 				case opcode::await_task_: await_task(); break;
 				case opcode::yield_task_:
 					_ready_tasks.push_back(_active);
@@ -1582,7 +1597,11 @@ namespace
 
 		void complete_task(std::optional<value> result, task_status status)
 		{
-			auto *task = _active;
+			finish_task(std::exchange(_active, nullptr), std::move(result), status);
+		}
+
+		void finish_task(task_ref task, std::optional<value> result, task_status status)
+		{
 			if (result)
 				_heap.write_barrier(*task, heap_reference(*result));
 			task->result = std::move(result);
@@ -1593,7 +1612,29 @@ namespace
 				_ready_tasks.push_back(waiter);
 			task->waiters.clear();
 			_pending_tasks.erase(task);
-			_active = nullptr;
+		}
+
+		void wake_timers()
+		{
+			const auto now = std::chrono::steady_clock::now();
+			while (!_timers.empty() && _timers.begin()->first <= now)
+			{
+				auto *task = _timers.begin()->second;
+				_timers.erase(_timers.begin());
+				finish_task(task, std::nullopt, task_status::finished);
+			}
+		}
+
+		void sleep_task(std::uint32_t type_index)
+		{
+			const auto milliseconds = pop_as<std::int32_t>();
+			if (milliseconds < 0)
+				invalid("sleep duration cannot be negative");
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			_pending_tasks.insert(task);
+			_timers.emplace(std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds), task);
+			push(task);
 		}
 
 		void deliver_task(const task_storage &task)
@@ -1981,6 +2022,7 @@ namespace
 		std::set<task_ref> _pending_tasks;
 		std::set<task_ref> _failed_tasks;
 		std::deque<task_ref> _ready_tasks;
+		std::multimap<std::chrono::steady_clock::time_point, task_ref> _timers;
 		std::size_t _slot_count = 0;
 	};
 }

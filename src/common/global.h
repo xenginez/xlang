@@ -485,6 +485,7 @@ namespace x
 		spawn_task_,
 		await_task_,
 		yield_task_,
+		sleep_task_,
 	};
 
 	enum class cast_mode
