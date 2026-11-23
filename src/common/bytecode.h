@@ -51,4 +51,5 @@ namespace x
 	inline constexpr std::string_view typeof_name = "typeof";
 	inline constexpr std::string_view sleep_name = "std.async.sleep";
 	inline constexpr std::string_view read_text_name = "std.async.readText";
+	inline constexpr std::string_view write_text_name = "std.async.writeText";
 }

@@ -54,7 +54,8 @@ import "std.async" as tasks;
 var next = core.next();
 public func async read() -> int32 {
 	yield;
-	if ((await tasks.readText("linked-input.txt")) == "linked module") { return next; }
+	await tasks.writeText("linked-output.txt", await tasks.readText("linked-input.txt"));
+	if ((await tasks.readText("linked-output.txt")) == "linked module") { return next; }
 	return 0;
 }
 ]=])

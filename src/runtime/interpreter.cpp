@@ -19,7 +19,7 @@
 #include "common/bytecode.h"
 #include "common/module_file.h"
 #include "common/numeric.h"
-#include "async_file_reader.h"
+#include "async_file_io.h"
 #include "foreign.h"
 #include "gc.h"
 #include "jit_compiler.h"
@@ -505,6 +505,10 @@ namespace
 				if (task_result(mod, arg) != value_type{basetype_t::string_})
 					invalid("async file read requires a string task type");
 				break;
+			case opcode::write_text_task_:
+				if (task_result(mod, arg) != value_type{})
+					invalid("async file write requires a void task type");
+				break;
 			case opcode::call_indirect_:
 				function_signature(mod, arg);
 				break;
@@ -816,13 +820,13 @@ namespace
 				if (!_active)
 				{
 					wake_timers();
-					complete_file_reads();
+					complete_file_tasks();
 					if (_ready_tasks.empty())
 					{
-						if (_timers.empty() && _file_reads.empty())
+						if (_timers.empty() && _file_tasks.empty())
 							return finish_run();
-						if (!_file_reads.empty())
-							_file_reader->wait(_timers.empty() ? std::nullopt : std::optional(_timers.begin()->first));
+						if (!_file_tasks.empty())
+							_file_io->wait(_timers.empty() ? std::nullopt : std::optional(_timers.begin()->first));
 						else
 							std::this_thread::sleep_until(_timers.begin()->first);
 						continue;
@@ -1025,7 +1029,9 @@ namespace
 				case opcode::newclosure_: allocate_closure(arg, extra); break;
 				case opcode::spawn_task_: spawn_task(arg, extra); break;
 				case opcode::sleep_task_: sleep_task(arg); break;
-				case opcode::read_text_task_: read_text_task(arg); break;
+				case opcode::read_text_task_: case opcode::write_text_task_:
+					submit_file_task(arg, op == opcode::write_text_task_);
+					break;
 				case opcode::await_task_: await_task(); break;
 				case opcode::yield_task_:
 					_ready_tasks.push_back(_active);
@@ -1661,32 +1667,40 @@ namespace
 			push(task);
 		}
 
-		void read_text_task(std::uint32_t type_index)
+		void submit_file_task(std::uint32_t type_index, bool write)
 		{
-			constexpr std::size_t max_pending_reads = 32;
-			if (_file_reads.size() >= max_pending_reads)
-				invalid("too many pending async file reads");
+			constexpr std::size_t max_pending_tasks = 32;
+			if (_file_tasks.size() >= max_pending_tasks)
+				invalid("too many pending async file operations");
+			std::optional<std::string> contents;
+			if (write)
+				contents.emplace(pop_as<string_value>().text);
 			auto path = std::string(pop_as<string_value>().text);
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
-			if (!_file_reader)
-				_file_reader = std::make_unique<async_file_reader>();
+			if (!_file_io)
+				_file_io = std::make_unique<async_file_io>();
 			_pending_tasks.insert(task);
-			_file_reads.emplace(_file_reader->submit(std::move(path)), task);
+			_file_tasks.emplace(_file_io->submit(std::move(path), std::move(contents)), task);
 			push(task);
 		}
 
-		void complete_file_reads()
+		void complete_file_tasks()
 		{
-			if (_file_reads.empty())
+			if (_file_tasks.empty())
 				return;
-			for (const auto &result : _file_reader->take_completed())
+			for (const auto &result : _file_io->take_completed())
 			{
-				const auto task = _file_reads.find(result.id);
-				auto *storage = allocate_string(result.text, {});
-				finish_task(task->second, string_value{storage->text, storage},
+				const auto task = _file_tasks.find(result.id);
+				std::optional<value> payload;
+				if (result.text)
+				{
+					auto *storage = allocate_string(*result.text, {});
+					payload = string_value{storage->text, storage};
+				}
+				finish_task(task->second, std::move(payload),
 					result.failed ? task_status::failed : task_status::finished);
-				_file_reads.erase(task);
+				_file_tasks.erase(task);
 			}
 		}
 
@@ -2200,8 +2214,8 @@ namespace
 		std::set<task_ref> _failed_tasks;
 		std::deque<task_ref> _ready_tasks;
 		std::multimap<std::chrono::steady_clock::time_point, task_ref> _timers;
-		std::unique_ptr<async_file_reader> _file_reader;
-		std::map<std::uint64_t, task_ref> _file_reads;
+		std::unique_ptr<async_file_io> _file_io;
+		std::map<std::uint64_t, task_ref> _file_tasks;
 		std::size_t _slot_count = 0;
 	};
 }

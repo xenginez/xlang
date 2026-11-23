@@ -44,7 +44,7 @@ x::decoded_instruction x::decode_instruction(const std::vector<std::byte> &code,
 	case opcode::ld_dynamic_field_: case opcode::st_dynamic_field_:
 	case opcode::newtuple_: case opcode::ldtuple_:
 	case opcode::call_indirect_:
-	case opcode::sleep_task_: case opcode::read_text_task_:
+	case opcode::sleep_task_: case opcode::read_text_task_: case opcode::write_text_task_:
 	case opcode::wide_integer_binary_: case opcode::wide_integer_unary_: case opcode::convert_integer_:
 	case opcode::floating_binary_: case opcode::convert_floating_:
 	case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::exception_matches_:

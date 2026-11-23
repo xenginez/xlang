@@ -11,19 +11,19 @@
 
 namespace x
 {
-	class async_file_reader
+	class async_file_io
 	{
 	public:
 		struct completion
 		{
 			std::uint64_t id;
-			std::string text;
+			std::optional<std::string> text;
 			bool failed = false;
 		};
 
-		async_file_reader();
-		~async_file_reader();
-		std::uint64_t submit(std::string path);
+		async_file_io();
+		~async_file_io();
+		std::uint64_t submit(std::string path, std::optional<std::string> contents);
 		std::deque<completion> take_completed();
 		void wait(std::optional<std::chrono::steady_clock::time_point> deadline);
 
@@ -32,6 +32,7 @@ namespace x
 		{
 			std::uint64_t id;
 			std::string path;
+			std::optional<std::string> contents;
 		};
 		void work();
 

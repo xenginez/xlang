@@ -2876,18 +2876,22 @@ namespace
 				_async_aliases[_source_index].contains(name.substr(0, dot)))
 			{
 				const auto symbol = std::string_view(name).substr(dot + 1);
-				if (symbol == "sleep" || symbol == "readText")
+				if (symbol == "sleep" || symbol == "readText" || symbol == "writeText")
 				{
 					const bool is_timer = symbol == "sleep";
+					const bool is_write = symbol == "writeText";
 					const auto &parameter = is_timer ? _module->type_int32 : _module->type_string;
-					check_argument_count(input, name, input.arguments.size(), 1);
-					auto argument = expression(*input.arguments.front(), parameter);
-					require_type(*input.arguments.front(), argument->result_type, parameter);
+					check_argument_count(input, name, input.arguments.size(), is_write ? 2 : 1);
+					for (const auto &source : input.arguments)
+					{
+						auto argument = expression(*source, parameter);
+						require_type(*source, argument->result_type, parameter);
+						node->arguments.push_back(std::move(argument));
+					}
 					auto callee = at<hir_identifier_expr>(*input.callee);
-					callee->fullname = is_timer ? sleep_name : read_text_name;
+					callee->fullname = is_timer ? sleep_name : is_write ? write_text_name : read_text_name;
 					node->callee = std::move(callee);
-					node->result_type = task_type_for(is_timer ? _module->type_void : _module->type_string);
-					node->arguments.push_back(std::move(argument));
+					node->result_type = task_type_for(is_timer || is_write ? _module->type_void : _module->type_string);
 					return node;
 				}
 			}

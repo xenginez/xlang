@@ -61,15 +61,20 @@ std::vector<std::byte> x::read_file(const std::filesystem::path &path)
 	return bytes;
 }
 
-void x::write_module_file(const std::filesystem::path &path, const module &mod)
+void x::write_file_atomically(const std::filesystem::path &path, std::span<const std::byte> bytes)
 {
-	const auto bytes = module::save_to_memory(mod);
 	const temporary_output temporary(path.parent_path());
 	const auto file = temporary.file();
 	std::ofstream output(file, std::ios::binary | std::ios::trunc);
-	output.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+	if (!bytes.empty())
+		output.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 	output.close();
 	if (!output)
-		throw std::runtime_error("cannot write output module");
+		throw std::runtime_error("cannot write output file");
 	std::filesystem::rename(file, path);
+}
+
+void x::write_module_file(const std::filesystem::path &path, const module &mod)
+{
+	write_file_atomically(path, module::save_to_memory(mod));
 }

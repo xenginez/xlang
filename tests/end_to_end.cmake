@@ -2051,3 +2051,40 @@ func main() { tasks.readText("async_missing_file.txt"); }
 ]=])
 expect_command(0 "" "^$" "${XC}" unobserved_read.x)
 expect_command(1 "" "uncaught task exception: async read failed" "${X}" run unobserved_read.xmod)
+
+file(MAKE_DIRECTORY "${work}/async_write_directory")
+file(WRITE "${work}/async_write.txt" "old contents")
+file(WRITE "${work}/async_tail.txt" "old contents")
+file(WRITE "${work}/async_write.x" [=[
+import "std.async" as tasks;
+var scheduled = false;
+func async mark() { scheduled = true; }
+func main() -> int32 {
+	var writing: task<void> = tasks.writeText("async_write.txt", "first\nline");
+	var reading = tasks.readText("async_write.txt");
+	mark();
+	await writing;
+	if (!scheduled || (await reading) != "first\nline") { return 0; }
+	await tasks.writeText("async_write.txt", "");
+	if ((await tasks.readText("async_write.txt")) != "") { return 0; }
+	try {
+		await tasks.writeText("async_write_directory", "invalid");
+	} catch (error: string) {
+		if (error != "async write failed: expected a regular file destination") { return 0; }
+		tasks.writeText("async_tail.txt", "after main");
+		return 42;
+	}
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" async_write.x)
+expect_command(42 "" "^$" "${X}" run async_write.xmod)
+file(READ "${work}/async_tail.txt" completed_text)
+if(NOT completed_text STREQUAL "after main" OR NOT IS_DIRECTORY "${work}/async_write_directory")
+	message(FATAL_ERROR "Async file tasks failed to preserve the completed write or the existing directory")
+endif()
+file(WRITE "${work}/bad_write.x" [=[
+import "std.async" as tasks;
+func main() { tasks.writeText("async_tail.txt", 42); }
+]=])
+expect_command(1 "" "expected string, got int32" "${XC}" --check bad_write.x)
