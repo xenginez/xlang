@@ -82,7 +82,7 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `func(int32) -> int32` 是函数值的类型。可将模块函数赋给变量、作为参数传递或返回，重载函数需要明确签名。`func([offset], n: int32) -> int32 { return offset + n; }` 创建闭包。捕获列表中的局部变量和参数在创建时按值捕获，闭包内的捕获绑定只读。捕获的数组和对象仍共享原引用。
 
-`template<T> func identity(value: T) -> T { return value; }` 声明泛型函数。用 `identity<int32>(42)` 显式提供类型实参，其中 `<` 紧跟函数名。编译器为每组使用到的具体类型生成并复用一份实现。`public template<T> func` 可通过导入调用。
+`template<T> func identity(value: T) -> T { return value; }` 声明泛型函数。可用 `identity(42)` 推断类型，也可用 `identity<int32>(42)` 显式指定，其中 `<` 紧跟函数名。可从实参的数组、元组、函数签名及泛型类型中推断，仍缺少的类型可由调用结果的上下文补齐。同名普通函数有匹配项时优先使用普通函数。编译器为每组使用到的具体类型生成并复用一份实现。`public template<T> func` 可通过导入调用。
 
 `template<T> class Box { public var value: T; }` 和 `template<T> interface Reader { func read() -> T; }` 声明泛型类和接口。类也可用 `template Box<T> { ... }` 写法。使用 `Box<int32>` 指定类型，构造可写成 `new Box<int32>()` 或 `Box<int32>()`。不同类型实参生成不同的类型，泛型类可继承或实现带具体类型实参的基类和接口。
 

@@ -112,6 +112,12 @@ namespace
 			mutable std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> instances;
 		};
 
+		struct type_specialization
+		{
+			const type_template *definition;
+			std::vector<std::shared_ptr<hir_type>> arguments;
+		};
+
 		class type_environment
 		{
 		public:
@@ -627,6 +633,7 @@ namespace
 				fail(site, std::format("type template '{}' expects {} type argument(s)", name, generic->parameters.size()));
 
 			std::vector<const hir_type *> key;
+			std::vector<std::shared_ptr<hir_type>> actual_types;
 			type_bindings bindings;
 			const auto *object = dynamic_cast<const class_declaration *>(generic->source.get());
 			const auto *contract = dynamic_cast<const interface_declaration *>(generic->source.get());
@@ -641,6 +648,7 @@ namespace
 					display += argument->name;
 				}
 				key.push_back(argument.get());
+				actual_types.push_back(argument);
 				bindings.emplace(generic->parameters[i], std::move(argument));
 			}
 			if (const auto existing = generic->instances.find(key); existing != generic->instances.end())
@@ -657,6 +665,7 @@ namespace
 				result = object ? declare_class_type(*object, generic->scope, display, identity)
 					: declare_interface_type(*contract, generic->scope, display, identity);
 				generic->instances.emplace(std::move(key), result);
+				_type_specializations.emplace(result.get(), type_specialization{generic, std::move(actual_types)});
 			}
 			if (_layouts_ready && !_building_layouts)
 				complete_type_layouts();
@@ -2181,6 +2190,23 @@ namespace
 			return node;
 		}
 
+		hir_function *instantiate_function(const ast_node &site, const function_template &generic, type_bindings bindings)
+		{
+			std::vector<const hir_type *> key;
+			for (const auto &parameter : generic.parameters)
+				key.push_back(bindings.at(parameter).get());
+			if (const auto existing = generic.instances.find(key); existing != generic.instances.end())
+				return existing->second;
+			if (_specialization_count >= 4096)
+				fail(site, "template specialization limit exceeded");
+
+			const auto instance_name = std::format("{}{}<{}>", generic.scope, generic.source->name, ++_specialization_count);
+			const type_environment context(*this, generic.source_index, generic.scope, std::move(bindings));
+			auto *function = declare_function(*generic.source->function, generic.scope, instance_name).get();
+			generic.instances.emplace(std::move(key), function);
+			return function;
+		}
+
 		hir_function *specialize_function(const call_expression &input, const std::string &name)
 		{
 			const auto [generic, imported] = find_name(name, _function_templates);
@@ -2192,26 +2218,106 @@ namespace
 				fail(input, std::format("function template '{}' expects {} type argument(s)", name, generic->parameters.size()));
 
 			type_bindings bindings;
-			std::vector<const hir_type *> key;
 			for (std::size_t i = 0; i < input.type_arguments.size(); ++i)
-			{
-				auto argument = type(*input.type_arguments[i], false);
-				key.push_back(argument.get());
-				bindings.emplace(generic->parameters[i], std::move(argument));
-			}
-			if (const auto existing = generic->instances.find(key); existing != generic->instances.end())
-				return existing->second;
-			if (_specialization_count >= 4096)
-				fail(input, "template specialization limit exceeded");
-
-			const auto instance_name = std::format("{}{}<{}>", generic->scope, generic->source->name, ++_specialization_count);
-			const type_environment context(*this, generic->source_index, generic->scope, std::move(bindings));
-			auto *function = declare_function(*generic->source->function, generic->scope, instance_name).get();
-			generic->instances.emplace(std::move(key), function);
-			return function;
+				bindings.emplace(generic->parameters[i], type(*input.type_arguments[i], false));
+			return instantiate_function(input, *generic, std::move(bindings));
 		}
 
-		std::shared_ptr<hir_expression> lower_call(const call_expression &input)
+		void infer_type_arguments(const type_node &pattern, const std::shared_ptr<hir_type> &actual,
+			type_bindings &bindings, std::string &conflict)
+		{
+			if (!actual || actual->is_void() || !conflict.empty())
+				return;
+			if (const auto *name = dynamic_cast<const identifier_type *>(&pattern))
+			{
+				if (const auto entry = bindings.find(name->name); entry != bindings.end())
+				{
+					if (!entry->second)
+						entry->second = actual;
+					else if (entry->second != actual)
+						conflict = name->name;
+				}
+				return;
+			}
+			if (const auto *array = dynamic_cast<const array_type *>(&pattern))
+			{
+				if (actual->kind == type_kind_t::array_)
+					infer_type_arguments(*array->element_type, actual->element_type, bindings, conflict);
+				return;
+			}
+			if (const auto *tuple = dynamic_cast<const tuple_type *>(&pattern))
+			{
+				if (actual->kind == type_kind_t::tuple_ && tuple->element_types.size() == actual->element_types.size())
+					for (std::size_t i = 0; i < tuple->element_types.size(); ++i)
+						infer_type_arguments(*tuple->element_types[i], actual->element_types[i], bindings, conflict);
+				return;
+			}
+			if (const auto *function = dynamic_cast<const function_type *>(&pattern))
+			{
+				if (actual->kind == type_kind_t::function_ && function->parameter_types.size() == actual->param_types.size())
+				{
+					for (std::size_t i = 0; i < function->parameter_types.size(); ++i)
+						infer_type_arguments(*function->parameter_types[i], actual->param_types[i], bindings, conflict);
+					infer_type_arguments(*function->return_type, actual->return_type, bindings, conflict);
+				}
+				return;
+			}
+			std::string name;
+			if (const auto *applied = template_application(pattern, name))
+			{
+				const auto *generic = find_name(name, _type_templates).first;
+				const auto infer_nominal = [&](const std::shared_ptr<hir_type> &candidate) {
+					const auto specialization = _type_specializations.find(candidate.get());
+					if (specialization == _type_specializations.end() || specialization->second.definition != generic)
+						return;
+					const auto &arguments = specialization->second.arguments;
+					if (arguments.size() == applied->type_arguments.size())
+						for (std::size_t i = 0; i < arguments.size(); ++i)
+							infer_type_arguments(*applied->type_arguments[i], arguments[i], bindings, conflict);
+				};
+				for (auto candidate = actual; candidate; candidate = candidate->base_class)
+					infer_nominal(candidate);
+				for (const auto &contract : actual->interfaces)
+					infer_nominal(contract);
+			}
+		}
+
+		hir_function *infer_function(const call_expression &input, const std::string &name,
+			const function_template &generic, std::span<const std::shared_ptr<hir_expression>> arguments,
+			const std::shared_ptr<hir_type> &expected)
+		{
+			const auto &source = *generic.source->function;
+			check_argument_count(input, name, input.arguments.size(), source.parameters.size());
+			type_bindings types;
+			for (const auto &name : generic.parameters)
+				types.emplace(name, nullptr);
+			std::string conflict;
+			{
+				const type_environment context(*this, generic.source_index, generic.scope, {});
+				for (std::size_t i = 0; i < arguments.size(); ++i)
+					if (arguments[i])
+						infer_type_arguments(*source.parameters[i]->type, arguments[i]->result_type, types, conflict);
+				if (conflict.empty() && expected &&
+					std::any_of(types.begin(), types.end(), [](const auto &entry) { return !entry.second; }))
+				{
+					auto from_result = types;
+					for (auto &[name, binding] : from_result)
+						binding.reset();
+					infer_type_arguments(*source.return_type, expected, from_result, conflict);
+					for (auto &[name, binding] : types)
+						if (!binding)
+							binding = from_result.at(name);
+				}
+			}
+			if (!conflict.empty())
+				fail(input, std::format("conflicting deductions for template parameter '{}' in '{}'", conflict, name));
+			for (const auto &[parameter, argument] : types)
+				if (!argument)
+					fail(input, std::format("cannot infer type argument '{}' for '{}'", parameter, name));
+			return instantiate_function(input, generic, std::move(types));
+		}
+
+		std::shared_ptr<hir_expression> lower_call(const call_expression &input, const std::shared_ptr<hir_type> &expected)
 		{
 			const auto name = qualified_name(*input.callee);
 			auto node = at<hir_call_expr>(input);
@@ -2235,9 +2341,34 @@ namespace
 			const auto *member = dynamic_cast<const member_expression *>(input.callee.get());
 			if (!name.empty())
 			{
-				if (const auto functions = find_functions(input, name); !functions.empty())
+				const auto functions = find_functions(input, name);
+				const auto [generic, imported] = find_name(name, _function_templates);
+				if (!functions.empty() && (!generic || (imported && generic->source->access_modifier != access_modifier_t::public_)))
 				{
 					set_call_target(*node, resolve_overload(input, name, functions, input.arguments));
+					return node;
+				}
+				if (generic)
+				{
+					if (imported && generic->source->access_modifier != access_modifier_t::public_)
+						fail(input, std::format("function template '{}' is private to its source module", name));
+					std::vector<std::shared_ptr<hir_expression>> arguments(input.arguments.size());
+					for (std::size_t i = 0; i < input.arguments.size(); ++i)
+					{
+						try { arguments[i] = expression(*input.arguments[i]); }
+						catch (const diagnostic_error &) {}
+					}
+					if (!functions.empty())
+					{
+						auto selected = resolve_overload(input, name, functions, input.arguments, arguments, true);
+						if (selected.function)
+						{
+							set_call_target(*node, std::move(selected));
+							return node;
+						}
+					}
+					auto *target = infer_function(input, name, *generic, arguments, expected);
+					set_call_target(*node, resolve_overload(input, name, {target}, input.arguments));
 					return node;
 				}
 				if (auto value = global_reference(*input.callee, name))
@@ -2575,7 +2706,7 @@ namespace
 				return node;
 			}
 			case astnode_t::call_expression:
-				return lower_call(static_cast<const call_expression &>(source));
+				return lower_call(static_cast<const call_expression &>(source), expected);
 			default:
 				fail(source, "unsupported expression");
 			}
@@ -2698,6 +2829,7 @@ namespace
 		std::vector<std::map<std::string, named_type>> _named_types;
 		std::vector<std::map<std::string, function_template>> _function_templates;
 		std::vector<std::map<std::string, type_template>> _type_templates;
+		std::map<const hir_type *, type_specialization> _type_specializations;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _tuple_types;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _function_types;
 		std::map<std::pair<const hir_function *, const closure_expression *>, std::shared_ptr<hir_expression>> _closures;

@@ -1755,3 +1755,43 @@ using Bad = Cycle<int32>;
 func main() {}
 ]=])
 expect_command(1 "" "cyclic interface inheritance" "${XC}" cyclic_generic_interface.x)
+
+file(WRITE "${work}/infer_templates.x" [=[
+import "./dependencies/type_templates.x" as dep;
+import "./dependencies/function_templates.x" as util;
+
+template<T> func read(item: dep.model.Reader<T>) -> T { return item.read(); }
+template<T> func first(items: T[]) -> T { return items[0]; }
+template<T> func apply(callback: func() -> T) -> T { return callback(); }
+template<T, U> func unpack(pair: (T, U)) -> T {
+	var result: T = first(util.shared.repeat(cast<T>(42), 1));
+	var other: U = cast<U>(cast<object>(true));
+	tuple(result, other) = pair;
+	return result;
+}
+template<T> func unbox(value: object) -> T { return cast<T>(value); }
+template<T> func select(n: T) -> int32 { return 1; }
+func select(n: int32) -> int32 { return 2; }
+
+func main() -> int32 {
+	var box = dep.model.Box<int32>(39);
+	var n: int32 = unbox(read(box));
+	var pair = (n, true);
+	var callback = func([pair]) -> int32 { return unpack(pair); };
+	return apply(callback) + select(n) + select(true);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" infer_templates.x)
+expect_command(42 "" "^$" "${X}" run infer_templates.xmod)
+
+file(WRITE "${work}/conflicting_template_inference.x" [=[
+template<T> func choose(a: T, b: T) -> T { return a; }
+func main() { var x = choose(1, true); }
+]=])
+expect_command(1 "" "conflicting deductions for template parameter 'T'" "${XC}" conflicting_template_inference.x)
+
+file(WRITE "${work}/missing_template_inference.x" [=[
+template<T> func count(items: T[]) -> int32 { return len(items); }
+func main() { var x = count([]); }
+]=])
+expect_command(1 "" "cannot infer type argument 'T' for 'count'" "${XC}" missing_template_inference.x)
