@@ -1334,3 +1334,85 @@ operator +(a: int32, b: int32) -> int32 { return a - b; }
 func main() {}
 ]=])
 expect_command(1 "" "a module operator requires a class, interface or enum parameter" "${XC}" operator_scalar_override.x)
+
+file(WRITE "${work}/dependencies/callbacks.x" [=[
+public func adjust(n: int32) -> int32 { return n + 1; }
+public func adjust(n: bool) -> bool { return !n; }
+]=])
+file(WRITE "${work}/closures.x" [=[
+import "./dependencies/callbacks.x" as lib;
+
+using Handler = func(int32) -> int32;
+var const next: Handler = lib.adjust;
+var calls = [0];
+
+class Holder { public var invoke: Handler = next; }
+
+func make(offset: int32) -> Handler {
+	var state = calls;
+	var fn = func([offset, state], n: int32) -> int32 {
+		var nested = func([offset], step: int32) -> int32 { return offset + step; };
+		state[0]++;
+		return nested(n);
+	};
+	offset = 0;
+	return fn;
+}
+
+func apply(cb: func(int32) -> int32, n: int32) -> int32 { return cb(n); }
+
+func main() -> int32 {
+	var hold = Holder();
+	if (hold.invoke(0) != 1 || next(2) != 3) { return 0; }
+	var fn = make(39);
+	hold.invoke = fn;
+	var result = apply(hold.invoke, next(1));
+	var answer = make(result)(calls[0]);
+	if (calls[0] != 2) { return 0; }
+	func() { calls[0]++; }();
+	return answer;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" closures.x)
+expect_command(42 "" "^$" "${X}" run closures.xmod)
+
+file(WRITE "${work}/mutable_capture.x" [=[
+func main() {
+	var n = 1;
+	var f = func([n]) { n++; };
+}
+]=])
+expect_command(1 "" "requires a mutable variable" "${XC}" mutable_capture.x)
+
+file(WRITE "${work}/missing_capture.x" [=[
+func main() {
+	var n = 1;
+	var f = func() -> int32 { return n; };
+}
+]=])
+expect_command(1 "" "unknown variable 'n'" "${XC}" missing_capture.x)
+
+file(WRITE "${work}/ambiguous_function_value.x" [=[
+import "./dependencies/callbacks.x" as lib;
+func main() { var f = lib.adjust; }
+]=])
+expect_command(1 "" "requires an unambiguous signature" "${XC}" ambiguous_function_value.x)
+
+file(WRITE "${work}/indirect_call_type.x" [=[
+func main() {
+	var f = func(n: int32) -> int32 { return n; };
+	f(true);
+}
+]=])
+expect_command(1 "" "expected int32, got bool" "${XC}" indirect_call_type.x)
+
+file(WRITE "${work}/closure_nesting.x" [=[
+func main() {
+	var f = func() {};
+	for (var i = 0; i < 1100; i++) {
+		f = func([f]) { f(); };
+	}
+}
+]=])
+expect_command(0 "" "^$" "${XC}" closure_nesting.x)
+expect_command(1 "" "owned value nesting limit exceeded" "${X}" run closure_nesting.xmod)

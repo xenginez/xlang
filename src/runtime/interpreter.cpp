@@ -18,9 +18,11 @@ namespace
 	struct array_storage;
 	struct object_storage;
 	struct tuple_storage;
+	struct closure_storage;
 	using array_ref = std::shared_ptr<array_storage>;
 	using object_ref = object_storage *;
 	using tuple_ref = std::shared_ptr<const tuple_storage>;
+	using closure_ref = std::shared_ptr<const closure_storage>;
 	struct string_storage
 	{
 		std::string text;
@@ -53,7 +55,7 @@ namespace
 		std::int32_t number;
 		bool operator==(const enum_value &) const = default;
 	};
-	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value, object_ref, tuple_ref>;
+	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value, object_ref, tuple_ref, closure_ref>;
 
 	struct object_storage
 	{
@@ -64,11 +66,12 @@ namespace
 	struct tuple_storage
 	{
 		std::uint32_t type_index;
+		std::size_t depth;
 		std::vector<value> elements;
 		std::size_t &live_elements;
 
-		tuple_storage(std::uint32_t type, std::span<const value> values, std::size_t &used)
-			: type_index(type), elements(values.begin(), values.end()), live_elements(used)
+		tuple_storage(std::uint32_t type, std::size_t depth, std::span<const value> values, std::size_t &used)
+			: type_index(type), depth(depth), elements(values.begin(), values.end()), live_elements(used)
 		{
 			live_elements += elements.size();
 		}
@@ -78,6 +81,26 @@ namespace
 		~tuple_storage() { live_elements -= elements.size(); }
 	};
 
+	struct closure_storage
+	{
+		std::uint32_t type_index;
+		std::uint32_t target_index;
+		std::size_t depth;
+		std::vector<value> captures;
+		std::size_t &live_slots;
+
+		closure_storage(std::uint32_t type, std::uint32_t target, std::size_t depth,
+			std::span<const value> values, std::size_t &used)
+			: type_index(type), target_index(target), depth(depth), captures(values.begin(), values.end()), live_slots(used)
+		{
+			live_slots += captures.size() + 1;
+		}
+
+		closure_storage(const closure_storage &) = delete;
+		closure_storage &operator=(const closure_storage &) = delete;
+		~closure_storage() { live_slots -= captures.size() + 1; }
+	};
+
 	struct value_type
 	{
 		basetype_t base = basetype_t::void_;
@@ -85,6 +108,7 @@ namespace
 		std::optional<std::uint32_t> enum_index;
 		std::optional<std::uint32_t> object_index;
 		std::optional<std::uint32_t> tuple_index;
+		std::optional<std::uint32_t> function_index;
 		bool operator==(const value_type &) const = default;
 	};
 
@@ -114,6 +138,23 @@ namespace
 		throw std::runtime_error(reason);
 	}
 
+	std::size_t owned_value_depth(std::span<const value> values)
+	{
+		// Tuples and closures can own each other through immutable values.
+		// Bound the chain so shared storage can be released within the VM stack budget.
+		std::size_t depth = 1;
+		for (const auto &element : values)
+		{
+			if (const auto *tuple = std::get_if<tuple_ref>(&element))
+				depth = std::max(depth, (*tuple)->depth + 1);
+			else if (const auto *closure = std::get_if<closure_ref>(&element))
+				depth = std::max(depth, (*closure)->depth + 1);
+		}
+		if (depth > max_frames)
+			invalid("owned value nesting limit exceeded");
+		return depth;
+	}
+
 	struct function
 	{
 		const std::vector<std::byte> *code;
@@ -133,6 +174,7 @@ namespace
 	{
 		opcode op;
 		std::uint32_t operand = 0;
+		std::uint32_t extra = 0;
 	};
 
 	instruction decode(const std::vector<std::byte> &code, int &offset)
@@ -142,6 +184,8 @@ namespace
 		const auto op = static_cast<opcode>(byte);
 		switch (op)
 		{
+		case opcode::newclosure_:
+			return {op, read_u32(code, offset), read_u32(code, offset)};
 		case opcode::ldc_i32_: case opcode::ldc_str_:
 		case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
 		case opcode::ldglobal_: case opcode::stglobal_:
@@ -150,6 +194,7 @@ namespace
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
 		case opcode::isinst_: case opcode::trycast_:
 		case opcode::newtuple_: case opcode::ldtuple_:
+		case opcode::call_indirect_:
 		case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::exception_matches_:
 			return {op, read_u32(code, offset)};
 		case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
@@ -195,6 +240,8 @@ namespace
 			return {basetype_t::object_, false, {}, index};
 		if (std::holds_alternative<module::type_section::tuple_type>(entry.info))
 			return {basetype_t::object_, false, {}, {}, index};
+		if (std::holds_alternative<module::type_section::function_type>(entry.info))
+			return {basetype_t::object_, false, {}, {}, {}, index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
 			if (array->dimensions != 1)
@@ -202,6 +249,15 @@ namespace
 			return {scalar_type(mod, array->type_index), true};
 		}
 		return {scalar_type(mod, index)};
+	}
+
+	const module::type_section::function_type &function_signature(const module &mod, std::uint32_t index)
+	{
+		if (index < mod._type.entries.size())
+			if (const auto *type = std::get_if<module::type_section::function_type>(&mod._type.entries[index].info);
+				type && type->results.size() <= 1 && type->params.size() <= max_values)
+				return *type;
+		invalid("invalid function signature");
 	}
 
 	const module::type_section::class_type &class_type(const module &mod, std::uint32_t index)
@@ -292,7 +348,7 @@ namespace
 		while (static_cast<std::size_t>(offset) < code.size())
 		{
 			boundaries[offset] = true;
-			const auto [op, arg] = decode(code, offset);
+			const auto [op, arg, extra] = decode(code, offset);
 			switch (op)
 			{
 			case opcode::ldloc_: case opcode::stloc_:
@@ -314,6 +370,14 @@ namespace
 			case opcode::call_: case opcode::callvirt_: case opcode::callinterface_:
 				if (arg >= mod._function.entries.size())
 					invalid("invalid call target");
+				break;
+			case opcode::newclosure_:
+				if (arg >= mod._function.entries.size())
+					invalid("invalid closure target");
+				function_signature(mod, extra);
+				break;
+			case opcode::call_indirect_:
+				function_signature(mod, arg);
 				break;
 			case opcode::callnative_:
 				if (arg != static_cast<std::uint32_t>(builtin_function::println))
@@ -397,6 +461,8 @@ namespace
 				: value_type{basetype_t::object_};
 		if (const auto *tuple = std::get_if<tuple_ref>(&input))
 			return {basetype_t::object_, false, {}, {}, (*tuple)->type_index};
+		if (const auto *closure = std::get_if<closure_ref>(&input))
+			return {basetype_t::object_, false, {}, {}, {}, (*closure)->type_index};
 		invalid("unexpected uninitialized value");
 	}
 
@@ -538,7 +604,7 @@ namespace
 			for (;;)
 			{
 				auto &frame = _frames.back();
-				const auto [op, arg] = decode(*frame.target->code, frame.pc);
+				const auto [op, arg, extra] = decode(*frame.target->code, frame.pc);
 				switch (op)
 				{
 				case opcode::ldc_true_: push(true); break;
@@ -675,6 +741,8 @@ namespace
 					break;
 				}
 				case opcode::newtuple_: allocate_tuple(arg); break;
+				case opcode::newclosure_: allocate_closure(arg, extra); break;
+				case opcode::call_indirect_: call_indirect(arg); break;
 				case opcode::ldtuple_:
 				{
 					const auto tuple = pop_as<tuple_ref>();
@@ -902,7 +970,7 @@ namespace
 			{
 				const auto &field = _module._member.entries[member];
 				const auto type = read_type(_module, field.type_index);
-				if (!field.is_mutable || type.is_array || type.enum_index || type.tuple_index)
+				if (!field.is_mutable || type.is_array || type.enum_index || type.tuple_index || type.function_index)
 					object->fields.emplace_back(std::monostate{});
 				else if (type.object_index)
 					object->fields.emplace_back(static_cast<object_ref>(nullptr));
@@ -1015,9 +1083,51 @@ namespace
 			const auto elements = std::span<const value>(_stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, elements[i], read_type(_module, layout.element_types[i]));
-			auto tuple = std::make_shared<tuple_storage>(index, elements, _tuple_slots);
+			auto tuple = std::make_shared<tuple_storage>(index, owned_value_depth(elements), elements, _tuple_slots);
 			_stack.resize(base);
 			push(tuple_ref(std::move(tuple)));
+		}
+
+		void allocate_closure(std::uint32_t target_index, std::uint32_t type_index)
+		{
+			const auto &target = _functions[target_index];
+			const auto &exposed = function_signature(_module, type_index);
+			const auto result = exposed.results.empty() ? value_type{} : read_type(_module, exposed.results.front());
+			if (target.parameters.size() < exposed.params.size() || target.result != result)
+				invalid("closure target does not match the function signature");
+			const auto count = target.parameters.size() - exposed.params.size();
+			for (std::size_t i = 0; i < exposed.params.size(); ++i)
+				if (target.parameters[count + i] != read_type(_module, exposed.params[i]))
+					invalid("closure target does not match the function signature");
+			if (count > _stack.size() - _frames.back().stack_base)
+				invalid("not enough operands to capture");
+			if (count + 1 > max_values - _closure_slots)
+				invalid("closure allocation limit exceeded");
+			const auto base = _stack.size() - count;
+			const auto captures = std::span<const value>(_stack).subspan(base);
+			for (std::size_t i = 0; i < count; ++i)
+				expect_type(_module, captures[i], target.parameters[i]);
+			auto closure = std::make_shared<closure_storage>(type_index, target_index,
+				owned_value_depth(captures), captures, _closure_slots);
+			_stack.resize(base);
+			push(closure_ref(std::move(closure)));
+		}
+
+		void call_indirect(std::uint32_t type_index)
+		{
+			const auto count = function_signature(_module, type_index).params.size();
+			if (count >= _stack.size() - _frames.back().stack_base)
+				invalid("not enough operands for an indirect call");
+			const auto base = _stack.size() - count - 1;
+			const auto *callee = std::get_if<closure_ref>(&_stack[base]);
+			if (!callee || (*callee)->type_index != type_index)
+				invalid("indirect call requires a matching function value");
+			const auto closure = *callee;
+			if (closure->captures.size() > max_values - (_stack.size() - 1))
+				invalid("operand stack limit exceeded");
+			_stack.erase(_stack.begin() + base);
+			_stack.insert(_stack.begin() + base, closure->captures.begin(), closure->captures.end());
+			call(_functions[closure->target_index]);
 		}
 
 		void call(const function &target)
@@ -1124,6 +1234,7 @@ namespace
 		std::size_t _array_slots = 0;
 		std::size_t _string_bytes = 0;
 		std::size_t _tuple_slots = 0;
+		std::size_t _closure_slots = 0;
 		std::vector<std::unique_ptr<object_storage>> _objects;
 		std::vector<value_type> _global_types;
 		std::vector<value> _globals;

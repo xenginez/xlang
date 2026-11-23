@@ -823,6 +823,7 @@ namespace x
 		std::vector<std::shared_ptr<hir_type>> template_args;
 		hir_function *resolved_function = nullptr;
 		bool direct_dispatch = false;
+		bool indirect = false;
 	};
 
 	// HIR member expression
@@ -883,7 +884,8 @@ namespace x
 		void accept(hir_visitor &visitor) override;
 
 	public:
-		std::shared_ptr<hir_closure> closure;
+		hir_function *target = nullptr;
+		std::vector<std::shared_ptr<hir_expression>> captures;
 	};
 
 	// HIR cast expression

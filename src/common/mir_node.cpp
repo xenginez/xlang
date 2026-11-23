@@ -1125,6 +1125,28 @@ std::shared_ptr<x::mir_operand> x::mir_builder::create_tuple_element(std::shared
 	return insert_instruction(inst)->result;
 }
 
+std::shared_ptr<x::mir_operand> x::mir_builder::create_closure(mir_function *target, std::shared_ptr<mir_type> signature,
+	const std::vector<std::shared_ptr<mir_operand>> &captures)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_newclosure);
+	inst->operands.push_back(create_function_ref(target));
+	inst->operands.insert(inst->operands.end(), captures.begin(), captures.end());
+	create_result(inst, std::move(signature));
+	return insert_instruction(inst)->result;
+}
+
+std::shared_ptr<x::mir_operand> x::mir_builder::create_indirect_call(std::shared_ptr<mir_operand> callee,
+	const std::vector<std::shared_ptr<mir_operand>> &arguments)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_call_indirect);
+	const auto &result = callee->type()->return_type;
+	inst->operands.push_back(std::move(callee));
+	inst->operands.insert(inst->operands.end(), arguments.begin(), arguments.end());
+	if (!result->is_void())
+		create_result(inst, result);
+	return insert_instruction(inst)->result;
+}
+
 // Operand creation helpers
 std::shared_ptr<x::mir_const_operand> x::mir_builder::create_const_bool(bool value)
 {

@@ -78,6 +78,8 @@ namespace
 					tuple.element_types.push_back(type_index(*element));
 				item = {types::type_t::tuple_, std::move(tuple)};
 			}
+			else if (type.kind == type_kind_t::function_)
+				item = {types::type_t::function_, signature_type(type.param_types, *type.return_type)};
 			else if (type.kind == type_kind_t::enum_)
 				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
 			else if (type.kind == type_kind_t::interface_)
@@ -135,13 +137,23 @@ namespace
 			std::get<module::type_section::class_type>(_module._type.entries[index].info).member_indices = std::move(fields);
 		}
 
-		void write_signature(const mir_function &function, std::uint32_t code_index)
+		module::type_section::function_type signature_type(const std::vector<std::shared_ptr<mir_type>> &parameters,
+			const mir_type &result)
 		{
 			module::type_section::function_type signature;
+			for (const auto &parameter : parameters)
+				signature.params.push_back(type_index(*parameter));
+			if (!result.is_void())
+				signature.results.push_back(type_index(result));
+			return signature;
+		}
+
+		void write_signature(const mir_function &function, std::uint32_t code_index)
+		{
+			std::vector<std::shared_ptr<mir_type>> parameters;
 			for (const auto &parameter : function.parameters)
-				signature.params.push_back(type_index(*parameter->type()));
-			if (!function.return_type->is_void())
-				signature.results.push_back(type_index(*function.return_type));
+				parameters.push_back(parameter->type());
+			auto signature = signature_type(parameters, *function.return_type);
 			const auto signature_index = static_cast<std::uint32_t>(_module._type.entries.size());
 			_module._type.entries.push_back({module::type_section::type_t::function_, std::move(signature)});
 			_module._function.entries.push_back({signature_index, code_index});
@@ -176,7 +188,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::ldtuple_) < 256);
+				static_assert(static_cast<unsigned>(opcode::call_indirect_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -413,6 +425,20 @@ namespace
 					load(*args[0]);
 					write(opcode::ldtuple_, static_cast<std::uint32_t>(
 						std::get<std::int64_t>(static_cast<const mir_const_operand &>(*args[1]).value)));
+					break;
+				case instruction::inst_newclosure:
+				{
+					const auto &target = static_cast<const mir_function_operand &>(*args[0]);
+					for (std::size_t i = 1; i < args.size(); ++i)
+						load(*args[i]);
+					write(opcode::newclosure_, _owner._functions.at(target.function));
+					module::write_u32(_code, _owner.type_index(*inst.result_type));
+					break;
+				}
+				case instruction::inst_call_indirect:
+					for (const auto &arg : args)
+						load(*arg);
+					write(opcode::call_indirect_, _owner.type_index(*args[0]->type()));
 					break;
 				default:
 					for (const auto &arg : args)

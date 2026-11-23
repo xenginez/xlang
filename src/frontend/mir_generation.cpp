@@ -592,6 +592,15 @@ namespace
 				auto type = _target.parent()->find_type(node.result_type->fullname);
 				return _builder.create_tuple(type, std::move(elements));
 			}
+			case hirnode_t::expr_closure:
+			{
+				const auto &closure = static_cast<const hir_closure_expr &>(node);
+				std::vector<operand> captures;
+				for (const auto &capture : closure.captures)
+					captures.push_back(expression(*capture));
+				auto signature = _target.parent()->find_type(node.result_type->fullname);
+				return _builder.create_closure(_functions.at(closure.target), signature, captures);
+			}
 			case hirnode_t::expr_cast:
 			{
 				const auto &cast = static_cast<const hir_cast_expr &>(node);
@@ -661,10 +670,13 @@ namespace
 			case hirnode_t::expr_call:
 			{
 				const auto &call = static_cast<const hir_call_expr &>(node);
+				auto callee = call.indirect ? expression(*call.callee) : operand{};
 				auto receiver = call.receiver ? expression(*call.receiver) : operand{};
 				std::vector<operand> arguments;
 				for (const auto &arg : call.arguments)
 					arguments.push_back(expression(*arg));
+				if (call.indirect)
+					return _builder.create_indirect_call(callee, arguments);
 				if (receiver && !call.direct_dispatch)
 					return _builder.create_callvirt(receiver, _functions.at(call.resolved_function), arguments)->result;
 				if (receiver)
@@ -729,14 +741,21 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &contract : hir.interfaces)
 		result->add_type(std::make_shared<mir_type>(contract->type->fullname, type_kind_t::interface_));
 	for (const auto &[name, type] : hir.types)
-		if (type->kind == type_kind_t::tuple_)
-			result->add_type(std::make_shared<mir_type>(name, type_kind_t::tuple_));
+		if (type->kind == type_kind_t::tuple_ || type->kind == type_kind_t::function_)
+			result->add_type(std::make_shared<mir_type>(name, type->kind));
 	for (const auto &[name, type] : hir.types)
 		if (type->kind == type_kind_t::tuple_)
 		{
 			auto tuple = result->find_type(name);
 			for (const auto &element : type->element_types)
 				tuple->element_types.push_back(result->find_type(element->fullname));
+		}
+		else if (type->kind == type_kind_t::function_)
+		{
+			auto signature = result->find_type(name);
+			signature->return_type = result->find_type(type->return_type->fullname);
+			for (const auto &parameter : type->param_types)
+				signature->param_types.push_back(result->find_type(parameter->fullname));
 		}
 	for (const auto &object : hir.classes)
 	{

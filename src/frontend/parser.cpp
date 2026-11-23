@@ -432,7 +432,7 @@ std::shared_ptr<x::type_node> x::parser::parse_function_type()
 
 		if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
 		{
-			auto return_type = parse_tuple_type();
+			auto return_type = parse_type_node();
 			if (!return_type)
 			{
 				error("expected return type after '->' in function type");
@@ -2731,13 +2731,15 @@ std::shared_ptr<x::expression> x::parser::parse_closure()
 			error("expected ']' at the end of closure capture list");
 			return closure_node;
 		}
+		if (!check(x::operator_t::rightparent_))
+			match(x::operator_t::comma_);
 	}
 
 	closure_node->parameters = parse_parameters();
 
 	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
 	{
-		auto return_type = parse_type_node();
+		auto return_type = parse_tuple_type();
 		if (!return_type)
 		{
 			error("expected return type after '->' in closure declaration");

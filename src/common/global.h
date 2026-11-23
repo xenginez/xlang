@@ -466,6 +466,8 @@ namespace x
 		exception_matches_,
 		newtuple_,
 		ldtuple_,
+		newclosure_,
+		call_indirect_,
 	};
 
 	enum class cast_mode
@@ -683,6 +685,8 @@ namespace x
 		inst_exception_matches,
 		inst_newtuple,
 		inst_ldtuple,
+		inst_newclosure,
+		inst_call_indirect,
 
 		// operands
 		operand_const,

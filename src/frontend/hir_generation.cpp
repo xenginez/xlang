@@ -114,6 +114,7 @@ namespace
 		{
 			hir_node *node;
 			std::shared_ptr<hir_type> type;
+			bool is_mutable = true;
 		};
 
 		struct named_type
@@ -163,6 +164,13 @@ namespace
 
 		std::shared_ptr<hir_type> type(const type_node &node, bool allow_void)
 		{
+			if (const auto *function = dynamic_cast<const function_type *>(&node))
+			{
+				std::vector<std::shared_ptr<hir_type>> parameters;
+				for (const auto &param : function->parameter_types)
+					parameters.push_back(type(*param, false));
+				return function_type_for(type(*function->return_type, true), parameters);
+			}
 			if (const auto *tuple = dynamic_cast<const tuple_type *>(&node))
 			{
 				std::vector<std::shared_ptr<hir_type>> elements;
@@ -203,6 +211,25 @@ namespace
 				fail(node, std::format("unknown type '{}'", name));
 			}
 			fail(node, "unsupported type");
+		}
+
+		std::shared_ptr<hir_type> function_type_for(const std::shared_ptr<hir_type> &result,
+			const std::vector<std::shared_ptr<hir_type>> &parameters)
+		{
+			std::vector<const hir_type *> key{result.get()};
+			for (const auto &parameter : parameters)
+				key.push_back(parameter.get());
+			const auto [entry, inserted] = _function_types.try_emplace(std::move(key));
+			if (inserted)
+			{
+				auto signature = std::make_shared<hir_type>("func", type_kind_t::function_);
+				signature->fullname = std::format("<function type {}>", _function_types.size());
+				signature->return_type = result;
+				signature->param_types = parameters;
+				_module->add_type(signature);
+				entry->second = std::move(signature);
+			}
+			return entry->second;
 		}
 
 		std::shared_ptr<hir_type> tuple_type_for(const ast_node &source,
@@ -1059,7 +1086,7 @@ namespace
 		}
 
 		std::shared_ptr<hir_expression> variable_reference(const ast_node &source, const std::string &name,
-			hir_node *declaration, const std::shared_ptr<hir_type> &type)
+			hir_node *declaration, const std::shared_ptr<hir_type> &type, bool is_mutable = true)
 		{
 			if (!type)
 				fail(source, std::format("type of global variable '{}' is not yet known", name));
@@ -1068,7 +1095,7 @@ namespace
 			node->resolved = declaration;
 			node->result_type = type;
 			const auto *local = dynamic_cast<const hir_local_stmt *>(declaration);
-			node->is_lvalue = !local || !(local->qualified & qualified_t::const_);
+			node->is_lvalue = is_mutable && (!local || !(local->qualified & qualified_t::const_));
 			return node;
 		}
 
@@ -1735,6 +1762,128 @@ namespace
 			return node;
 		}
 
+		std::shared_ptr<hir_expression> function_value(const ast_node &source, const std::string &name,
+			const std::shared_ptr<hir_type> &expected)
+		{
+			const auto functions = find_functions(source, name);
+			if (functions.empty())
+				return {};
+			hir_function *selected = nullptr;
+			std::shared_ptr<hir_type> signature;
+			for (auto *function : functions)
+			{
+				std::vector<std::shared_ptr<hir_type>> parameters;
+				for (const auto &parameter : function->parameters)
+					parameters.push_back(parameter->type);
+				auto candidate = function_type_for(function->return_type, parameters);
+				if (expected && expected->kind == type_kind_t::function_ && candidate != expected)
+					continue;
+				if (selected)
+					fail(source, std::format("function value '{}' requires an unambiguous signature", name));
+				selected = function;
+				signature = std::move(candidate);
+			}
+			if (!selected)
+				fail(source, std::format("no overload of '{}' matches the function type", name));
+			auto node = at<hir_closure_expr>(source);
+			node->target = selected;
+			node->result_type = std::move(signature);
+			return node;
+		}
+
+		std::shared_ptr<hir_expression> lower_closure(const closure_expression &source)
+		{
+			if (const auto cached = _closures.find(&source); cached != _closures.end())
+				return cached->second;
+			auto node = at<hir_closure_expr>(source);
+			auto function = std::make_shared<hir_function>("<closure>");
+			function->set_fullname(std::format("<closure {}>", ++_closure_count));
+			function->set_location(source.line(), source.column());
+			function->source_path = _sources[_source_index].program->path();
+			function->return_type = type(*source.return_type, true);
+			function->parent = _function->parent;
+
+			std::map<std::string, binding> bindings;
+			auto bind_parameter = [&](const ast_node &site, const std::string &name,
+				const std::shared_ptr<hir_type> &type, bool is_mutable) {
+				auto parameter = at<hir_parameter>(site);
+				parameter->name = name;
+				parameter->type = type;
+				parameter->index = static_cast<std::uint32_t>(function->parameters.size());
+				if (!bindings.emplace(name, binding{parameter.get(), type, is_mutable}).second)
+					fail(site, std::format("duplicate closure binding '{}'", name));
+				function->parameters.push_back(std::move(parameter));
+			};
+			for (const auto &name : source.capture_list)
+			{
+				const auto *variable = lookup(name);
+				if (!variable)
+					fail(source, std::format("unknown local capture '{}'", name));
+				node->captures.push_back(variable_reference(source, name, variable->node, variable->type, variable->is_mutable));
+				bind_parameter(source, name, variable->type, false);
+			}
+			std::vector<std::shared_ptr<hir_type>> parameters;
+			for (const auto &param : source.parameters)
+			{
+				auto declared = type(*param->type, false);
+				bind_parameter(*param, param->name, declared, true);
+				parameters.push_back(std::move(declared));
+			}
+			node->result_type = function_type_for(function->return_type, parameters);
+
+			auto saved_scopes = std::exchange(_scopes, {});
+			auto *saved_function = std::exchange(_function, function.get());
+			const auto loops = std::exchange(_loop_depth, 0);
+			const auto switches = std::exchange(_switch_depth, 0);
+			const auto catches = std::exchange(_catch_depth, 0);
+			const auto inside_defer = std::exchange(_in_defer, false);
+			const auto inside_finally = std::exchange(_in_finally, false);
+			const auto restore = [&] {
+				_scopes = std::move(saved_scopes);
+				_function = saved_function;
+				_loop_depth = loops;
+				_switch_depth = switches;
+				_catch_depth = catches;
+				_in_defer = inside_defer;
+				_in_finally = inside_finally;
+			};
+			try
+			{
+				_scopes.push_back(std::move(bindings));
+				function->body = block(static_cast<const block_statement &>(*source.body));
+			}
+			catch (...)
+			{
+				restore();
+				throw;
+			}
+			restore();
+			node->target = function.get();
+			_module->add_function(std::move(function));
+			_closures.emplace(&source, node);
+			return node;
+		}
+
+		std::shared_ptr<hir_expression> indirect_call(const call_expression &input, std::shared_ptr<hir_expression> callee)
+		{
+			const auto &type = callee->result_type;
+			if (type->kind != type_kind_t::function_)
+				fail(*input.callee, "expression cannot be called");
+			check_argument_count(input, "function value", input.arguments.size(), type->param_types.size());
+			auto node = at<hir_call_expr>(input);
+			node->indirect = true;
+			node->result_type = type->return_type;
+			for (std::size_t i = 0; i < input.arguments.size(); ++i)
+			{
+				const auto &expected = type->param_types[i];
+				auto argument = expression(*input.arguments[i], expected);
+				require_type(*input.arguments[i], argument->result_type, expected);
+				node->arguments.push_back(std::move(argument));
+			}
+			node->callee = std::move(callee);
+			return node;
+		}
+
 		std::shared_ptr<hir_expression> lower_call(const call_expression &input)
 		{
 			const auto name = qualified_name(*input.callee);
@@ -1747,6 +1896,8 @@ namespace
 					set_call_target(*node, resolve_overload(input, name, functions, input.arguments));
 					return node;
 				}
+				if (auto value = global_reference(*input.callee, name))
+					return indirect_call(input, std::move(value));
 				if (const auto target = find_named_type(input, name))
 				{
 					if (target->kind == type_kind_t::class_)
@@ -1799,14 +1950,22 @@ namespace
 				node->direct_dispatch = member->object->ast_type() == astnode_t::base_expression;
 				const auto &type = node->receiver->result_type;
 				const auto contract = _interface_types.find(type.get());
-				const auto &methods = contract != _interface_types.end() ? contract->second->methods
-					: object_class(*member->object, type)->methods;
+				auto *owner = contract == _interface_types.end() ? object_class(*member->object, type) : nullptr;
+				const auto &methods = owner ? owner->methods : contract->second->methods;
+				if (owner && std::none_of(methods.begin(), methods.end(),
+					[&](const auto &method) { return method->name() == member->member; }))
+					for (std::size_t i = 0; i < owner->fields.size(); ++i)
+						if (owner->fields[i]->name == member->member &&
+							owner->fields[i]->type->kind == type_kind_t::function_)
+							return indirect_call(input, field_reference(*member, std::move(node->receiver), *owner, i));
 				set_call_target(*node, resolve_method(*member, type, methods, input.arguments, false));
 				if (node->direct_dispatch && node->resolved_function->is_abstract)
 					fail(*member, "cannot call an abstract method through 'base'");
 				return node;
 			}
-			fail(input, name.empty() ? "expression cannot be called" : std::format("unknown function '{}'", name));
+			if (name.empty())
+				return indirect_call(input, expression(*input.callee));
+			fail(input, std::format("unknown function '{}'", name));
 		}
 
 		resolved_overload resolve_method(const member_expression &source, const std::shared_ptr<hir_type> &type,
@@ -1888,21 +2047,29 @@ namespace
 			{
 				const auto &input = static_cast<const identifier_expression &>(source);
 				if (const auto *variable = lookup(input.name))
-					return variable_reference(source, input.name, variable->node, variable->type);
+					return variable_reference(source, input.name, variable->node, variable->type, variable->is_mutable);
 				if (auto global = global_reference(source, input.name))
 					return global;
+				if (auto function = function_value(source, input.name, expected))
+					return function;
 				fail(source, std::format("unknown variable '{}'", input.name));
 			}
 			case astnode_t::array_expression:
 				return array_literal(static_cast<const array_expression &>(source), expected);
 			case astnode_t::tuple_expression:
 				return tuple_value(source, static_cast<const tuple_expression &>(source).elements, expected);
+			case astnode_t::closure_expression:
+				return lower_closure(static_cast<const closure_expression &>(source));
 			case astnode_t::member_expression:
 			{
 				const auto &input = static_cast<const member_expression &>(source);
 				if (const auto fullname = qualified_name(input); !fullname.empty())
+				{
 					if (auto global = global_reference(source, fullname))
 						return global;
+					if (auto function = function_value(source, fullname, expected))
+						return function;
+				}
 				const auto name = qualified_name(*input.object);
 				const auto target = find_named_type(input, name);
 				if (target && target->kind == type_kind_t::enum_)
@@ -2139,6 +2306,8 @@ namespace
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, named_type>> _named_types;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _tuple_types;
+		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _function_types;
+		std::map<const closure_expression *, std::shared_ptr<hir_expression>> _closures;
 		std::map<const hir_type *, std::size_t> _tuple_depths;
 		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
 		std::vector<std::vector<global_definition>> _global_definitions;
@@ -2154,6 +2323,7 @@ namespace
 		hir_function *_function = nullptr;
 		std::size_t _source_index = 0;
 		std::size_t _alias_depth = 0;
+		std::size_t _closure_count = 0;
 		bool _in_defer = false;
 		bool _in_finally = false;
 		std::string _namespace;

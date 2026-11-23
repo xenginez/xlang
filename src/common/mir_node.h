@@ -495,6 +495,10 @@ namespace x
 		std::shared_ptr<mir_operand> create_tuple(std::shared_ptr<mir_type> type,
 			std::vector<std::shared_ptr<mir_operand>> elements);
 		std::shared_ptr<mir_operand> create_tuple_element(std::shared_ptr<mir_operand> tuple, std::size_t index);
+		std::shared_ptr<mir_operand> create_closure(mir_function *target, std::shared_ptr<mir_type> signature,
+			const std::vector<std::shared_ptr<mir_operand>> &captures);
+		std::shared_ptr<mir_operand> create_indirect_call(std::shared_ptr<mir_operand> callee,
+			const std::vector<std::shared_ptr<mir_operand>> &arguments);
 
 	public:
 		// Operand creation helpers
