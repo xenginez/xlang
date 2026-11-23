@@ -1408,11 +1408,12 @@ expect_command(1 "" "expected int32, got bool" "${XC}" indirect_call_type.x)
 
 file(WRITE "${work}/closure_nesting.x" [=[
 func main() {
-	var f = func() {};
-	for (var i = 0; i < 1100; i++) {
-		f = func([f]) { f(); };
+	var pair = (func() {}, false);
+	for (var i = 0; i < 5000; i++) {
+		var f = func([pair]) {};
+		pair = (f, true);
 	}
 }
 ]=])
 expect_command(0 "" "^$" "${XC}" closure_nesting.x)
-expect_command(1 "" "owned value nesting limit exceeded" "${X}" run closure_nesting.xmod)
+expect_command(0 "" "^$" "${X}" run closure_nesting.xmod)

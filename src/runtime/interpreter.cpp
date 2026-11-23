@@ -63,42 +63,68 @@ namespace
 		std::vector<value> fields;
 	};
 
-	struct tuple_storage
+	struct owned_storage
+	{
+		virtual ~owned_storage() = default;
+		owned_storage *next_to_delete = nullptr;
+	};
+
+	struct delete_owned_storage
+	{
+		void operator()(owned_storage *storage) const noexcept
+		{
+			// Releasing a tuple or closure may release many nested values.
+			// Queue those releases so destruction does not grow the native stack.
+			static thread_local owned_storage *pending = nullptr;
+			static thread_local bool draining = false;
+			storage->next_to_delete = pending;
+			pending = storage;
+			if (draining)
+				return;
+			draining = true;
+			while (pending)
+			{
+				auto *next = pending;
+				pending = next->next_to_delete;
+				delete next;
+			}
+			draining = false;
+		}
+	};
+
+	struct tuple_storage : owned_storage
 	{
 		std::uint32_t type_index;
-		std::size_t depth;
 		std::vector<value> elements;
 		std::size_t &live_elements;
 
-		tuple_storage(std::uint32_t type, std::size_t depth, std::span<const value> values, std::size_t &used)
-			: type_index(type), depth(depth), elements(values.begin(), values.end()), live_elements(used)
+		tuple_storage(std::uint32_t type, std::span<const value> values, std::size_t &used)
+			: type_index(type), elements(values.begin(), values.end()), live_elements(used)
 		{
 			live_elements += elements.size();
 		}
 
 		tuple_storage(const tuple_storage &) = delete;
 		tuple_storage &operator=(const tuple_storage &) = delete;
-		~tuple_storage() { live_elements -= elements.size(); }
+		~tuple_storage() override { live_elements -= elements.size(); }
 	};
 
-	struct closure_storage
+	struct closure_storage : owned_storage
 	{
 		std::uint32_t type_index;
 		std::uint32_t target_index;
-		std::size_t depth;
 		std::vector<value> captures;
 		std::size_t &live_slots;
 
-		closure_storage(std::uint32_t type, std::uint32_t target, std::size_t depth,
-			std::span<const value> values, std::size_t &used)
-			: type_index(type), target_index(target), depth(depth), captures(values.begin(), values.end()), live_slots(used)
+		closure_storage(std::uint32_t type, std::uint32_t target, std::span<const value> values, std::size_t &used)
+			: type_index(type), target_index(target), captures(values.begin(), values.end()), live_slots(used)
 		{
 			live_slots += captures.size() + 1;
 		}
 
 		closure_storage(const closure_storage &) = delete;
 		closure_storage &operator=(const closure_storage &) = delete;
-		~closure_storage() { live_slots -= captures.size() + 1; }
+		~closure_storage() override { live_slots -= captures.size() + 1; }
 	};
 
 	struct value_type
@@ -136,23 +162,6 @@ namespace
 	[[noreturn]] void invalid(const char *reason)
 	{
 		throw std::runtime_error(reason);
-	}
-
-	std::size_t owned_value_depth(std::span<const value> values)
-	{
-		// Tuples and closures can own each other through immutable values.
-		// Bound the chain so shared storage can be released within the VM stack budget.
-		std::size_t depth = 1;
-		for (const auto &element : values)
-		{
-			if (const auto *tuple = std::get_if<tuple_ref>(&element))
-				depth = std::max(depth, (*tuple)->depth + 1);
-			else if (const auto *closure = std::get_if<closure_ref>(&element))
-				depth = std::max(depth, (*closure)->depth + 1);
-		}
-		if (depth > max_frames)
-			invalid("owned value nesting limit exceeded");
-		return depth;
 	}
 
 	struct function
@@ -1083,9 +1092,9 @@ namespace
 			const auto elements = std::span<const value>(_stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, elements[i], read_type(_module, layout.element_types[i]));
-			auto tuple = std::make_shared<tuple_storage>(index, owned_value_depth(elements), elements, _tuple_slots);
+			tuple_ref tuple(new tuple_storage(index, elements, _tuple_slots), delete_owned_storage{});
 			_stack.resize(base);
-			push(tuple_ref(std::move(tuple)));
+			push(std::move(tuple));
 		}
 
 		void allocate_closure(std::uint32_t target_index, std::uint32_t type_index)
@@ -1107,10 +1116,10 @@ namespace
 			const auto captures = std::span<const value>(_stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, captures[i], target.parameters[i]);
-			auto closure = std::make_shared<closure_storage>(type_index, target_index,
-				owned_value_depth(captures), captures, _closure_slots);
+			closure_ref closure(new closure_storage(type_index, target_index, captures, _closure_slots),
+				delete_owned_storage{});
 			_stack.resize(base);
-			push(closure_ref(std::move(closure)));
+			push(std::move(closure));
 		}
 
 		void call_indirect(std::uint32_t type_index)
