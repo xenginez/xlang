@@ -47,4 +47,5 @@ namespace x
 	inline constexpr std::string_view array_length_name = "len";
 	inline constexpr std::string_view typeof_name = "typeof";
 	inline constexpr std::string_view sleep_name = "std.async.sleep";
+	inline constexpr std::string_view read_text_name = "std.async.readText";
 }

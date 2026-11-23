@@ -279,7 +279,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::sleep_task_) < 256);
+				static_assert(static_cast<unsigned>(opcode::read_text_task_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -397,6 +397,8 @@ namespace
 					write(opcode::callnative_, static_cast<std::uint32_t>(builtin_function::println));
 				else if (callee.fullname == sleep_name)
 					write(opcode::sleep_task_, _owner.type_index(*inst.result_type));
+				else if (callee.fullname == read_text_name)
+					write(opcode::read_text_task_, _owner.type_index(*inst.result_type));
 				else
 					throw std::logic_error("unknown native function in MIR");
 			}

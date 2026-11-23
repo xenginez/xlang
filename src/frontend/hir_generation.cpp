@@ -2590,17 +2590,23 @@ namespace
 				return node;
 			}
 			if (const auto dot = name.find('.'); dot != std::string::npos &&
-				name.substr(dot + 1) == "sleep" && _async_aliases[_source_index].contains(name.substr(0, dot)))
+				_async_aliases[_source_index].contains(name.substr(0, dot)))
 			{
-				check_argument_count(input, name, input.arguments.size(), 1);
-				auto argument = expression(*input.arguments.front(), _module->type_int32);
-				require_type(*input.arguments.front(), argument->result_type, _module->type_int32);
-				auto callee = at<hir_identifier_expr>(*input.callee);
-				callee->fullname = sleep_name;
-				node->callee = std::move(callee);
-				node->result_type = task_type_for(_module->type_void);
-				node->arguments.push_back(std::move(argument));
-				return node;
+				const auto symbol = std::string_view(name).substr(dot + 1);
+				if (symbol == "sleep" || symbol == "readText")
+				{
+					const bool is_timer = symbol == "sleep";
+					const auto &parameter = is_timer ? _module->type_int32 : _module->type_string;
+					check_argument_count(input, name, input.arguments.size(), 1);
+					auto argument = expression(*input.arguments.front(), parameter);
+					require_type(*input.arguments.front(), argument->result_type, parameter);
+					auto callee = at<hir_identifier_expr>(*input.callee);
+					callee->fullname = is_timer ? sleep_name : read_text_name;
+					node->callee = std::move(callee);
+					node->result_type = task_type_for(is_timer ? _module->type_void : _module->type_string);
+					node->arguments.push_back(std::move(argument));
+					return node;
+				}
 			}
 			if (member)
 			{

@@ -72,6 +72,8 @@ VM 在分配时触发两代标记清除。对象、数组、元组、闭包及�
 
 `import "std.async" as tasks;` 提供 `tasks.sleep(milliseconds)`。它返回 `task<void>`，可同时启动多个计时器。任务等待计时器时，调度器继续运行其他就绪任务。
 
+`tasks.readText(path)` 返回 `task<string>`。后台线程读取普通文件，VM 继续调度就绪任务。路径相对于进程的当前目录，单个文件最多 16 MiB。`await` 返回文件内容，读取失败时抛出字符串异常，可用 `catch (error: string)` 处理。
+
 启用 `-DXLANG_ENABLE_FFI=ON` 并让 CMake 找到 libffi 后，`x` 可调用 C 动态库。动态库路径相对于编译后的 `.xmod` 文件。以下示例使用 C 默认调用约定。
 
 ```x

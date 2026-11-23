@@ -50,9 +50,15 @@ namespace ops {
 ]=])
 file(WRITE "${work}/libs/parts/right.x" [=[
 import "../shared.xmod", type=module as core;
+import "std.async" as tasks;
 var next = core.next();
-public func async read() -> int32 { yield; return next; }
+public func async read() -> int32 {
+	yield;
+	if ((await tasks.readText("linked-input.txt")) == "linked module") { return next; }
+	return 0;
+}
 ]=])
+file(WRITE "${work}/linked-input.txt" "linked module")
 file(WRITE "${work}/app.x" [=[
 import "./libs/parts/left.xmod", type=module as left;
 import "./libs/parts/right.xmod", type=module as right;

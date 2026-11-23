@@ -2014,3 +2014,40 @@ func main() { await tasks.sleep(-1); }
 ]=])
 expect_command(0 "" "^$" "${XC}" negative_timer.x)
 expect_command(1 "" "sleep duration cannot be negative" "${X}" run negative_timer.xmod)
+
+file(WRITE "${work}/async_input.txt" "text read in background")
+file(WRITE "${work}/async_empty.txt" "")
+file(WRITE "${work}/async_files.x" [=[
+import "std.async" as tasks;
+import "std.io" as io;
+var ran = false;
+
+func async mark() { ran = true; }
+func async tail() { io.println(await tasks.readText("async_input.txt")); }
+func main() -> int32 {
+	var text: task<string> = tasks.readText("async_" + "input.txt");
+	var empty = tasks.readText("async_empty.txt");
+	var clock = tasks.sleep(3);
+	mark();
+	if ((await text) != "text read in background" || !ran) { return 0; }
+	await clock;
+	if ((await empty) != "") { return 0; }
+	try {
+		await tasks.readText("async_missing_file.txt");
+	} catch (error: string) {
+		if (error == "") { return 0; }
+		tail();
+		return 42;
+	}
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" async_files.x)
+expect_command(42 "text read in background\n" "^$" "${X}" run async_files.xmod)
+
+file(WRITE "${work}/unobserved_read.x" [=[
+import "std.async" as tasks;
+func main() { tasks.readText("async_missing_file.txt"); }
+]=])
+expect_command(0 "" "^$" "${XC}" unobserved_read.x)
+expect_command(1 "" "uncaught task exception: async read failed" "${X}" run unobserved_read.xmod)

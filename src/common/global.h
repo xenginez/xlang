@@ -487,6 +487,7 @@ namespace x
 		await_task_,
 		yield_task_,
 		sleep_task_,
+		read_text_task_,
 	};
 
 	enum class cast_mode

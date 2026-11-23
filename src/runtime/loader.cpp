@@ -138,7 +138,8 @@ namespace
 				break;
 			case opcode::cast_: case opcode::newobj_: case opcode::newarr_: case opcode::newtuple_:
 			case opcode::isinst_: case opcode::trycast_: case opcode::dynamic_as_: case opcode::dynamic_is_:
-			case opcode::dynamic_cast_: case opcode::call_indirect_: case opcode::sleep_task_: case opcode::exception_matches_:
+			case opcode::dynamic_cast_: case opcode::call_indirect_: case opcode::exception_matches_:
+			case opcode::sleep_task_: case opcode::read_text_task_:
 				replace_word(code, position, indices.types(inst.operand));
 				break;
 			default: break;
