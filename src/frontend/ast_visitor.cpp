@@ -228,7 +228,7 @@ void x::ast_visitor::visit(operator_declaration &node)
 
 void x::ast_visitor::visit(template_declaration &node)
 {
-	// templates are not parsed and are only parsed during specialization.
+	// Template bodies are visited in the context of their specialization.
 }
 
 void x::ast_visitor::visit(interface_declaration &node)
@@ -554,6 +554,8 @@ void x::ast_visitor::visit(call_expression &node)
 	{
 		node.callee->accept(*this);
 	}
+	for (const auto &type : node.type_arguments)
+		type->accept(*this);
 	for (auto &arg : node.arguments)
 	{
 		if (arg)
@@ -1085,6 +1087,12 @@ void x::copy_visitor::visit(template_declaration &node)
 {
 	auto _node = std::make_shared<template_declaration>(node.line(), node.column());
 	_node->name = node.name;
+	_node->access_modifier = node.access_modifier;
+	if (node.function)
+	{
+		node.function->accept(*this);
+		_node->function = std::dynamic_pointer_cast<x::function_declaration>(pop());
+	}
 	for (auto &type : node.types)
 	{
 		if (type)
@@ -1555,6 +1563,11 @@ void x::copy_visitor::visit(call_expression &node)
 	{
 		node.callee->accept(*this);
 		_node->callee = std::dynamic_pointer_cast<x::expression>(pop());
+	}
+	for (const auto &type : node.type_arguments)
+	{
+		type->accept(*this);
+		_node->type_arguments.push_back(std::dynamic_pointer_cast<x::type_node>(pop()));
 	}
 	for (auto &arg : node.arguments)
 	{

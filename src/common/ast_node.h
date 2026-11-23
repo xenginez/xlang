@@ -332,6 +332,7 @@ namespace x
 		template_declaration(size_t line, size_t column) : declaration(x::astnode_t::template_declaration, line, column) {}
 		std::string name;
 		std::vector<std::shared_ptr<x::type_node>> types;
+		std::shared_ptr<x::function_declaration> function;
 		std::shared_ptr<x::type_node> base_class;
 		std::vector<std::shared_ptr<x::type_node>> interfaces;
 		std::vector<std::shared_ptr<x::ast_node>> members;
@@ -593,6 +594,7 @@ namespace x
 		call_expression(size_t line, size_t column) : expression(x::astnode_t::call_expression, line, column) {}
 		std::shared_ptr<ast_node> callee;
 		std::vector<std::shared_ptr<expression>> arguments;
+		std::vector<std::shared_ptr<type_node>> type_arguments;
 		void accept(ast_visitor &visitor) override;
 	};
 

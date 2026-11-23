@@ -1628,3 +1628,61 @@ expect_command(1 "" "'as' requires a nullable object, class or interface target"
 
 file(WRITE "${work}/reflect_void.x" "func f() {} func main() { var name = typeof(f()); }")
 expect_command(1 "" "typeof requires a value" "${XC}" reflect_void.x)
+
+file(WRITE "${work}/dependencies/function_templates.x" [=[
+public namespace shared {
+	public template<T> func repeat(value: T, count: int32) -> T[] {
+		var result = new T[](count);
+		for (var i = 0; i < count; i++) { result[i] = value; }
+		return result;
+	}
+	template<T> func hidden(value: T) -> T { return value; }
+}
+]=])
+file(WRITE "${work}/function_templates.x" [=[
+import "./dependencies/function_templates.x" as dep;
+
+template<T> func get(value: T, count: int32) -> T {
+	if (count == 0) { return value; }
+	return get<T>(value, count - 1);
+}
+
+template<T, U> func pair(first: T, second: U) -> T, U { return first, second; }
+
+template<T> func snapshot(value: T) -> func() -> T {
+	return func([value]) -> T { return value; };
+}
+
+func main() -> int32 {
+	var n = 0;
+	var flag = false;
+	tuple(n, flag) = pair<int32, bool>(get<int32>(41, 2), get<bool>(true, 1));
+	var callback = snapshot<int32>(n);
+	var truth = snapshot<bool>(flag);
+	var rows = dep.shared.repeat<int32[]>([1], 2);
+	if (truth() && n < (42) && len(rows[0]) == 1 && get<int32>(n, 0) == 41) {
+		return callback() + rows[1][0];
+	}
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" function_templates.x)
+expect_command(42 "" "^$" "${X}" run function_templates.xmod)
+
+file(WRITE "${work}/private_function_template.x" [=[
+import "./dependencies/function_templates.x" as dep;
+func main() { dep.shared.hidden<int32>(0); }
+]=])
+expect_command(1 "" "function template 'dep.shared.hidden' is private" "${XC}" private_function_template.x)
+
+file(WRITE "${work}/function_template_arity.x" [=[
+template<T> func f(x: T) -> T { return x; }
+func main() { f<int32, bool>(0); }
+]=])
+expect_command(1 "" "function template 'f' expects 1 type argument" "${XC}" function_template_arity.x)
+
+file(WRITE "${work}/function_template_bad_type.x" [=[
+template<T> func plus(x: T) -> T { return x + x; }
+func main() { plus<bool>(true); }
+]=])
+expect_command(1 "" "expected int32, got bool" "${XC}" function_template_bad_type.x)

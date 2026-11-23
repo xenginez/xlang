@@ -33,7 +33,7 @@ namespace
 	public:
 		explicit hir_lowering(std::span<const source_module> sources)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _named_types(sources.size()), _globals(sources.size()),
+			  _functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()), _globals(sources.size()),
 			  _global_definitions(sources.size()), _io_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
@@ -60,11 +60,13 @@ namespace
 			if (!_module->globals.empty())
 				initialize_globals();
 
-			for (const auto &definition : _definitions)
+			for (std::size_t i = 0; i < _definitions.size(); ++i)
 			{
+				const auto definition = _definitions[i];
 				_source_index = definition.source_index;
 				_function = definition.function;
 				_namespace = definition.scope;
+				_type_bindings = definition.types;
 				_scopes.emplace_back();
 				std::shared_ptr<hir_block_stmt> initializers;
 				if (_function->is_constructor)
@@ -80,6 +82,8 @@ namespace
 		std::shared_ptr<hir_module> result() { return std::move(_module); }
 
 	private:
+		using type_bindings = std::map<std::string, std::shared_ptr<hir_type>>;
+
 		struct definition
 		{
 			const function_declaration *source;
@@ -87,6 +91,39 @@ namespace
 			std::size_t source_index;
 			std::string scope;
 			const class_declaration *class_source = nullptr;
+			type_bindings types;
+		};
+
+		struct function_template
+		{
+			const template_declaration *source;
+			std::size_t source_index;
+			std::string scope;
+			std::vector<std::string> parameters;
+			mutable std::map<std::vector<const hir_type *>, hir_function *> instances;
+		};
+
+		class type_environment
+		{
+		public:
+			type_environment(hir_lowering &owner, std::size_t index, const std::string &scope, type_bindings bindings)
+				: _owner(owner), _source(std::exchange(owner._source_index, index)),
+				  _scope(std::exchange(owner._namespace, scope)), _bindings(std::exchange(owner._type_bindings, std::move(bindings)))
+			{
+			}
+
+			~type_environment()
+			{
+				_owner._source_index = _source;
+				_owner._namespace = std::move(_scope);
+				_owner._type_bindings = std::move(_bindings);
+			}
+
+		private:
+			hir_lowering &_owner;
+			std::size_t _source;
+			std::string _scope;
+			type_bindings _bindings;
 		};
 
 		struct class_definition
@@ -208,6 +245,8 @@ namespace
 			{
 				if (name == "int")
 					return _module->type_int32;
+				if (const auto bound = _type_bindings.find(name); bound != _type_bindings.end())
+					return bound->second;
 				if (const auto resolved = find_named_type(node, name))
 				{
 					if (resolved->is_void() && !allow_void)
@@ -385,6 +424,11 @@ namespace
 					declare_types(*member, scope + ns->name + ".");
 				return;
 			}
+			if (const auto *generic = dynamic_cast<const template_declaration *>(&node); generic && generic->function)
+			{
+				register_function_template(*generic, scope);
+				return;
+			}
 			if (const auto *alias = dynamic_cast<const using_node *>(&node))
 			{
 				if (!alias->attributes.empty())
@@ -472,6 +516,28 @@ namespace
 				fail(source, std::format("duplicate type '{}'", fullname));
 		}
 
+		void register_function_template(const template_declaration &source, const std::string &scope)
+		{
+			if (!source.attributes.empty())
+				fail(source, "template attributes are not supported");
+			if (!source.function->body)
+				fail(source, "a function template requires a body");
+			std::vector<std::string> parameters;
+			std::set<std::string> names;
+			for (const auto &parameter : source.types)
+			{
+				const auto *name = dynamic_cast<const identifier_type *>(parameter.get());
+				if (!name || name->name == "int")
+					fail(*parameter, "expected a template parameter name");
+				if (!names.insert(name->name).second)
+					fail(*parameter, std::format("duplicate template parameter '{}'", name->name));
+				parameters.push_back(name->name);
+			}
+			if (!_function_templates[_source_index].emplace(scope + source.name,
+				function_template{&source, _source_index, scope, std::move(parameters), {}}).second)
+				fail(source, std::format("duplicate function template '{}'", scope + source.name));
+		}
+
 		void declare(const ast_node &node, const std::string &scope)
 		{
 			if (const auto *import = dynamic_cast<const import_node *>(&node))
@@ -492,6 +558,8 @@ namespace
 
 			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration ||
 				node.ast_type() == astnode_t::interface_declaration || node.ast_type() == astnode_t::using_node)
+				return;
+			if (const auto *generic = dynamic_cast<const template_declaration *>(&node); generic && generic->function)
 				return;
 			if (const auto *global = dynamic_cast<const variable_declaration *>(&node))
 			{
@@ -659,7 +727,7 @@ namespace
 			}
 			function->set_fullname(qualified + ")");
 			if (!function->is_abstract)
-				_definitions.push_back({&source, function.get(), _source_index, scope, class_source});
+				_definitions.push_back({&source, function.get(), _source_index, scope, class_source, _type_bindings});
 			_module->add_function(function);
 			return function;
 		}
@@ -1878,7 +1946,8 @@ namespace
 
 		std::shared_ptr<hir_expression> lower_closure(const closure_expression &source)
 		{
-			if (const auto cached = _closures.find(&source); cached != _closures.end())
+			const auto site = std::pair<const hir_function *, const closure_expression *>{_function, &source};
+			if (const auto cached = _closures.find(site); cached != _closures.end())
 				return cached->second;
 			auto node = at<hir_closure_expr>(source);
 			auto function = std::make_shared<hir_function>("<closure>");
@@ -1945,7 +2014,7 @@ namespace
 			restore();
 			node->target = function.get();
 			_module->add_function(std::move(function));
-			_closures.emplace(&source, node);
+			_closures.emplace(site, node);
 			return node;
 		}
 
@@ -1969,10 +2038,46 @@ namespace
 			return node;
 		}
 
+		hir_function *specialize_function(const call_expression &input, const std::string &name)
+		{
+			const auto [generic, imported] = find_name(name, _function_templates);
+			if (!generic)
+				fail(input, std::format("unknown function template '{}'", name));
+			if (imported && generic->source->access_modifier != access_modifier_t::public_)
+				fail(input, std::format("function template '{}' is private to its source module", name));
+			if (input.type_arguments.size() != generic->parameters.size())
+				fail(input, std::format("function template '{}' expects {} type argument(s)", name, generic->parameters.size()));
+
+			type_bindings bindings;
+			std::vector<const hir_type *> key;
+			for (std::size_t i = 0; i < input.type_arguments.size(); ++i)
+			{
+				auto argument = type(*input.type_arguments[i], false);
+				key.push_back(argument.get());
+				bindings.emplace(generic->parameters[i], std::move(argument));
+			}
+			if (const auto existing = generic->instances.find(key); existing != generic->instances.end())
+				return existing->second;
+			if (_specialization_count >= 4096)
+				fail(input, "template specialization limit exceeded");
+
+			const auto instance_name = std::format("{}{}<{}>", generic->scope, generic->source->name, ++_specialization_count);
+			const type_environment context(*this, generic->source_index, generic->scope, std::move(bindings));
+			auto *function = declare_function(*generic->source->function, generic->scope, instance_name).get();
+			generic->instances.emplace(std::move(key), function);
+			return function;
+		}
+
 		std::shared_ptr<hir_expression> lower_call(const call_expression &input)
 		{
 			const auto name = qualified_name(*input.callee);
 			auto node = at<hir_call_expr>(input);
+			if (!input.type_arguments.empty())
+			{
+				auto *target = specialize_function(input, name);
+				set_call_target(*node, resolve_overload(input, name, {target}, input.arguments));
+				return node;
+			}
 			const auto *member = dynamic_cast<const member_expression *>(input.callee.get());
 			if (!name.empty())
 			{
@@ -2437,9 +2542,10 @@ namespace
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, named_type>> _named_types;
+		std::vector<std::map<std::string, function_template>> _function_templates;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _tuple_types;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _function_types;
-		std::map<const closure_expression *, std::shared_ptr<hir_expression>> _closures;
+		std::map<std::pair<const hir_function *, const closure_expression *>, std::shared_ptr<hir_expression>> _closures;
 		std::map<const hir_type *, std::size_t> _aggregate_depths;
 		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
 		std::vector<std::vector<global_definition>> _global_definitions;
@@ -2456,6 +2562,8 @@ namespace
 		std::size_t _source_index = 0;
 		std::size_t _alias_depth = 0;
 		std::size_t _closure_count = 0;
+		std::size_t _specialization_count = 0;
+		type_bindings _type_bindings;
 		bool _in_defer = false;
 		bool _in_finally = false;
 		std::string _namespace;

@@ -82,6 +82,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `func(int32) -> int32` 是函数值的类型。可将模块函数赋给变量、作为参数传递或返回，重载函数需要明确签名。`func([offset], n: int32) -> int32 { return offset + n; }` 创建闭包。捕获列表中的局部变量和参数在创建时按值捕获，闭包内的捕获绑定只读。捕获的数组和对象仍共享原引用。
 
+`template<T> func identity(value: T) -> T { return value; }` 声明泛型函数。用 `identity<int32>(42)` 显式提供类型实参，其中 `<` 紧跟函数名。编译器为每组使用到的具体类型生成并复用一份实现。`public template<T> func` 可通过导入调用。
+
 下文记录完整语言设计。泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述

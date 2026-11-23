@@ -94,6 +94,7 @@ namespace x
 		std::shared_ptr<x::expression> parse_multiplicative();
 		std::shared_ptr<x::expression> parse_unary();
 		std::shared_ptr<x::expression> parse_postfix();
+		bool starts_template_call() const;
 		std::shared_ptr<x::expression> parse_closure();
 		std::shared_ptr<x::expression> parse_primary();
 

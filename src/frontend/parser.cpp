@@ -1,5 +1,6 @@
 #include "parser.h"
 
+#include <algorithm>
 #include <charconv>
 
 #include "logger.h"
@@ -638,6 +639,9 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 	{
 		declaration->attributes = attributes;
 		declaration->access_modifier = access_modifier;
+		if (auto function_template = std::dynamic_pointer_cast<x::template_declaration>(declaration);
+			function_template && function_template->function)
+			function_template->function->access_modifier = access_modifier;
 	}
 
 	return declaration;
@@ -985,13 +989,16 @@ std::shared_ptr<x::declaration> x::parser::parse_template_declaration()
 
 	auto template_node = std::make_shared<x::template_declaration>(prev().line(), prev().column());
 
-	if (!match(x::token_t::identifier))
+	const bool function_template = check(x::operator_t::less_);
+	if (!function_template)
 	{
-		error("expected identifier after 'template'");
-		return template_node;
+		if (!match(x::token_t::identifier))
+		{
+			error("expected identifier after 'template'");
+			return template_node;
+		}
+		template_node->name = prev().value();
 	}
-
-	template_node->name = prev().value();
 
 	if (!match(x::operator_t::less_))
 	{
@@ -1013,6 +1020,16 @@ std::shared_ptr<x::declaration> x::parser::parse_template_declaration()
 	if (!match(x::operator_t::gre_))
 	{
 		error("expected '>' at the end of template type parameter list");
+		return template_node;
+	}
+
+	if (function_template)
+	{
+		template_node->function = std::dynamic_pointer_cast<x::function_declaration>(parse_function_declaration());
+		if (!template_node->function)
+			error("expected function after template parameter list");
+		else
+			template_node->name = template_node->function->name;
 		return template_node;
 	}
 
@@ -2418,10 +2435,30 @@ std::shared_ptr<x::expression> x::parser::parse_postfix()
 
 	while (expr)
 	{
-		if (check(x::operator_t::leftparent_))
+		const bool template_call = starts_template_call();
+		if (template_call || check(x::operator_t::leftparent_))
 		{
 			auto call = std::make_shared<x::call_expression>(expr->line(), expr->column());
 			call->callee = expr;
+			if (template_call)
+			{
+				get();
+				do
+				{
+					auto argument = parse_type_node();
+					if (!argument)
+					{
+						error("expected a template type argument");
+						return call;
+					}
+					call->type_arguments.push_back(std::move(argument));
+				} while (match(x::operator_t::comma_));
+				if (!match(x::operator_t::gre_))
+				{
+					error("expected '>' after template type arguments");
+					return call;
+				}
+			}
 			call->arguments = parse_arguments();
 			expr = call;
 		}
@@ -2468,6 +2505,40 @@ std::shared_ptr<x::expression> x::parser::parse_postfix()
 	}
 
 	return expr;
+}
+
+bool x::parser::starts_template_call() const
+{
+	if (!check(x::operator_t::less_) || _current == 0)
+		return false;
+	const auto &name = _tokens[_current - 1];
+	if (!name.is_identifier() || name.line() != peek().line())
+		return false;
+	const auto text = name.value();
+	const auto width = std::count_if(text.begin(), text.end(),
+		[](unsigned char byte) { return (byte & 0xc0) != 0x80; });
+	if (name.column() + width != peek().column())
+		return false;
+
+	std::size_t depth = 1;
+	for (std::size_t i = _current + 1; i + 1 < _tokens.size(); ++i)
+	{
+		const auto &token = _tokens[i];
+		if (token.is(x::operator_t::less_))
+		{
+			if (++depth > 128)
+				return false;
+		}
+		else if (token.is(x::operator_t::gre_))
+		{
+			if (--depth == 0)
+				return _tokens[i + 1].is(x::operator_t::leftparent_);
+		}
+		else if (token.is(x::operator_t::semicolon_) || token.is(x::operator_t::leftbrace_) ||
+			token.is(x::operator_t::rightbrace_))
+			return false;
+	}
+	return false;
 }
 
 std::shared_ptr<x::expression> x::parser::parse_primary()
