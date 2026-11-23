@@ -26,8 +26,9 @@ int main(int argc, char **argv)
 
 	try
 	{
-		const auto mod = x::load_module(x::utf8_path(module_path));
-		return x::execute(*mod, std::cout);
+		const auto path = x::utf8_path(module_path);
+		const auto mod = x::load_module(path);
+		return x::execute(*mod, std::cout, std::filesystem::absolute(path).parent_path());
 	}
 	catch (const std::exception &error)
 	{

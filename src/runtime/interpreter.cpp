@@ -17,7 +17,9 @@
 #include <utility>
 
 #include "common/bytecode.h"
+#include "common/module_file.h"
 #include "common/numeric.h"
+#include "foreign.h"
 #include "gc.h"
 
 namespace
@@ -218,6 +220,7 @@ namespace
 		std::uint32_t local_count;
 		std::vector<value_type> parameters;
 		value_type result;
+		std::optional<foreign_signature> foreign;
 	};
 
 	struct exception_handler
@@ -781,7 +784,8 @@ namespace
 	class interpreter
 	{
 	public:
-		interpreter(const module &mod, std::ostream &output) : _module(mod), _output(output)
+		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory)
+			: _module(mod), _output(output), _foreign(module_directory)
 		{
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
@@ -833,9 +837,10 @@ namespace
 				validate_function(mod, fn);
 				_functions.push_back(std::move(fn));
 			}
+			read_foreign_functions();
 
 			const auto &entry = _functions[entry_index(mod)];
-			if (!entry.parameters.empty() || entry.result.array_index || entry.result.enum_index || entry.result.object_index
+			if (entry.foreign || !entry.parameters.empty() || entry.result.array_index || entry.result.enum_index || entry.result.object_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
 			_root = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
@@ -1145,6 +1150,50 @@ namespace
 		}
 
 	private:
+		void read_foreign_functions()
+		{
+			bool found = false;
+			for (const auto &metadata : _module._custom.entries)
+			{
+				if (metadata.name != foreign_functions_section_name)
+					continue;
+				if (found || metadata.data.size() % (3 * sizeof(std::uint32_t)) != 0)
+					invalid("invalid foreign function metadata");
+				found = true;
+				int offset = 0;
+				while (static_cast<std::size_t>(offset) < metadata.data.size())
+				{
+					const auto index = read_u32(metadata.data, offset);
+					const auto library_index = read_u32(metadata.data, offset);
+					const auto symbol_index = read_u32(metadata.data, offset);
+					if (index >= _functions.size() || _functions[index].foreign ||
+						library_index >= _module._string.strings.size() || symbol_index >= _module._string.strings.size())
+						invalid("invalid foreign function index");
+					auto &function = _functions[index];
+					const auto &library = _module._string.strings[library_index];
+					const auto &symbol = _module._string.strings[symbol_index];
+					if (library.empty() || symbol.empty() || library.find('\0') != std::string::npos ||
+						symbol.find('\0') != std::string::npos)
+						invalid("invalid foreign library or symbol name");
+					const auto path = utf8_path(library);
+					const auto extension = path.extension();
+					if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
+						invalid("invalid foreign library path");
+					foreign_signature signature{library, symbol, {}, function.result.base};
+					if (function.result.base != basetype_t::void_ &&
+						(!foreign_scalar(function.result.base) || function.result != value_type{function.result.base}))
+						invalid("unsupported foreign result type");
+					for (const auto &parameter : function.parameters)
+					{
+						if (!foreign_scalar(parameter.base) || parameter != value_type{parameter.base})
+							invalid("unsupported foreign parameter type");
+						signature.parameters.push_back(parameter.base);
+					}
+					function.foreign = std::move(signature);
+				}
+			}
+		}
+
 		void prepare_allocation(std::size_t cost, const std::size_t &used, std::size_t limit,
 			const char *failure, std::span<const value> extra_roots = {})
 		{
@@ -1667,6 +1716,8 @@ namespace
 		void spawn_task(std::uint32_t function_index, std::uint32_t type_index)
 		{
 			const auto &target = _functions[function_index];
+			if (target.foreign)
+				invalid("cannot spawn a native function directly");
 			if (target.result != task_result(_module, type_index))
 				invalid("task type does not match function result");
 			const auto count = target.parameters.size();
@@ -1763,16 +1814,60 @@ namespace
 			const auto stack_base = _active->frames.empty() ? 0 : _active->frames.back().stack_base;
 			if (count > _active->stack.size() - stack_base)
 				invalid("not enough arguments on the operand stack");
-			const auto slots = count + target.local_count;
-			if (_active->frames.size() >= max_frames || slots > max_values - _slot_count)
-				invalid("call stack limit exceeded");
 			const auto base = _active->stack.size() - count;
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, _active->stack[base + i], target.parameters[i]);
+			if (target.foreign)
+			{
+				call_foreign(*target.foreign, base);
+				return;
+			}
+			const auto slots = count + target.local_count;
+			if (_active->frames.size() >= max_frames || slots > max_values - _slot_count)
+				invalid("call stack limit exceeded");
 			_active->frames.push_back({&target, base,
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
 			_active->stack.resize(base);
 			_slot_count += slots;
+		}
+
+		void call_foreign(const foreign_signature &signature, std::size_t base)
+		{
+			std::vector<foreign_value> arguments;
+			for (std::size_t i = base; i < _active->stack.size(); ++i)
+			{
+				const auto &input = _active->stack[i];
+				if (const auto *small = std::get_if<std::int32_t>(&input))
+					arguments.push_back({.integer = static_cast<std::uint64_t>(static_cast<std::int64_t>(*small))});
+				else if (const auto *wide = std::get_if<wide_integer>(&input))
+					arguments.push_back({.integer = wide->bits});
+				else if (const auto *boolean = std::get_if<bool>(&input))
+					arguments.push_back({.integer = *boolean});
+				else if (const auto *floating = std::get_if<floating_value>(&input))
+					arguments.push_back({.number = floating->number});
+				else
+				{
+					const auto text = std::get<string_value>(input).text;
+					if (text.find('\0') != std::string_view::npos)
+						invalid("native C string arguments cannot contain NUL bytes");
+					arguments.push_back({.text = std::string(text)});
+				}
+			}
+			const auto returned = _foreign.call(signature, arguments);
+			_active->stack.resize(base);
+			if (signature.result == basetype_t::void_)
+				return;
+			if (signature.result == basetype_t::bool_)
+				push(returned.integer != 0);
+			else if (const auto *integer = integer_format_of(signature.result))
+				push(checked_integer(*integer, split_integer(*integer, returned.integer)));
+			else if (const auto *floating = floating_format_of(signature.result))
+				push(checked_floating(*floating, returned.number));
+			else
+			{
+				auto *storage = allocate_string(returned.text, {});
+				push(string_value{storage->text, storage});
+			}
 		}
 
 		void push(value input)
@@ -2003,6 +2098,7 @@ namespace
 
 		const module &_module;
 		std::ostream &_output;
+		foreign_runtime _foreign;
 		std::vector<function> _functions;
 		std::vector<bool> _abstract_classes;
 		std::vector<bool> _public_fields;
@@ -2027,7 +2123,7 @@ namespace
 	};
 }
 
-std::int32_t x::execute(const module &mod, std::ostream &output)
+std::int32_t x::execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory)
 {
-	return interpreter(mod, output).run();
+	return interpreter(mod, output, module_directory).run();
 }

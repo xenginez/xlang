@@ -2874,9 +2874,9 @@ std::shared_ptr<x::attribute_node> x::parser::parse_attribute()
 	{
 		if (check(x::token_t::identifier))
 		{
-			auto attribute_node = std::make_shared<x::attribute_node>(prev().line(), prev().column());
-
-			attribute_node->name = prev().value();
+			const auto name = get();
+			auto attribute_node = std::make_shared<x::attribute_node>(name.line(), name.column());
+			attribute_node->name = name.value();
 
 			if (match(x::operator_t::assign_))
 			{

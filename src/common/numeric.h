@@ -75,6 +75,12 @@ namespace x
 		return nullptr;
 	}
 
+	constexpr bool foreign_scalar(basetype_t type)
+	{
+		return integer_format_of(type) || type == basetype_t::bool_ || type == basetype_t::string_ ||
+			type == basetype_t::float32_ || type == basetype_t::float64_;
+	}
+
 	inline std::optional<double> round_floating(const floating_format &format, double value)
 	{
 		if (!std::isfinite(value))

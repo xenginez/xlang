@@ -1,0 +1,22 @@
+import "./@library@", type=dynamic as ffi;
+import "std.io" as io;
+
+[extern = "ffi.mix"]
+func mix(a: int32, b: float32, c: float64, d: uint64, e: int16, f: bool) -> float64;
+[extern = "ffi.narrow"]
+func narrow() -> int8;
+[extern = "ffi.record_value"]
+func record(value: int32);
+[extern = "ffi.read_value"]
+func read() -> int32;
+[extern = "ffi.echo_text"]
+func echo(text: string) -> string;
+
+func main() -> int32 {
+	var callback = read;
+	var n = mix(30, 2.5, 3.5, 18446744073709551615, -1, true);
+	record(cast<int32>(n));
+	if (narrow() != -7) { return 0; }
+	io.println(echo("x" + "lang"));
+	return callback() + 1;
+}

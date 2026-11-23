@@ -197,6 +197,8 @@ namespace x
 
 	public:
 		bool is_external = false;
+		std::string foreign_library;
+		std::string foreign_symbol;
 		bool is_native = false;
 		bool is_virtual = false;
 		bool is_override = false;

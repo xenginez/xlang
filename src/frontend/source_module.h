@@ -15,6 +15,7 @@ namespace x
 	{
 		std::shared_ptr<program_node> program;
 		std::map<std::string, std::size_t> dependencies;
+		std::map<std::string, std::string> foreign_libraries;
 	};
 
 	// Module zero is the root source. Dependencies are resolved relative to the importer.

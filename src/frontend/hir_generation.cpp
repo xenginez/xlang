@@ -826,16 +826,19 @@ namespace
 			const auto *contract = dynamic_cast<hir_interface_decl *>(owner);
 			const auto *object = dynamic_cast<hir_class_decl *>(owner);
 			const bool abstract_method = source.qualifiers & qualified_t::abstract_;
+			const bool is_foreign = source.attributes.size() == 1 && source.attributes.front()->name == "extern";
 			if (contract && (source.body || source.is_constructor || source.qualifiers != qualified_t::none_
 				|| source.access_modifier != access_modifier_t::public_))
 				fail(source, "interface members must be public method signatures");
 			if (abstract_method && (!object || !object->is_abstract || source.body ||
 				(source.qualifiers & (qualified_t::static_ | qualified_t::final_))))
 				fail(source, "abstract methods require an abstract class, no body and no static or final modifier");
-			if (!contract && !abstract_method && (!source.body || source.body->ast_type() != astnode_t::block_statement))
+			if (!contract && !abstract_method && !is_foreign && (!source.body || source.body->ast_type() != astnode_t::block_statement))
 				fail(source, "function declarations must have a body");
-			if (!source.attributes.empty())
+			if (!source.attributes.empty() && !is_foreign)
 				fail(source, "function attributes are not supported");
+			if (is_foreign && (owner || source.body || source.is_constructor || source.qualifiers != qualified_t::none_))
+				fail(source, "extern requires a module function signature without a body or modifiers");
 			const bool overrides = source.qualifiers & qualified_t::override_;
 			const bool virtual_method = source.qualifiers & qualified_t::virtual_;
 			const bool static_method = source.qualifiers & qualified_t::static_;
@@ -859,6 +862,7 @@ namespace
 			function->is_override = overrides;
 			function->is_static = static_method;
 			function->is_async = async_function;
+			function->is_external = is_foreign;
 			if (owner)
 			{
 				function->parent = owner;
@@ -885,6 +889,8 @@ namespace
 			}
 			if (const auto *operation = dynamic_cast<const operator_declaration *>(&source))
 				validate_operator(*operation, *function);
+			if (is_foreign)
+				bind_foreign(source, *function);
 			auto qualified = (_source_index == 0 ? fullname : function->source_path + ":" + fullname) + "(";
 			for (std::size_t i = 0; i < function->parameters.size(); ++i)
 			{
@@ -893,10 +899,33 @@ namespace
 				qualified += function->parameters[i]->type->fullname;
 			}
 			function->set_fullname(qualified + ")");
-			if (!function->is_abstract)
+			if (!function->is_abstract && !is_foreign)
 				_definitions.push_back({&source, function.get(), _source_index, scope, class_source, _type_bindings});
 			_module->add_function(function);
 			return function;
+		}
+
+		void bind_foreign(const function_declaration &source, hir_function &function)
+		{
+			const auto *binding = dynamic_cast<const string_literal *>(source.attributes.front()->argument.get());
+			if (!binding || binding->value.find('\0') != std::string::npos)
+				fail(source, "extern requires a string in the form 'library.symbol'");
+			const auto dot = binding->value.find('.');
+			if (dot == std::string::npos || dot == 0 || dot + 1 == binding->value.size())
+				fail(source, "extern requires a string in the form 'library.symbol'");
+			const auto alias = binding->value.substr(0, dot);
+			const auto &libraries = _sources[_source_index].foreign_libraries;
+			const auto library = libraries.find(alias);
+			if (library == libraries.end())
+				fail(source, std::format("unknown native library alias '{}'", alias));
+			const auto compatible = [](const auto &type) { return type->is_base() && foreign_scalar(type->base_type); };
+			for (const auto &parameter : function.parameters)
+				if (!compatible(parameter->type))
+					fail(source, "extern parameters require C-compatible scalar types");
+			if (!function.return_type->is_void() && !compatible(function.return_type))
+				fail(source, "extern results require void or a C-compatible scalar type");
+			function.foreign_library = library->second;
+			function.foreign_symbol = binding->value.substr(dot + 1);
 		}
 
 		static std::string_view operator_name(operator_t op, std::size_t arity)

@@ -88,9 +88,21 @@ namespace
 				{
 					if (!aliases.insert(import->alias).second)
 						throw std::runtime_error("duplicate import alias '" + import->alias + "'");
-					if (import->import_type != import_t::source_ || !import->version.empty()
-						|| import->arch != arch_t::none || import->platform != platform_t::none)
-						throw std::runtime_error("only local .x sources and built-in modules can be imported");
+					if (!import->version.empty() || import->arch != arch_t::none || import->platform != platform_t::none)
+						throw std::runtime_error("import version, architecture and platform filters are not supported");
+					if (import->import_type == import_t::dynamic_)
+					{
+						if (import->source.find('\0') != std::string::npos)
+							throw std::runtime_error("import paths cannot contain NUL bytes");
+						const auto path = utf8_path(import->source);
+						const auto extension = path.extension();
+						if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
+							throw std::runtime_error("expected a relative .dll, .so or .dylib path");
+						_sources[index].foreign_libraries.emplace(import->alias, import->source);
+						continue;
+					}
+					if (import->import_type != import_t::source_)
+						throw std::runtime_error("only source and dynamic library imports are supported");
 					if (import->source == "std.io" || import->source == "std.async")
 						continue;
 					if (import->source.find('\0') != std::string::npos)

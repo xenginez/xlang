@@ -12,6 +12,7 @@ namespace x
 	inline constexpr std::string_view entry_section_name = "entry";
 	inline constexpr std::string_view abstract_classes_section_name = "abstract_classes";
 	inline constexpr std::string_view public_fields_section_name = "public_fields";
+	inline constexpr std::string_view foreign_functions_section_name = "foreign_functions";
 
 	// Version 1 has a one-byte opcode followed by a little-endian u32
 	// when an operand is present. Jump targets are byte offsets in the function,

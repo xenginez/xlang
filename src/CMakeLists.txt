@@ -18,4 +18,11 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/end_to_end.cmake)
+	if(XLANG_ENABLE_FFI)
+		add_library(xlang_foreign_fixture SHARED ../tests/foreign_fixture.c)
+		add_test(NAME xlang.foreign_calls
+			COMMAND ${CMAKE_COMMAND}
+			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> -DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture>
+			-P ${PROJECT_SOURCE_DIR}/tests/foreign_calls.cmake)
+	endif()
 endif()
