@@ -982,3 +982,40 @@ expect_command(1 "" "int32 arithmetic overflow" "${X}" run overflow_shift.xmod)
 
 file(WRITE "${work}/bad_bitwise.x" "func main() { var x = ~true; }")
 expect_command(1 "" "expected int32, got bool" "${XC}" bad_bitwise.x)
+
+file(WRITE "${work}/concatenation.x" [=[
+import "std.io" as io;
+
+class Message {
+	public var text: string;
+}
+
+func join(a: string, b: string) -> string { return a + b; }
+
+func main() -> int32 {
+	var msg = Message();
+	msg.text += join("Hello", ", ");
+	var words = new string[](1);
+	words[0] += join("xlang", "!");
+	var result = msg.text + words[0];
+	io.println(result);
+	switch (result) {
+		case "Hello, xlang!": return 42;
+		default: return 0;
+	}
+}
+]=])
+expect_command(0 "" "^$" "${XC}" concatenation.x)
+expect_command(42 "Hello, xlang!\n" "^$" "${X}" run concatenation.xmod)
+
+file(WRITE "${work}/mixed_concatenation.x" "func main() { var x = \"xlang\" + 1; }")
+expect_command(1 "" "expected string, got int32" "${XC}" mixed_concatenation.x)
+
+file(WRITE "${work}/string_limit.x" [=[
+func main() {
+	var s = "x";
+	for (var i = 0; i < 24; i++) { s += s; }
+}
+]=])
+expect_command(0 "" "^$" "${XC}" string_limit.x)
+expect_command(1 "" "string allocation limit exceeded" "${X}" run string_limit.xmod)

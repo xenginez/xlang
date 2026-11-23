@@ -456,6 +456,7 @@ namespace x
 
 		isinst_,
 		trycast_,
+		concat_str_,
 	};
 
 	enum class cast_mode

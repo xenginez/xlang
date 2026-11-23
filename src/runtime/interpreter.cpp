@@ -18,13 +18,39 @@ namespace
 	struct object_storage;
 	using array_ref = std::shared_ptr<array_storage>;
 	using object_ref = object_storage *;
+	struct string_storage
+	{
+		std::string text;
+		std::size_t &live_bytes;
+
+		string_storage(std::string_view left, std::string_view right, std::size_t &used)
+			: live_bytes(used)
+		{
+			text.reserve(left.size() + right.size());
+			text.append(left);
+			text.append(right);
+			live_bytes += text.size();
+		}
+
+		string_storage(const string_storage &) = delete;
+		string_storage &operator=(const string_storage &) = delete;
+		~string_storage() { live_bytes -= text.size(); }
+	};
+	struct string_value
+	{
+		std::string_view text;
+		// Literals borrow module storage. Concatenated strings share their allocation.
+		std::shared_ptr<const string_storage> storage;
+
+		bool operator==(const string_value &other) const { return text == other.text; }
+	};
 	struct enum_value
 	{
 		std::uint32_t type_index;
 		std::int32_t number;
 		bool operator==(const enum_value &) const = default;
 	};
-	using value = std::variant<std::monostate, std::int32_t, bool, std::string_view, array_ref, enum_value, object_ref>;
+	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value, object_ref>;
 
 	struct object_storage
 	{
@@ -107,6 +133,7 @@ namespace
 		case opcode::div_i32_: case opcode::mod_i32_: case opcode::neg_i32_:
 		case opcode::and_: case opcode::or_: case opcode::xor_: case opcode::not_:
 		case opcode::shl_: case opcode::shr_:
+		case opcode::concat_str_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
 		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_: case opcode::conv_i32_:
 			return {op};
@@ -321,7 +348,7 @@ namespace
 	{
 		if (std::holds_alternative<std::int32_t>(input)) return {basetype_t::int32_};
 		if (std::holds_alternative<bool>(input)) return {basetype_t::bool_};
-		if (std::holds_alternative<std::string_view>(input)) return {basetype_t::string_};
+		if (std::holds_alternative<string_value>(input)) return {basetype_t::string_};
 		if (const auto *array = std::get_if<array_ref>(&input))
 			return {(*array)->element_type, true};
 		if (const auto *enumeration = std::get_if<enum_value>(&input))
@@ -349,7 +376,7 @@ namespace
 		{
 		case basetype_t::int32_: return std::int32_t{0};
 		case basetype_t::bool_: return false;
-		case basetype_t::string_: return std::string_view{};
+		case basetype_t::string_: return string_value{};
 		default: invalid("unsupported array element type");
 		}
 	}
@@ -430,7 +457,7 @@ namespace
 				case opcode::ldc_false_: push(false); break;
 				case opcode::ldc_null_: push(static_cast<object_ref>(nullptr)); break;
 				case opcode::ldc_i32_: push(std::bit_cast<std::int32_t>(arg)); break;
-				case opcode::ldc_str_: push(std::string_view(_module._string.strings[arg])); break;
+				case opcode::ldc_str_: push(string_value{_module._string.strings[arg]}); break;
 				case opcode::ldloc_:
 					if (std::holds_alternative<std::monostate>(frame.locals[arg]))
 						invalid("read of uninitialized local slot");
@@ -465,7 +492,7 @@ namespace
 					break;
 				}
 				case opcode::callnative_:
-					_output << pop_as<std::string_view>() << '\n';
+					_output << pop_as<string_value>().text << '\n';
 					if (!_output)
 						invalid("cannot write standard output");
 					break;
@@ -576,6 +603,7 @@ namespace
 				}
 				case opcode::neg_i32_: push(checked_int(-static_cast<std::int64_t>(pop_as<std::int32_t>()))); break;
 				case opcode::not_: push(~pop_as<std::int32_t>()); break;
+				case opcode::concat_str_: concatenate(); break;
 				default: arithmetic(op); break;
 				}
 			}
@@ -787,6 +815,22 @@ namespace
 			invalid("unexpected operand type");
 		}
 
+		void concatenate()
+		{
+			const auto right = pop_as<string_value>();
+			const auto left = pop_as<string_value>();
+			if (left.text.empty() || right.text.empty())
+			{
+				push(left.text.empty() ? right : left);
+				return;
+			}
+			constexpr auto max_string_bytes = module::max_file_size;
+			if (left.text.size() + right.text.size() > max_string_bytes - _string_bytes)
+				invalid("string allocation limit exceeded");
+			auto storage = std::make_shared<string_storage>(left.text, right.text, _string_bytes);
+			push(string_value{storage->text, storage});
+		}
+
 		void arithmetic(opcode op)
 		{
 			const std::int64_t right = pop_as<std::int32_t>();
@@ -828,8 +872,9 @@ namespace
 		std::vector<function> _functions;
 		std::vector<bool> _abstract_classes;
 		std::size_t _object_slots = 0;
-		// Storage records update this counter when the last array reference is released.
+		// Shared storage updates these counters when its last reference is released.
 		std::size_t _array_slots = 0;
+		std::size_t _string_bytes = 0;
 		std::vector<std::unique_ptr<object_storage>> _objects;
 		std::vector<frame> _frames;
 		std::vector<value> _stack;

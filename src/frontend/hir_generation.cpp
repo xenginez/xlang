@@ -1547,7 +1547,11 @@ namespace
 				switch (input.op)
 				{
 				case operator_t::assign_: break;
-				case operator_t::addassign_: case operator_t::subassign_: case operator_t::mulassign_:
+				case operator_t::addassign_:
+					if (node->result_type == _module->type_string)
+						break;
+					[[fallthrough]];
+				case operator_t::subassign_: case operator_t::mulassign_:
 				case operator_t::divassign_: case operator_t::modassign_:
 				case operator_t::andassign_: case operator_t::orassign_: case operator_t::xorassign_:
 				case operator_t::sleftassign_: case operator_t::srightassign_:
@@ -1626,7 +1630,14 @@ namespace
 				require_type(input, node->right->result_type, type);
 			switch (node->op)
 			{
-			case operator_t::add_: case operator_t::sub_: case operator_t::mul_:
+			case operator_t::add_:
+				if (type == _module->type_string)
+				{
+					node->result_type = type;
+					break;
+				}
+				[[fallthrough]];
+			case operator_t::sub_: case operator_t::mul_:
 			case operator_t::div_: case operator_t::mod_:
 			case operator_t::bitand_: case operator_t::bitor_: case operator_t::bitxor_:
 			case operator_t::sleft_: case operator_t::sright_:

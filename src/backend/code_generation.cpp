@@ -269,11 +269,12 @@ namespace
 					throw std::logic_error("unknown native function in MIR");
 			}
 
-			static opcode stack_opcode(instruction operation)
+			static opcode stack_opcode(const mir_instruction &inst)
 			{
-				switch (operation)
+				switch (inst.opcode())
 				{
-				case instruction::inst_add: return opcode::add_i32_;
+				case instruction::inst_add:
+					return inst.result_type->base_type == basetype_t::string_ ? opcode::concat_str_ : opcode::add_i32_;
 				case instruction::inst_sub: return opcode::sub_i32_;
 				case instruction::inst_mul: return opcode::mul_i32_;
 				case instruction::inst_div: return opcode::div_i32_;
@@ -365,7 +366,7 @@ namespace
 				default:
 					for (const auto &arg : args)
 						load(*arg);
-					write(stack_opcode(inst.opcode()));
+					write(stack_opcode(inst));
 					break;
 				}
 				if (inst.result)
