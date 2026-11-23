@@ -73,6 +73,7 @@ bool x::token::is(x::keyword_t keyword) const
 			CASE(func);
 			CASE(enum);
 			CASE(class);
+			CASE(struct);
 			CASE(using);
 			CASE(import);
 			CASE(template);
@@ -297,6 +298,7 @@ x::keyword_t x::token::get_keyword() const
 		CASE(func);
 		CASE(enum);
 		CASE(class);
+		CASE(struct);
 		CASE(using);
 		CASE(import);
 		CASE(template);

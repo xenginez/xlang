@@ -12,7 +12,7 @@
 
 namespace x
 {
-	enum class module_type_kind { primitive, array, tuple, function, task, enumeration, interface_, class_ };
+	enum class module_type_kind { primitive, array, tuple, function, task, enumeration, interface_, class_, structure };
 	struct module_type;
 	using module_type_ref = std::shared_ptr<const module_type>;
 
@@ -44,6 +44,14 @@ namespace x
 		bool operator==(const module_enum_type &other) const { return (*this <=> other) == 0; }
 	};
 
+	struct module_struct_type
+	{
+		std::string name;
+		bool is_public;
+		std::vector<std::pair<std::string, bool>> fields;
+		auto operator<=>(const module_struct_type &) const = default;
+	};
+
 	// Child types are interned before their parent. Comparing child handles tests
 	// structural identity without traversing a potentially shared type graph.
 	struct module_type
@@ -54,6 +62,7 @@ namespace x
 		std::size_t depth = 0;
 		std::optional<module_enum_type> enumeration;
 		std::optional<module_nominal_type> nominal;
+		std::optional<module_struct_type> structure;
 		auto operator<=>(const module_type &) const = default;
 	};
 
@@ -163,6 +172,7 @@ namespace x
 		std::vector<module_type_alias_export> type_aliases;
 		std::vector<module_enum_export> enums;
 		std::vector<module_object_contract> objects;
+		std::vector<std::pair<std::uint32_t, module_type_ref>> structs;
 	};
 
 	std::optional<std::uint32_t> module_function_record(const module &mod, std::string_view name);
@@ -176,6 +186,7 @@ namespace x
 		module_type_ref type(std::uint32_t index);
 		bool is_imported_enum(std::uint32_t index) const;
 		bool is_imported_object(std::uint32_t index) const;
+		bool is_imported_struct(std::uint32_t index) const;
 		module_object_contract object_contract(std::uint32_t index);
 		std::optional<module_signature> function_signature(std::uint32_t index);
 		std::optional<module_global_signature> global_signature(std::uint32_t index);
@@ -220,6 +231,7 @@ namespace x
 
 		const module &_module;
 		module_type_pool &_pool;
+		std::filesystem::path _file;
 		std::vector<cache_entry> _cache;
 		std::map<std::uint32_t, enum_contract> _enums;
 		std::map<std::uint32_t, object_record> _objects;

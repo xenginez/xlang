@@ -37,6 +37,9 @@ namespace
 					if (type->is_abstract && type->imported_object_module.empty())
 						module::write_u32(abstract_classes.data, type_index(*type));
 				}
+			for (const auto &[name, type] : mir.types)
+				if (type->kind == type_kind_t::struct_ && (type->struct_exported || !type->imported_struct_module.empty()))
+					type_index(*type);
 			if (!abstract_classes.data.empty())
 				_module._custom.entries.push_back(std::move(abstract_classes));
 			if (!_public_fields.empty())
@@ -263,6 +266,12 @@ namespace
 					library.entries.push_back({kind::type_, string_index(type->enum_symbol), type_index(*type)});
 				}
 			for (const auto &[name, type] : mir.types)
+				if (!type->imported_struct_module.empty())
+				{
+					auto &library = dependency(type->imported_struct_module);
+					library.entries.push_back({kind::type_, string_index(type->struct_symbol), type_index(*type)});
+				}
+			for (const auto &[name, type] : mir.types)
 				if (!type->imported_object_module.empty())
 				{
 					auto &library = dependency(type->imported_object_module);
@@ -296,6 +305,21 @@ namespace
 				for (const auto &element : type.element_types)
 					tuple.element_types.push_back(type_index(*element));
 				item = {types::type_t::tuple_, std::move(tuple)};
+			}
+			else if (type.kind == type_kind_t::struct_)
+			{
+				types::struct_type record{
+					string_index(type.display_name),
+					type.imported_struct_module.empty() ? no_module_index : string_index(type.imported_struct_module),
+					string_index(type.struct_symbol),
+					type.struct_exported,
+				};
+				for (const auto &field : type.fields)
+				{
+					record.element_types.push_back(type_index(*field.type.lock()));
+					record.fields.push_back({string_index(field.name), field.is_mutable});
+				}
+				item = {types::type_t::struct_, std::move(record)};
 			}
 			else if (type.kind == type_kind_t::function_)
 				item = {types::type_t::function_, signature_type(type.param_types, *type.return_type)};

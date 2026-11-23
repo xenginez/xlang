@@ -1273,6 +1273,39 @@ expect_command(1 "" "duplicate pattern binding 'n'" "${XC}" duplicate_match_bind
 file(WRITE "${work}/wrong_match_shape.x" "func main() -> int32 { return match (1) { (_, _) => 42 }; }")
 expect_command(1 "" "tuple pattern requires a tuple with the same number of elements" "${XC}" wrong_match_shape.x)
 
+file(WRITE "${work}/struct_values.x" [=[
+struct Point { x: int32; y: int32; }
+struct Cell { point: Point; const id: int32; }
+var lookups = 0;
+func index() -> int32 { lookups++; return 0; }
+func bump(p: Point) -> Point { p.x++; return p; }
+func main() -> int32 {
+	var original = Cell(Point(10, 7), 12);
+	var copy = original;
+	copy.point.x += 3;
+	copy.point.y++;
+	var points = [copy.point];
+	points[index()].x += 2;
+	var changed = bump(copy.point);
+	if (original.point != Point(10, 7) || copy.point != Point(13, 8) ||
+		lookups != 1 || typeof(original) != "Cell" || copy.id != 12) { return 0; }
+	return points[0].x + changed.x + original.point.x + new Point(3, 0).x;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" struct_values.x)
+expect_command(42 "" "^$" "${X}" run struct_values.xmod)
+
+file(WRITE "${work}/struct_recursive.x" "struct Node { children: Node[]; } func main() {}")
+expect_command(1 "" "recursive struct value layout" "${XC}" struct_recursive.x)
+file(WRITE "${work}/struct_recursive_signature.x" "struct Node { make: func() -> Node; } func main() {}")
+expect_command(1 "" "recursive struct value layout" "${XC}" struct_recursive_signature.x)
+file(WRITE "${work}/struct_duplicate.x" "struct Pair { a: int32; a: int32; } func main() {}")
+expect_command(1 "" "duplicate struct field 'a'" "${XC}" struct_duplicate.x)
+file(WRITE "${work}/struct_const.x" "struct Item { const key: int32; } func main() { var item = Item(1); item.key = 2; }")
+expect_command(1 "" "assignment target must be a mutable" "${XC}" struct_const.x)
+file(WRITE "${work}/struct_nominal.x" "struct A { x: int32; } struct B { x: int32; } func main() { var n: A = B(42); }")
+expect_command(1 "" "expected A, got B" "${XC}" struct_nominal.x)
+
 file(WRITE "${work}/dependencies/global_state.x" [=[
 import "std.io" as io;
 namespace state {

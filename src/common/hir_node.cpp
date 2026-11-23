@@ -109,7 +109,7 @@ size_t x::hir_type::size() const
 	{
 		return 8; // array reference
 	}
-	else if (kind == x::type_kind_t::tuple_)
+	else if (kind == x::type_kind_t::tuple_ || kind == x::type_kind_t::struct_)
 	{
 		size_t total = 0;
 		for (const auto &elem : element_types)

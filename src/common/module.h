@@ -35,6 +35,7 @@ namespace x
 				interface_,
 				namespace_,
 				task_,
+				struct_,
 			};
 			struct base_type
 			{
@@ -86,6 +87,20 @@ namespace x
 			{
 				std::uint32_t result;
 			};
+			struct struct_type
+			{
+				struct field
+				{
+					std::uint32_t name;
+					bool is_mutable;
+				};
+				std::uint32_t name;
+				std::uint32_t owner;
+				std::uint32_t symbol;
+				bool is_public;
+				std::vector<std::uint32_t> element_types;
+				std::vector<field> fields;
+			};
 
 			struct entry
 			{
@@ -101,7 +116,8 @@ namespace x
 					function_type,
 					interface_type,
 					namespace_type,
-					task_type>
+					task_type,
+					struct_type>
 					info;
 			};
 

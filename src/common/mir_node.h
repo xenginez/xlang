@@ -97,6 +97,9 @@ namespace x
 		std::string object_symbol;
 		bool object_exported = false;
 		std::vector<mir_interface_binding> interface_bindings;
+		std::string imported_struct_module;
+		std::string struct_symbol;
+		bool struct_exported = false;
 	};
 
 	// MIR operand - represents values in MIR

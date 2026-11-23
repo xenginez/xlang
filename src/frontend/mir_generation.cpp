@@ -543,6 +543,7 @@ namespace
 			operand index;
 			std::optional<std::uint32_t> field;
 			std::string_view dynamic_field;
+			std::vector<std::uint32_t> struct_fields;
 		};
 
 		address location(const hir_expression &value)
@@ -555,6 +556,12 @@ namespace
 			if (value.kind() == hirnode_t::expr_member)
 			{
 				const auto &member = static_cast<const hir_member_expr &>(value);
+				if (member.object->result_type->kind == type_kind_t::struct_)
+				{
+					auto target = location(*member.object);
+					target.struct_fields.push_back(member.field_index);
+					return target;
+				}
 				if (member.is_dynamic)
 					return {expression(*member.object), {}, {}, member.member_name};
 				return {expression(*member.object), {}, member.field_index};
@@ -565,7 +572,7 @@ namespace
 			return {_globals.at(declaration), {}};
 		}
 
-		operand load(const address &target)
+		operand load_base(const address &target)
 		{
 			if (target.index)
 				return _builder.create_ldelem(target.base, target.index)->result;
@@ -576,8 +583,35 @@ namespace
 			return _builder.create_load(target.base)->result;
 		}
 
-		void store(const address &target, const operand &value)
+		operand load(const address &target)
 		{
+			auto value = load_base(target);
+			for (auto field : target.struct_fields)
+				value = _builder.create_tuple_element(value, field);
+			return value;
+		}
+
+		operand replace_field(const operand &record, std::span<const std::uint32_t> path, const operand &value)
+		{
+			const auto type = record->type();
+			std::vector<operand> elements;
+			elements.reserve(type->element_types.size());
+			for (std::size_t i = 0; i < type->element_types.size(); ++i)
+			{
+				if (i != path.front())
+					elements.push_back(_builder.create_tuple_element(record, i));
+				else if (path.size() == 1)
+					elements.push_back(value);
+				else
+					elements.push_back(replace_field(_builder.create_tuple_element(record, i), path.subspan(1), value));
+			}
+			return _builder.create_tuple(type, std::move(elements));
+		}
+
+		void store(const address &target, const operand &input)
+		{
+			auto value = target.struct_fields.empty() ? input :
+				replace_field(load_base(target), target.struct_fields, input);
 			if (target.index)
 				_builder.create_stelem(target.base, target.index, value);
 			else if (!target.dynamic_field.empty())
@@ -665,8 +699,14 @@ namespace
 			}
 			case hirnode_t::expr_identifier:
 			case hirnode_t::expr_index:
-			case hirnode_t::expr_member:
 				return load(location(node));
+			case hirnode_t::expr_member:
+			{
+				const auto &member = static_cast<const hir_member_expr &>(node);
+				if (member.object->result_type->kind == type_kind_t::struct_)
+					return _builder.create_tuple_element(expression(*member.object), member.field_index);
+				return load(location(node));
+			}
 			case hirnode_t::expr_this:
 			case hirnode_t::expr_base:
 				return _builder.create_load(_target.parameters.front())->result;
@@ -895,6 +935,16 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 			: contract->is_exported ? contract->fullname() : contract->type->fullname;
 		result->add_type(std::move(type));
 	}
+	for (const auto &record : hir.structs)
+	{
+		auto type = std::make_shared<mir_type>(record->type->fullname, type_kind_t::struct_);
+		type->display_name = record->type->name;
+		type->imported_struct_module = record->imported_module;
+		type->struct_exported = record->is_exported;
+		type->struct_symbol = !record->imported_symbol.empty() ? record->imported_symbol
+			: record->is_exported ? record->fullname() : record->type->fullname;
+		result->add_type(std::move(type));
+	}
 	for (const auto &[name, type] : hir.types)
 		if (type->kind == type_kind_t::array_ || type->kind == type_kind_t::tuple_ ||
 			type->kind == type_kind_t::function_ || type->kind == type_kind_t::task_)
@@ -929,6 +979,16 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		for (const auto &field : object->fields)
 			type->fields.push_back({field->name, result->find_type(field->type->fullname),
 				!(field->qualified & qualified_t::const_), field->access});
+	}
+	for (const auto &record : hir.structs)
+	{
+		auto type = result->find_type(record->type->fullname);
+		for (const auto &field : record->fields)
+		{
+			auto element = result->find_type(field->type->fullname);
+			type->fields.push_back({field->name, element, !(field->qualified & qualified_t::const_), access_modifier_t::public_});
+			type->element_types.push_back(std::move(element));
+		}
 	}
 	std::unordered_map<const hir_function *, mir_function *> functions;
 	for (const auto &source : hir.functions)

@@ -515,6 +515,7 @@ x::token x::scanner::scan_identifier_or_keyword()
 		KEYWORD(func),
 		KEYWORD(enum),
 		KEYWORD(class),
+		KEYWORD(struct),
 		KEYWORD(using),
 		KEYWORD(import),
 		KEYWORD(template),

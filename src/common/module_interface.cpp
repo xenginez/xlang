@@ -46,7 +46,7 @@ x::module_type_ref x::module_type_pool::intern(module_type type)
 }
 
 x::module_interface_reader::module_interface_reader(const module &mod, module_type_pool &pool, const std::filesystem::path &file)
-	: _module(mod), _pool(pool), _cache(mod._type.entries.size())
+	: _module(mod), _pool(pool), _file(file), _cache(mod._type.entries.size())
 {
 	read_enum_contracts(file);
 	read_object_contracts(file);
@@ -105,6 +105,37 @@ x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, st
 	}
 	else if (const auto *task = std::get_if<types::task_type>(&info))
 		entry.type = read_children(module_type_kind::task, {}, depth, task->result);
+	else if (const auto *record = std::get_if<types::struct_type>(&info))
+	{
+		const auto &name = _module._string.strings.at(record->name);
+		const auto &symbol = _module._string.strings.at(record->symbol);
+		if (name.empty() || symbol.empty() || name.find('\0') != std::string::npos || symbol.find('\0') != std::string::npos ||
+			(record->is_public && name != symbol) || record->fields.empty() || record->fields.size() != record->element_types.size())
+			throw std::runtime_error("invalid module struct contract");
+		const auto path = record->owner == no_module_index ? _file :
+			(_file.parent_path() / relative_module_path(_module._string.strings.at(record->owner))).lexically_normal();
+		module_type shape{module_type_kind::structure};
+		shape.nominal = module_nominal_type{_file.empty() ? path : std::filesystem::weakly_canonical(path), path, symbol};
+		shape.structure = module_struct_type{name, record->is_public, {}};
+		shape.depth = 1;
+		std::set<std::string_view> fields;
+		for (std::size_t i = 0; i < record->fields.size(); ++i)
+		{
+			const auto &field = record->fields[i];
+			const auto &field_name = _module._string.strings.at(field.name);
+			if (field_name.empty() || field_name.find('\0') != std::string::npos || !fields.insert(field_name).second)
+				throw std::runtime_error("invalid or duplicate module struct field");
+			auto child = read_type(record->element_types[i], depth + 1);
+			if (!child)
+				throw std::runtime_error("invalid module struct field type");
+			shape.depth = std::max(shape.depth, child->depth + 1);
+			shape.structure->fields.emplace_back(field_name, field.is_mutable);
+			shape.children.push_back(std::move(child));
+		}
+		if (shape.depth > max_inheritance_depth)
+			throw type_depth_limit{};
+		entry.type = _pool.intern(std::move(shape));
+	}
 	else if (std::holds_alternative<types::enum_type>(info))
 	{
 		if (const auto declared = _enums.find(index); declared != _enums.end())
@@ -356,6 +387,12 @@ bool x::module_interface_reader::is_imported_enum(std::uint32_t index) const
 	return found != _enums.end() && found->second.imported;
 }
 
+bool x::module_interface_reader::is_imported_struct(std::uint32_t index) const
+{
+	const auto *record = std::get_if<module::type_section::struct_type>(&_module._type.entries.at(index).info);
+	return record && record->owner != no_module_index;
+}
+
 bool x::module_method_contract::same_layout(const module_method_contract &other) const
 {
 	return name == other.name && signature == other.signature && flags == other.flags;
@@ -529,6 +566,16 @@ x::module_library_interface x::module_interface_reader::exports()
 			result.enums.push_back({index, entry.type});
 	for (const auto &[index, entry] : _objects)
 		result.objects.push_back(object_contract(index));
+	std::set<std::string> struct_symbols;
+	for (std::uint32_t index = 0; index < _module._type.entries.size(); ++index)
+		if (const auto *record = std::get_if<module::type_section::struct_type>(&_module._type.entries[index].info);
+			record && record->owner == no_module_index)
+		{
+			auto shape = type(index);
+			if (!shape || !struct_symbols.insert(shape->nominal->symbol).second)
+				throw std::runtime_error("invalid or duplicate module struct");
+			result.structs.emplace_back(index, std::move(shape));
+		}
 	return result;
 }
 

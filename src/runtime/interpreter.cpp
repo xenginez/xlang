@@ -341,7 +341,8 @@ namespace
 		if (std::holds_alternative<module::type_section::class_type>(entry.info) ||
 			std::holds_alternative<module::type_section::interface_type>(entry.info))
 			return {.base = basetype_t::object_, .object_index = index};
-		if (std::holds_alternative<module::type_section::tuple_type>(entry.info))
+		if (std::holds_alternative<module::type_section::tuple_type>(entry.info) ||
+			std::holds_alternative<module::type_section::struct_type>(entry.info))
 			return {.base = basetype_t::object_, .tuple_index = index};
 		if (std::holds_alternative<module::type_section::function_type>(entry.info))
 			return {.base = basetype_t::object_, .function_index = index};
@@ -778,6 +779,7 @@ namespace
 				if (const auto *object = std::get_if<module::type_section::class_type>(&entry.info))
 					validate_class(index, *object);
 				if (std::holds_alternative<module::type_section::tuple_type>(entry.info) ||
+					std::holds_alternative<module::type_section::struct_type>(entry.info) ||
 					std::holds_alternative<module::type_section::array_type>(entry.info))
 					validate_aggregate(index, aggregate_depths, 0);
 				if (const auto *contract = std::get_if<module::type_section::interface_type>(&entry.info))
@@ -1302,6 +1304,8 @@ namespace
 				name = object->name;
 			else if (const auto *enumeration = std::get_if<module::type_section::enum_type>(&info))
 				name = enumeration->name;
+			else if (const auto *record = std::get_if<module::type_section::struct_type>(&info))
+				name = record->name;
 			else
 				name = std::get<module::type_section::interface_type>(info).name;
 			auto text = std::string_view(_module._string.strings.at(name));
@@ -1344,10 +1348,16 @@ namespace
 			}
 			else if (type.tuple_index)
 			{
-				const auto &tuple = std::get<module::type_section::tuple_type>(_module._type.entries[*type.tuple_index].info);
-				append("(");
-				append_elements(tuple.element_types);
-				append(")");
+				const auto index = *type.tuple_index;
+				const auto &info = _module._type.entries[index].info;
+				if (std::holds_alternative<module::type_section::struct_type>(info))
+					append(nominal_name(index));
+				else
+				{
+					append("(");
+					append_elements(aggregate_elements(index));
+					append(")");
+				}
 			}
 			else if (type.function_index)
 			{
@@ -1398,6 +1408,14 @@ namespace
 			push(string_value{storage->text, storage});
 		}
 
+		const std::vector<std::uint32_t> &aggregate_elements(std::uint32_t index) const
+		{
+			const auto &info = _module._type.entries.at(index).info;
+			if (const auto *record = std::get_if<module::type_section::struct_type>(&info))
+				return record->element_types;
+			return std::get<module::type_section::tuple_type>(info).element_types;
+		}
+
 		std::uint16_t validate_aggregate(std::uint32_t index, std::vector<std::uint16_t> &depths, std::size_t level)
 		{
 			constexpr auto visiting = std::numeric_limits<std::uint16_t>::max();
@@ -1422,10 +1440,13 @@ namespace
 			}
 			else
 			{
-				const auto &tuple = std::get<module::type_section::tuple_type>(info);
-				if (tuple.element_types.size() < 2 || tuple.element_types.size() > max_values)
-					invalid("invalid tuple size");
-				for (auto element : tuple.element_types)
+				const auto &elements = aggregate_elements(index);
+				const auto *record = std::get_if<module::type_section::struct_type>(&info);
+				if (record && (record->name >= _module._string.strings.size() || record->fields.size() != elements.size()))
+					invalid("invalid struct layout");
+				if (elements.size() < (record ? 1u : 2u) || elements.size() > max_values)
+					invalid(record ? "invalid struct size" : "invalid tuple size");
+				for (auto element : elements)
 					add_element(element);
 			}
 			if (height > max_inheritance_depth)
@@ -1794,15 +1815,15 @@ namespace
 
 		void allocate_tuple(std::uint32_t index)
 		{
-			const auto &layout = std::get<module::type_section::tuple_type>(_module._type.entries[index].info);
-			const auto count = layout.element_types.size();
+			const auto &layout = aggregate_elements(index);
+			const auto count = layout.size();
 			if (count > _active->stack.size() - _active->frames.back().stack_base)
 				invalid("not enough operands to construct tuple");
 			prepare_allocation(count, _tuple_slots, max_values, "tuple allocation limit exceeded");
 			const auto base = _active->stack.size() - count;
 			const auto elements = std::span<const value>(_active->stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
-				expect_type(_module, elements[i], read_type(_module, layout.element_types[i]));
+				expect_type(_module, elements[i], read_type(_module, layout[i]));
 			auto *tuple = keep(std::make_unique<tuple_storage>(index, elements, _tuple_slots));
 			_active->stack.resize(base);
 			push(tuple);

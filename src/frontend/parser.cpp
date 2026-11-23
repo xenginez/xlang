@@ -589,6 +589,10 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 	{
 		declaration = parse_class_declaration();
 	}
+	else if (check(keyword_t::struct_))
+	{
+		declaration = parse_struct_declaration();
+	}
 	else if (check(x::keyword_t::final_) || (peek().is_identifier() && peek().value() == "abstract"))
 	{
 		const bool is_final = get().is(x::keyword_t::final_);
@@ -652,6 +656,52 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 	}
 
 	return declaration;
+}
+
+std::shared_ptr<x::declaration> x::parser::parse_struct_declaration()
+{
+	const auto start = get();
+	auto node = std::make_shared<struct_declaration>(start.line(), start.column());
+	if (!match(token_t::identifier))
+	{
+		error("expected a struct name");
+		return node;
+	}
+	node->name = prev().value();
+	if (!match(operator_t::leftbrace_))
+	{
+		error("expected '{' after the struct name");
+		return node;
+	}
+	while (!check(operator_t::rightbrace_) && !is_at_end())
+	{
+		match(keyword_t::var_);
+		const bool is_const = match(keyword_t::const_);
+		if (!match(token_t::identifier))
+		{
+			error("expected a struct field name");
+			return node;
+		}
+		const auto name = prev();
+		auto field = std::make_shared<variable_declaration>(name.line(), name.column());
+		field->name = name.value();
+		field->is_const = is_const;
+		field->access_modifier = access_modifier_t::public_;
+		if (!match(operator_t::colon_) || !(field->type = parse_type_node()))
+		{
+			error("expected ':' and a type after the struct field name");
+			return node;
+		}
+		node->variables.push_back(std::move(field));
+		if (!match(operator_t::semicolon_))
+		{
+			error("expected ';' after the struct field type");
+			return node;
+		}
+	}
+	if (!match(operator_t::rightbrace_))
+		error("expected '}' after the struct fields");
+	return node;
 }
 
 std::shared_ptr<x::declaration> x::parser::parse_enum_declaration()

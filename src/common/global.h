@@ -213,6 +213,7 @@ namespace x
 		operator_,
 		thread_local_,
 		match_,
+		struct_,
 	};
 
 	enum class operator_t
@@ -556,6 +557,7 @@ namespace x
 		placeholder_,
 		specialization_,
 		task_,
+		struct_,
 	};
 
 	enum class symbol_kind_t

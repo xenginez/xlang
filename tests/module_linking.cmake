@@ -499,3 +499,32 @@ expect_command(0 "" "^$" "${X}" run classes/client.xmod)
 file(WRITE "${work}/classes/record.x" "public class Data { public var value: bool; }")
 expect_command(0 "" "^$" "${XC}" --library classes/record.x)
 expect_command(1 "" "no compatible class export for 'Data'" "${X}" run classes/client.xmod)
+
+file(MAKE_DIRECTORY "${work}/structs")
+file(WRITE "${work}/structs/model.x" [=[
+public struct Counter { count: int32; const limit: int32; }
+public func make() -> Counter { return Counter(40, 42); }
+public func completed(counter: Counter) -> bool { return counter.count == counter.limit; }
+]=])
+file(WRITE "${work}/structs/client.x" [=[
+import "./model.xmod", type=module as model;
+func main() -> int32 {
+	var value = model.make();
+	var copied: model.Counter = model.Counter(value.count, value.limit);
+	copied.count += 2;
+	if (value.count == 40 && model.completed(copied)) { return copied.count; }
+	return 0;
+}
+]=])
+file(WRITE "${work}/structs/type_only.x" [=[
+import "./model.xmod", type=module as model;
+func main() -> int32 { return model.Counter(42, 42).count; }
+]=])
+expect_command(0 "" "^$" "${XC}" --library structs/model.x)
+expect_command(0 "" "^$" "${XC}" structs/client.x)
+expect_command(42 "" "^$" "${X}" run structs/client.xmod)
+expect_command(0 "" "^$" "${XC}" structs/type_only.x)
+expect_command(42 "" "^$" "${X}" run structs/type_only.xmod)
+file(WRITE "${work}/structs/model.x" "public struct Counter { const limit: int32; count: int32; }")
+expect_command(0 "" "^$" "${XC}" --library structs/model.x)
+expect_command(1 "" "no compatible struct export for 'Counter'" "${X}" run structs/type_only.xmod)

@@ -60,6 +60,7 @@ namespace
 				for (const auto &[name, declared] : source_types)
 					if (declared.alias)
 						resolve_alias(declared);
+			complete_struct_layouts();
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
 			{
 				for (const auto &node : sources[_source_index].program->nodes)
@@ -173,6 +174,14 @@ namespace
 			bool visiting = false;
 			bool complete = false;
 			const module_object_contract *imported = nullptr;
+		};
+
+		struct struct_definition
+		{
+			const struct_declaration *source;
+			hir_struct_decl *declaration;
+			std::size_t source_index;
+			std::string scope;
 		};
 
 		struct interface_definition
@@ -510,6 +519,9 @@ namespace
 					for (const auto &symbol : library.enums)
 						if (symbol.type->enumeration->is_public)
 							types.emplace(import->alias + "." + symbol.type->enumeration->name, symbol.type);
+					for (const auto &[index, record] : library.structs)
+						if (record->structure->is_public)
+							types.emplace(import->alias + "." + record->nominal->symbol, record);
 					for (const auto &contract : library.objects)
 						if (!contract.imported && (contract.flags & public_object_contract))
 							types.emplace(import->alias + "." + contract.type->nominal->symbol, contract.type);
@@ -553,6 +565,26 @@ namespace
 				const auto name = scope + object->name;
 				auto type = declare_class_type(*object, scope, name, std::format("{}:{}", _source_index, name));
 				register_type(node, object->name, name, {object->access_modifier, std::move(type)});
+				return;
+			}
+			if (const auto *record = dynamic_cast<const struct_declaration *>(&node))
+			{
+				if (!record->attributes.empty() || record->name == "int")
+					fail(node, "invalid struct name or attributes");
+				if (record->variables.empty())
+					fail(node, "struct requires at least one field");
+				const auto name = scope + record->name;
+				auto declaration = std::make_shared<hir_struct_decl>(record->name);
+				declaration->set_location(node.line(), node.column());
+				declaration->set_fullname(name);
+				declaration->access = record->access_modifier;
+				declaration->type = std::make_shared<hir_type>(name, type_kind_t::struct_);
+				declaration->type->fullname = std::format("{}:{}", _source_index, name);
+				register_type(node, record->name, name, {record->access_modifier, declaration->type});
+				_struct_types.emplace(declaration->type.get(), declaration.get());
+				_struct_definitions.push_back({record, declaration.get(), _source_index, scope});
+				_module->add_type(declaration->type);
+				_module->structs.push_back(std::move(declaration));
 				return;
 			}
 			const auto *source = dynamic_cast<const enum_declaration *>(&node);
@@ -755,7 +787,8 @@ namespace
 			}
 
 			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration ||
-				node.ast_type() == astnode_t::interface_declaration || node.ast_type() == astnode_t::using_node)
+				node.ast_type() == astnode_t::struct_declaration || node.ast_type() == astnode_t::interface_declaration ||
+				node.ast_type() == astnode_t::using_node)
 				return;
 			if (node.ast_type() == astnode_t::template_declaration)
 				return;
@@ -816,6 +849,9 @@ namespace
 			case module_type_kind::enumeration:
 				result = declare_imported_enum(source, *shape->enumeration);
 				break;
+			case module_type_kind::structure:
+				result = declare_imported_struct(source, shape);
+				break;
 			case module_type_kind::interface_:
 				result = declare_imported_interface(source, *_object_contracts.at(shape.get()));
 				break;
@@ -855,6 +891,36 @@ namespace
 			_enum_types.emplace(type.get(), enumeration.get());
 			_module->add_type(type);
 			_module->enums.push_back(std::move(enumeration));
+			return type;
+		}
+
+		std::shared_ptr<hir_type> declare_imported_struct(const ast_node &source, const module_type_ref &shape)
+		{
+			const auto &contract = *shape->structure;
+			auto declaration = std::make_shared<hir_struct_decl>(contract.name);
+			declaration->set_location(source.line(), source.column());
+			declaration->set_fullname(contract.name);
+			declaration->imported_module = library_path(source, shape->nominal->file);
+			declaration->imported_symbol = shape->nominal->symbol;
+			declaration->is_exported = contract.is_public;
+			auto type = std::make_shared<hir_type>(contract.name, type_kind_t::struct_);
+			type->fullname = std::format("<imported struct {}>", _struct_types.size());
+			declaration->type = type;
+			_imported_types.emplace(shape.get(), type);
+			_struct_types.emplace(type.get(), declaration.get());
+			_aggregate_depths.emplace(type.get(), shape->depth);
+			for (std::size_t i = 0; i < contract.fields.size(); ++i)
+			{
+				const auto &[name, is_mutable] = contract.fields[i];
+				auto field = at<hir_local_stmt>(source);
+				field->name = name;
+				field->qualified = is_mutable ? qualified_t::none_ : qualified_t::const_;
+				field->type = imported_type(source, shape->children[i]);
+				type->element_types.push_back(field->type);
+				declaration->fields.push_back(std::move(field));
+			}
+			_module->add_type(type);
+			_module->structs.push_back(std::move(declaration));
 			return type;
 		}
 
@@ -1009,6 +1075,8 @@ namespace
 						_interface_types.at(entry.type.get())->is_exported = true;
 					else if (entry.type->kind == type_kind_t::class_)
 						_class_types.at(entry.type.get())->is_exported = true;
+				else if (entry.type->kind == type_kind_t::struct_)
+					_struct_types.at(entry.type.get())->is_exported = true;
 				}
 		}
 
@@ -1243,6 +1311,76 @@ namespace
 					contract.fullname(), signature->name()));
 			else if (signature->parent == &contract)
 				*inherited = signature;
+		}
+
+		std::size_t aggregate_depth(const ast_node &source, const hir_type &input, std::size_t level)
+		{
+			const bool signature = input.kind == type_kind_t::function_ || input.kind == type_kind_t::task_;
+			if (!signature && input.kind != type_kind_t::array_ && input.kind != type_kind_t::tuple_ &&
+				input.kind != type_kind_t::struct_)
+				return 0;
+			if (level > max_inheritance_depth)
+				fail(source, "aggregate nesting limit exceeded");
+			const auto [entry, fresh] = _aggregate_depths.try_emplace(&input, 0);
+			if (!fresh)
+			{
+				if (!entry->second)
+					fail(source, "recursive struct value layout");
+				return entry->second;
+			}
+			std::size_t depth = 1;
+			const auto add = [&](const hir_type &type) {
+				depth = std::max(depth, 1 + aggregate_depth(source, type, level + 1));
+			};
+			if (input.kind == type_kind_t::array_)
+				add(*input.element_type);
+			else if (input.kind == type_kind_t::struct_)
+				for (const auto &field : _struct_types.at(&input)->fields)
+					add(*field->type);
+			else if (signature)
+			{
+				add(*input.return_type);
+				for (const auto &parameter : input.param_types)
+					add(*parameter);
+			}
+			else
+				for (const auto &element : input.element_types)
+					add(*element);
+			if (depth > max_inheritance_depth)
+				fail(source, "aggregate nesting limit exceeded");
+			return entry->second = depth;
+		}
+
+		void complete_struct_layouts()
+		{
+			if (_struct_definitions.empty())
+				return;
+			for (const auto &definition : _struct_definitions)
+			{
+				const type_environment context(*this, definition.source_index, definition.scope, {});
+				std::set<std::string_view> names;
+				for (const auto &member : definition.source->variables)
+				{
+					if (!names.insert(member->name).second)
+						fail(*member, "duplicate struct field '" + member->name + "'");
+					auto field = at<hir_local_stmt>(*member);
+					field->name = member->name;
+					field->qualified = member->is_const ? qualified_t::const_ : qualified_t::none_;
+					field->type = type(*member->type, false);
+					definition.declaration->fields.push_back(std::move(field));
+				}
+			}
+			_aggregate_depths.clear();
+			for (const auto &definition : _struct_definitions)
+			{
+				const type_environment context(*this, definition.source_index, definition.scope, {});
+				aggregate_depth(*definition.source, *definition.declaration->type, 1);
+			}
+			for (const auto &[name, value] : _module->types)
+				aggregate_depth(*_sources.front().program, *value, 1);
+			for (const auto &definition : _struct_definitions)
+				for (const auto &field : definition.declaration->fields)
+					definition.declaration->type->element_types.push_back(field->type);
 		}
 
 		void complete_type_layouts()
@@ -2190,6 +2328,22 @@ namespace
 			return node;
 		}
 
+		std::shared_ptr<hir_expression> construct_struct(const ast_node &source, const std::shared_ptr<hir_type> &type,
+			const std::vector<std::shared_ptr<expression>> &arguments)
+		{
+			const auto &fields = _struct_types.at(type.get())->fields;
+			check_argument_count(source, type->name, arguments.size(), fields.size());
+			auto result = at<hir_tuple_expr>(source);
+			result->result_type = type;
+			for (std::size_t i = 0; i < fields.size(); ++i)
+			{
+				auto value = expression(*arguments[i], fields[i]->type);
+				require_type(*arguments[i], value->result_type, fields[i]->type);
+				result->elements.push_back(std::move(value));
+			}
+			return result;
+		}
+
 		std::shared_ptr<hir_foreach_stmt> lower_foreach(const foreach_statement &input)
 		{
 			auto node = at<hir_foreach_stmt>(input);
@@ -2865,6 +3019,8 @@ namespace
 				{
 					if (target->kind == type_kind_t::class_)
 						return construct(input, *_class_types.at(target.get()), input.arguments);
+					if (target->kind == type_kind_t::struct_)
+						return construct_struct(input, target, input.arguments);
 					if (target->kind == type_kind_t::interface_)
 						fail(input, "cannot instantiate an interface");
 				}
@@ -3202,6 +3358,24 @@ namespace
 					return node;
 				}
 				auto object = expression(*input.object);
+				if (object->result_type->kind == type_kind_t::struct_)
+				{
+					const auto *record = _struct_types.at(object->result_type.get());
+					for (std::size_t i = 0; i < record->fields.size(); ++i)
+					{
+						const auto &member = record->fields[i];
+						if (member->name != input.member)
+							continue;
+						auto field = at<hir_member_expr>(input);
+						field->is_lvalue = object->is_lvalue && !(member->qualified & qualified_t::const_);
+						field->object = std::move(object);
+						field->member_name = member->name;
+						field->field_index = static_cast<std::uint32_t>(i);
+						field->result_type = member->type;
+						return field;
+					}
+					fail(input, std::format("struct '{}' has no field '{}'", record->fullname(), input.member));
+				}
 				if (dynamic_object(object->result_type))
 				{
 					auto field = at<hir_member_expr>(input);
@@ -3282,6 +3456,8 @@ namespace
 				node->target_type = type(*input.type, false);
 				if (node->target_type->kind == type_kind_t::class_)
 					return construct(input, *object_class(input, node->target_type), input.arguments);
+				if (node->target_type->kind == type_kind_t::struct_)
+					return construct_struct(input, node->target_type, input.arguments);
 				if (node->target_type->kind == type_kind_t::interface_)
 					fail(source, "cannot instantiate an interface");
 				if (node->target_type->kind != type_kind_t::array_ || input.arguments.size() != 1)
@@ -3490,6 +3666,8 @@ namespace
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _function_types;
 		std::map<std::pair<const hir_function *, const closure_expression *>, std::shared_ptr<hir_expression>> _closures;
 		std::map<const hir_type *, std::size_t> _aggregate_depths;
+		std::map<const hir_type *, hir_struct_decl *> _struct_types;
+		std::vector<struct_definition> _struct_definitions;
 		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
 		std::vector<std::map<std::string, hir_local_stmt *>> _module_globals;
 		std::vector<std::vector<global_definition>> _global_definitions;

@@ -178,6 +178,23 @@ namespace
 		{
 			return x::module::write_u32(bytes, type.result);
 		}
+		int operator()(const x::module::type_section::struct_type &type)
+		{
+			if (type.fields.size() != type.element_types.size())
+				throw invalid_module{};
+			auto size = x::module::write_u32(bytes, type.name);
+			size += x::module::write_u32(bytes, type.owner);
+			size += x::module::write_u32(bytes, type.symbol);
+			size += x::module::write_u8(bytes, type.is_public);
+			size += x::module::write_u32(bytes, entry_count(type.fields));
+			for (std::size_t i = 0; i < type.fields.size(); ++i)
+			{
+				size += x::module::write_u32(bytes, type.fields[i].name);
+				size += x::module::write_u32(bytes, type.element_types[i]);
+				size += x::module::write_u8(bytes, type.fields[i].is_mutable);
+			}
+			return size;
+		}
 		int operator()(std::monostate)
 		{
 			throw invalid_module{};
@@ -307,6 +324,32 @@ namespace
 		int operator()(x::module::type_section::task_type &type)
 		{
 			return x::module::read_u32(bytes, offset, type.result);
+		}
+		int operator()(x::module::type_section::struct_type &type)
+		{
+			std::uint8_t flags;
+			std::uint32_t count;
+			auto size = x::module::read_u32(bytes, offset, type.name);
+			size += x::module::read_u32(bytes, offset + size, type.owner);
+			size += x::module::read_u32(bytes, offset + size, type.symbol);
+			size += x::module::read_u8(bytes, offset + size, flags);
+			if (flags > 1)
+				throw invalid_module{};
+			type.is_public = flags != 0;
+			size += x::module::read_u32(bytes, offset + size, count);
+			constexpr auto field_width = 2 * sizeof(std::uint32_t) + sizeof(std::uint8_t);
+			resize_entries(type.fields, count, bytes, offset + size, field_width);
+			type.element_types.resize(count);
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				size += x::module::read_u32(bytes, offset + size, type.fields[i].name);
+				size += x::module::read_u32(bytes, offset + size, type.element_types[i]);
+				size += x::module::read_u8(bytes, offset + size, flags);
+				if (flags > 1)
+					throw invalid_module{};
+				type.fields[i].is_mutable = flags != 0;
+			}
+			return size;
 		}
 		int operator()(std::monostate)
 		{
@@ -551,6 +594,9 @@ try
 						break;
 					case type_section::type_t::task_:
 						entry.info = type_section::task_type{};
+						break;
+					case type_section::type_t::struct_:
+						entry.info = type_section::struct_type{};
 						break;
 					}
 					offset += std::visit(type_entry_reader(decompressed, offset), entry.info);

@@ -103,6 +103,14 @@ namespace
 			}
 			else if constexpr (std::is_same_v<T, types::tuple_type>)
 				remap(type.element_types, indices.types);
+			else if constexpr (std::is_same_v<T, types::struct_type>)
+			{
+				type.owner = indices.strings.optional(type.owner);
+				type.symbol = indices.strings(type.symbol);
+				for (auto &field : type.fields)
+					field.name = indices.strings(field.name);
+				remap(type.element_types, indices.types);
+			}
 			else if constexpr (std::is_same_v<T, types::function_type>)
 			{
 				remap(type.params, indices.types);
@@ -193,6 +201,7 @@ namespace
 			std::map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> functions;
 			std::map<std::uint32_t, std::uint32_t> globals;
 			std::map<std::uint32_t, std::uint32_t> enums;
+			std::map<std::uint32_t, std::uint32_t> structs;
 			std::map<std::uint32_t, std::uint32_t> objects;
 			std::map<std::uint32_t, std::uint32_t> methods;
 			std::map<std::uint32_t, std::uint32_t> fields;
@@ -204,6 +213,7 @@ namespace
 			std::map<symbol_key, std::uint32_t> functions;
 			std::map<std::string, std::pair<module_global_signature, std::uint32_t>> globals;
 			std::map<std::string, std::pair<module_type_ref, std::uint32_t>> enums;
+			std::map<std::string, std::pair<module_type_ref, std::uint32_t>> structs;
 			std::map<std::string, module_object_contract> objects;
 		};
 
@@ -240,6 +250,8 @@ namespace
 			}
 			for (const auto &symbol : exports.enums)
 				result.enums.emplace(symbol.type->enumeration->symbol, std::pair{symbol.type, indices.types(symbol.index)});
+			for (const auto &[index, shape] : exports.structs)
+				result.structs.emplace(shape->nominal->symbol, std::pair{shape, indices.types(index)});
 			for (auto contract : exports.objects)
 				if (!contract.imported)
 				{
@@ -278,6 +290,15 @@ namespace
 							if (reader.is_imported_object(item.index))
 							{
 								bind_object(reader.object_contract(item.index), symbols, symbol, result);
+								continue;
+							}
+							if (reader.is_imported_struct(item.index))
+							{
+								const auto target = symbols.structs.find(symbol);
+								if (target == symbols.structs.end() || reader.type(item.index) != target->second.first)
+									throw std::runtime_error("no compatible struct export for '" + symbol + "'");
+								if (!result.structs.emplace(item.index, target->second.second).second)
+									throw std::runtime_error("duplicate module struct import");
 								continue;
 							}
 							const auto target = symbols.enums.find(symbol);
@@ -351,13 +372,20 @@ namespace
 						throw std::runtime_error("missing module enum import");
 					linked = target->second;
 				}
-			else if (reader.is_imported_object(local))
-			{
-				const auto target = imports.objects.find(local);
-				if (target == imports.objects.end())
-					throw std::runtime_error("missing module object import");
-				linked = target->second;
-			}
+				else if (reader.is_imported_object(local))
+				{
+					const auto target = imports.objects.find(local);
+					if (target == imports.objects.end())
+						throw std::runtime_error("missing module object import");
+					linked = target->second;
+				}
+				else if (reader.is_imported_struct(local))
+				{
+					const auto target = imports.structs.find(local);
+					if (target == imports.structs.end())
+						throw std::runtime_error("missing module struct import");
+					linked = target->second;
+				}
 				else if (auto shape = reader.type(local); shape && shape->kind != module_type_kind::primitive)
 					linked = _canonical_types.try_emplace(std::move(shape), linked).first->second;
 				indices.values.push_back(linked);
