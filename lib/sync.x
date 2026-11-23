@@ -1,25 +1,59 @@
-public namespace sync {
-	public class mutex {
+import "std.async" as asyncTools;
 
+public class Mutex {
+	var held: bool = false;
+
+	public func tryAcquire() -> bool {
+		if (this.held) { return false; }
+		this.held = true;
+		return true;
 	}
-
-	public class rwmutex {
-
+	public func release() {
+		if (!this.held) { throw "mutex is not held"; }
+		this.held = false;
 	}
+}
 
-	public class barrier {
-		
+public class Semaphore {
+	var remaining: int32;
+	var capacity: int32;
+
+	construct(capacity: int32) {
+		if (capacity < 1) { throw "semaphore capacity must be positive"; }
+		this.remaining = capacity;
+		this.capacity = capacity;
 	}
-
-	public class condition {
-
+	public func available() -> int32 { return this.remaining; }
+	public func tryAcquire() -> bool {
+		if (this.remaining == 0) { return false; }
+		this.remaining--;
+		return true;
 	}
-
-	public class semaphore {
-
+	public func release() {
+		if (this.remaining == this.capacity) { throw "semaphore is already at capacity"; }
+		this.remaining++;
 	}
+}
 
-	public template<T> atomic {
+public class CountDownLatch {
+	var remaining: int32;
 
+	construct(count: int32) {
+		if (count < 0) { throw "latch count cannot be negative"; }
+		this.remaining = count;
 	}
+	public func count() -> int32 { return this.remaining; }
+	public func countDown() {
+		if (this.remaining > 0) { this.remaining--; }
+	}
+}
+
+public func async acquire(mutex: Mutex) {
+	while (!mutex.tryAcquire()) { await asyncTools.sleep(1); }
+}
+public func async acquire(semaphore: Semaphore) {
+	while (!semaphore.tryAcquire()) { await asyncTools.sleep(1); }
+}
+public func async wait(latch: CountDownLatch) {
+	while (latch.count() != 0) { await asyncTools.sleep(1); }
 }

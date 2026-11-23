@@ -16,7 +16,7 @@ function(expect_command expected output_pattern error_pattern)
 	endif()
 endfunction()
 
-foreach(module IN ITEMS io numeric encoding fmt container json regex)
+foreach(module IN ITEMS io numeric encoding fmt container json regex sync concurrent)
 	expect_command(0 "^$" "^$" "${XC}" --library "${LIB}/${module}.x" -o "compiled/${module}.xmod")
 endforeach()
 
@@ -96,3 +96,39 @@ func main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" patterns.x)
 expect_command(42 "^$" "^$" "${X}" run patterns.xmod)
+
+file(WRITE "${work}/tasks.x" [=[
+import "std.sync" as sync;
+import "std.concurrent" as concurrent;
+var active = false;
+var total = 0;
+func async worker(lock: sync.Mutex, done: sync.CountDownLatch, n: int32) {
+	await sync.acquire(lock);
+	defer { lock.release(); }
+	if (active) { throw "mutex admitted two active tasks"; }
+	active = true;
+	yield;
+	total += n;
+	active = false;
+	done.countDown();
+}
+func main() -> int32 {
+	var lock = sync.Mutex();
+	var done = sync.CountDownLatch(2);
+	var first = worker(lock, done, 10);
+	var second = worker(lock, done, 11);
+	await sync.wait(done);
+	await first;
+	await second;
+	var results = await concurrent.mapOrdered<int32, int32>([total, 1], func(n: int32) -> int32 { return n * 2; });
+	if (len(results) != 2 || results[1] != 2) { return 1; }
+	var sem = sync.Semaphore(1);
+	await sync.acquire(sem);
+	if (sem.tryAcquire() || sem.available() != 0) { return 2; }
+	sem.release();
+	try { sem.release(); return 3; } catch (error: string) {}
+	return results[0];
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" tasks.x)
+expect_command(42 "^$" "^$" "${X}" run tasks.xmod)
