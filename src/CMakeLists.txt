@@ -25,4 +25,10 @@ if(BUILD_TESTING)
 			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> -DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture>
 			-P ${PROJECT_SOURCE_DIR}/tests/foreign_calls.cmake)
 	endif()
+	if(XLANG_ENABLE_JIT)
+		add_test(NAME xlang.jit
+			COMMAND ${CMAKE_COMMAND}
+			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
+			-P ${PROJECT_SOURCE_DIR}/tests/jit.cmake)
+	endif()
 endif()

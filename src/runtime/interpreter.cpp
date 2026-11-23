@@ -21,6 +21,7 @@
 #include "common/numeric.h"
 #include "foreign.h"
 #include "gc.h"
+#include "jit_compiler.h"
 
 namespace
 {
@@ -784,7 +785,8 @@ namespace
 	class interpreter
 	{
 	public:
-		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory)
+		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
+			execution_mode mode)
 			: _module(mod), _output(output), _foreign(module_directory)
 		{
 			if (mod._version != module_version)
@@ -843,6 +845,12 @@ namespace
 			if (entry.foreign || !entry.parameters.empty() || entry.result.array_index || entry.result.enum_index || entry.result.object_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
+			if (mode != execution_mode::interpreted)
+			{
+				_jit = std::make_unique<jit_compiler>();
+				_jit_cache.resize(_functions.size());
+				_require_native_entry = mode == execution_mode::jit_only;
+			}
 			_root = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
 			_active = _root;
 			_pending_tasks.insert(_root);
@@ -1825,10 +1833,84 @@ namespace
 			const auto slots = count + target.local_count;
 			if (_active->frames.size() >= max_frames || slots > max_values - _slot_count)
 				invalid("call stack limit exceeded");
+			if (_jit && call_jit(target, base))
+				return;
+			if (_require_native_entry && _active == _root && _active->frames.empty())
+				invalid("entry function is not supported by LLVM JIT");
 			_active->frames.push_back({&target, base,
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
 			_active->stack.resize(base);
 			_slot_count += slots;
+		}
+
+		jit_function compile_jit(const function &target, std::uint32_t index)
+		{
+			const auto is_scalar = [](const value_type &type) {
+				return type == value_type{type.base} && (type.base == basetype_t::int32_ || type.base == basetype_t::bool_);
+			};
+			if ((!is_scalar(target.result) && target.result != value_type{basetype_t::void_}) ||
+				!std::all_of(target.parameters.begin(), target.parameters.end(), is_scalar))
+				return nullptr;
+
+			std::vector<jit_instruction> instructions;
+			for (int pc = code_start; pc < static_cast<int>(target.code->size());)
+			{
+				if (instructions.size() == jit_instruction_limit)
+					return nullptr;
+				const auto offset = static_cast<std::uint32_t>(pc);
+				const auto inst = decode(*target.code, pc);
+				instructions.push_back({offset, inst.op, inst.operand});
+			}
+			std::vector<basetype_t> parameters;
+			for (const auto &parameter : target.parameters)
+				parameters.push_back(parameter.base);
+			return _jit->compile(index, instructions, target.local_count, parameters, target.result.base);
+		}
+
+		bool call_jit(const function &target, std::size_t base)
+		{
+			const auto index = static_cast<std::uint32_t>(&target - _functions.data());
+			auto &compiled = _jit_cache[index];
+			if (!compiled)
+				compiled = compile_jit(target, index);
+			if (!*compiled)
+				return false;
+
+			std::vector<std::uint64_t> arguments;
+			arguments.reserve(target.parameters.size());
+			for (std::size_t i = base; i < _active->stack.size(); ++i)
+			{
+				const auto &argument = _active->stack[i];
+				if (const auto *integer = std::get_if<std::int32_t>(&argument))
+					arguments.push_back(jit_integer_tag | std::bit_cast<std::uint32_t>(*integer));
+				else
+					arguments.push_back(jit_boolean_tag | static_cast<std::uint32_t>(std::get<bool>(argument)));
+			}
+			std::uint64_t encoded = 0;
+			switch ((*compiled)(arguments.data(), &encoded))
+			{
+			case jit_status::success: break;
+			case jit_status::uninitialized_local: invalid("read of uninitialized local slot");
+			case jit_status::operand_type: invalid("unexpected operand type");
+			case jit_status::value_type: invalid("unexpected value type in bytecode");
+			case jit_status::overflow: invalid("int32 arithmetic overflow");
+			case jit_status::division_by_zero: invalid("division by zero");
+			case jit_status::remainder_by_zero: invalid("remainder by zero");
+			case jit_status::bad_shift: invalid("shift count must be between 0 and 31");
+			default: invalid("unknown LLVM JIT result status");
+			}
+			_active->stack.resize(base);
+			const auto bits = static_cast<std::uint32_t>(encoded);
+			std::optional<value> result;
+			if (target.result.base == basetype_t::int32_)
+				result = std::bit_cast<std::int32_t>(bits);
+			else if (target.result.base == basetype_t::bool_)
+				result = bits != 0;
+			if (_active->frames.empty())
+				complete_task(std::move(result), task_status::finished);
+			else if (result)
+				push(*result);
+			return true;
 		}
 
 		void call_foreign(const foreign_signature &signature, std::size_t base)
@@ -2100,6 +2182,9 @@ namespace
 		std::ostream &_output;
 		foreign_runtime _foreign;
 		std::vector<function> _functions;
+		std::unique_ptr<jit_compiler> _jit;
+		std::vector<std::optional<jit_function>> _jit_cache;
+		bool _require_native_entry = false;
 		std::vector<bool> _abstract_classes;
 		std::vector<bool> _public_fields;
 		std::size_t _object_slots = 0;
@@ -2123,7 +2208,8 @@ namespace
 	};
 }
 
-std::int32_t x::execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory)
+std::int32_t x::execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
+	execution_mode mode)
 {
-	return interpreter(mod, output, module_directory).run();
+	return interpreter(mod, output, module_directory, mode).run();
 }

@@ -7,5 +7,8 @@
 
 namespace x
 {
-	std::int32_t execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory = {});
+	enum class execution_mode { interpreted, jit, jit_only };
+
+	std::int32_t execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory = {},
+		execution_mode mode = execution_mode::interpreted);
 }
