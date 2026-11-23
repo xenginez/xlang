@@ -71,6 +71,7 @@ namespace
 			write_enum_contracts(mir);
 			write_object_contracts(mir);
 			write_exports(mir);
+			write_function_names(mir);
 
 			for (const auto &function : mir.functions)
 				write_function(*function);
@@ -80,6 +81,19 @@ namespace
 		x::module result() { return std::move(_module); }
 
 	private:
+		void write_function_names(const mir_module &mir)
+		{
+			module::custom_section::entry section{std::string(function_names_section_name), {}};
+			for (const auto &function : mir.functions)
+				if (!function->name().empty())
+				{
+					module::write_u32(section.data, _functions.at(function.get()));
+					module::write_u32(section.data, string_index(function->name()));
+				}
+			if (!section.data.empty())
+				_module._custom.entries.push_back(std::move(section));
+		}
+
 		void write_object_contracts(const mir_module &mir)
 		{
 			module::custom_section::entry section{std::string(object_contracts_section_name), {}};

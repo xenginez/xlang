@@ -1,5 +1,7 @@
 #include "bytecode.h"
 
+#include <bit>
+#include <format>
 #include <stdexcept>
 
 #include "module.h"
@@ -8,6 +10,104 @@ namespace
 {
 	using opcode = x::bytecode_t;
 	using x::module;
+
+	enum class operand_layout { none, word, two_words, word_and_bits };
+
+	struct opcode_info
+	{
+		std::string_view name;
+		operand_layout layout;
+	};
+
+	opcode_info describe(opcode op)
+	{
+#define OPCODE(name, layout) case opcode::name##_: return {#name, operand_layout::layout};
+		switch (op)
+		{
+		OPCODE(ret, none)
+		OPCODE(halt, none)
+		OPCODE(ldc_true, none)
+		OPCODE(ldc_false, none)
+		OPCODE(ldc_null, none)
+		OPCODE(add_i32, none)
+		OPCODE(sub_i32, none)
+		OPCODE(mul_i32, none)
+		OPCODE(div_i32, none)
+		OPCODE(mod_i32, none)
+		OPCODE(neg_i32, none)
+		OPCODE(and, none)
+		OPCODE(or, none)
+		OPCODE(xor, none)
+		OPCODE(not, none)
+		OPCODE(shl, none)
+		OPCODE(shr, none)
+		OPCODE(concat_str, none)
+		OPCODE(throw, none)
+		OPCODE(leave_handler, none)
+		OPCODE(ret_cleanup, none)
+		OPCODE(floating_negate, none)
+		OPCODE(typeof, none)
+		OPCODE(await_task, none)
+		OPCODE(yield_task, none)
+		OPCODE(eq, none)
+		OPCODE(ne, none)
+		OPCODE(lt, none)
+		OPCODE(le, none)
+		OPCODE(gt, none)
+		OPCODE(ge, none)
+		OPCODE(arrlen, none)
+		OPCODE(ldelem, none)
+		OPCODE(stelem, none)
+		OPCODE(conv_i32, none)
+		OPCODE(ldc_i32, word)
+		OPCODE(ldc_str, word)
+		OPCODE(ldloc, word)
+		OPCODE(stloc, word)
+		OPCODE(ldarg, word)
+		OPCODE(starg, word)
+		OPCODE(ldglobal, word)
+		OPCODE(stglobal, word)
+		OPCODE(jmp, word)
+		OPCODE(jz, word)
+		OPCODE(call, word)
+		OPCODE(callvirt, word)
+		OPCODE(callnative, word)
+		OPCODE(callinterface, word)
+		OPCODE(newarr, word)
+		OPCODE(cast, word)
+		OPCODE(newobj, word)
+		OPCODE(ldfield, word)
+		OPCODE(stfield, word)
+		OPCODE(isinst, word)
+		OPCODE(trycast, word)
+		OPCODE(dynamic_cast, word)
+		OPCODE(dynamic_is, word)
+		OPCODE(dynamic_as, word)
+		OPCODE(ld_dynamic_field, word)
+		OPCODE(st_dynamic_field, word)
+		OPCODE(newtuple, word)
+		OPCODE(ldtuple, word)
+		OPCODE(call_indirect, word)
+		OPCODE(sleep_task, word)
+		OPCODE(read_text_task, word)
+		OPCODE(write_text_task, word)
+		OPCODE(wide_integer_binary, word)
+		OPCODE(wide_integer_unary, word)
+		OPCODE(convert_integer, word)
+		OPCODE(floating_binary, word)
+		OPCODE(convert_floating, word)
+		OPCODE(enter_catch, word)
+		OPCODE(enter_cleanup, word)
+		OPCODE(call_cleanup, word)
+		OPCODE(exception_matches, word)
+		OPCODE(newclosure, two_words)
+		OPCODE(spawn_task, two_words)
+		OPCODE(ldc_wide_integer, word_and_bits)
+		OPCODE(ldc_floating, word_and_bits)
+		default: throw std::runtime_error("unsupported bytecode instruction");
+		}
+#undef OPCODE
+	}
 
 	std::uint32_t read_u32(const std::vector<std::byte> &code, int &offset)
 	{
@@ -22,47 +122,42 @@ x::decoded_instruction x::decode_instruction(const std::vector<std::byte> &code,
 	std::uint8_t byte;
 	offset += module::read_u8(code, offset, byte);
 	const auto op = static_cast<opcode>(byte);
-	switch (op)
+	switch (describe(op).layout)
 	{
-	case opcode::ldc_wide_integer_: case opcode::ldc_floating_:
+	case operand_layout::none:
+		return {op};
+	case operand_layout::word:
+		return {op, read_u32(code, offset)};
+	case operand_layout::two_words:
+		return {op, read_u32(code, offset), read_u32(code, offset)};
+	case operand_layout::word_and_bits:
 	{
 		const auto type = read_u32(code, offset);
 		std::uint64_t bits;
 		offset += module::read_u64(code, offset, bits);
 		return {op, type, 0, bits};
 	}
-	case opcode::newclosure_: case opcode::spawn_task_:
-		return {op, read_u32(code, offset), read_u32(code, offset)};
-	case opcode::ldc_i32_: case opcode::ldc_str_:
-	case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
-	case opcode::ldglobal_: case opcode::stglobal_:
-	case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callvirt_: case opcode::callnative_:
-	case opcode::callinterface_:
-	case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
-	case opcode::isinst_: case opcode::trycast_:
-	case opcode::dynamic_cast_: case opcode::dynamic_is_: case opcode::dynamic_as_:
-	case opcode::ld_dynamic_field_: case opcode::st_dynamic_field_:
-	case opcode::newtuple_: case opcode::ldtuple_:
-	case opcode::call_indirect_:
-	case opcode::sleep_task_: case opcode::read_text_task_: case opcode::write_text_task_:
-	case opcode::wide_integer_binary_: case opcode::wide_integer_unary_: case opcode::convert_integer_:
-	case opcode::floating_binary_: case opcode::convert_floating_:
-	case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::exception_matches_:
-		return {op, read_u32(code, offset)};
-	case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
-	case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
-	case opcode::div_i32_: case opcode::mod_i32_: case opcode::neg_i32_:
-	case opcode::and_: case opcode::or_: case opcode::xor_: case opcode::not_:
-	case opcode::shl_: case opcode::shr_:
-	case opcode::concat_str_:
-	case opcode::throw_: case opcode::leave_handler_: case opcode::ret_cleanup_:
-	case opcode::floating_negate_:
-	case opcode::typeof_:
-	case opcode::await_task_: case opcode::yield_task_:
-	case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
-	case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_: case opcode::conv_i32_:
-		return {op};
-	default:
-		throw std::runtime_error("unsupported bytecode instruction");
 	}
+	throw std::logic_error("invalid bytecode operand layout");
+}
+
+std::string x::format_instruction(const decoded_instruction &instruction)
+{
+	const auto [name, layout] = describe(instruction.op);
+	switch (layout)
+	{
+	case operand_layout::none:
+		return std::string(name);
+	case operand_layout::word:
+		if (instruction.op == opcode::ldc_i32_)
+			return std::format("{} {}", name, std::bit_cast<std::int32_t>(instruction.operand));
+		return std::format("{} {}", name, instruction.operand);
+	case operand_layout::two_words:
+		return std::format("{} {}, {}", name, instruction.operand, instruction.extra);
+	case operand_layout::word_and_bits:
+		if (instruction.op == opcode::ldc_floating_)
+			return std::format("{} {}, {}", name, instruction.operand, std::bit_cast<double>(instruction.literal));
+		return std::format("{} {}, 0x{:016x}", name, instruction.operand, instruction.literal);
+	}
+	throw std::logic_error("invalid bytecode operand layout");
 }

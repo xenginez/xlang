@@ -166,6 +166,7 @@ namespace x
 	};
 
 	std::optional<std::uint32_t> module_function_record(const module &mod, std::string_view name);
+	std::vector<std::string_view> module_function_names(const module &mod);
 	std::filesystem::path relative_module_path(std::string_view name);
 
 	class module_interface_reader

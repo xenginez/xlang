@@ -155,6 +155,29 @@ std::optional<std::uint32_t> x::module_function_record(const module &mod, std::s
 	return index;
 }
 
+std::vector<std::string_view> x::module_function_names(const module &mod)
+{
+	std::vector<std::string_view> names(mod._function.entries.size());
+	const auto *section = find_record(mod, function_names_section_name);
+	if (!section)
+		return names;
+	if (section->data.size() % (2 * sizeof(std::uint32_t)) != 0)
+		throw std::runtime_error("invalid function names record");
+	for (int offset = 0; offset < section->data.size();)
+	{
+		std::uint32_t index, name_index;
+		offset += module::read_u32(section->data, offset, index);
+		offset += module::read_u32(section->data, offset, name_index);
+		if (index >= names.size() || name_index >= mod._string.strings.size() || !names[index].empty())
+			throw std::runtime_error("invalid function names record");
+		const auto &name = mod._string.strings[name_index];
+		if (name.empty() || std::ranges::any_of(name, [](unsigned char ch) { return ch < 32 || ch == 127; }))
+			throw std::runtime_error("invalid module function name");
+		names[index] = name;
+	}
+	return names;
+}
+
 std::optional<x::module_signature> x::module_interface_reader::function_signature(std::uint32_t index)
 {
 	const auto &entry = _module._function.entries.at(index);

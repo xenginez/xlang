@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <string_view>
 #include <vector>
 #include <cstddef>
@@ -22,6 +23,7 @@ namespace x
 	inline constexpr std::string_view public_fields_section_name = "public_fields";
 	inline constexpr std::string_view foreign_functions_section_name = "foreign_functions";
 	inline constexpr std::string_view static_foreign_functions_section_name = "static_foreign_functions";
+	inline constexpr std::string_view function_names_section_name = "function_names";
 
 	inline bool valid_static_library_name(std::string_view name)
 	{
@@ -41,6 +43,7 @@ namespace x
 		std::uint64_t literal = 0;
 	};
 	decoded_instruction decode_instruction(const std::vector<std::byte> &code, int &offset);
+	std::string format_instruction(const decoded_instruction &instruction);
 
 	enum class builtin_function : std::uint32_t
 	{
