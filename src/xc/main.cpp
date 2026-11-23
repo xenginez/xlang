@@ -48,6 +48,9 @@ int main(int argc, char **argv)
 			{
 				if (std::filesystem::equivalent(x::utf8_path(source.program->path()), output))
 					throw std::runtime_error("output path refers to an input source file");
+				for (const auto &[alias, library] : source.binary_libraries)
+					if (std::filesystem::equivalent(library.file, output))
+						throw std::runtime_error("output path refers to an imported library module");
 			}
 		}
 		x::write_module_file(output, mod);

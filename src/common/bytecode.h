@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string_view>
+#include <vector>
+#include <cstddef>
 
 #include "global.h"
 
@@ -26,6 +28,16 @@ namespace x
 	// Version 1 has a one-byte opcode followed by a little-endian u32
 	// when an operand is present. Jump targets are byte offsets in the function,
 	// including the initial u32 local-slot count.
+	inline constexpr int bytecode_header_size = sizeof(std::uint32_t);
+	struct decoded_instruction
+	{
+		bytecode_t op;
+		std::uint32_t operand = 0;
+		std::uint32_t extra = 0;
+		std::uint64_t literal = 0;
+	};
+	decoded_instruction decode_instruction(const std::vector<std::byte> &code, int &offset);
+
 	enum class builtin_function : std::uint32_t
 	{
 		println = 0,

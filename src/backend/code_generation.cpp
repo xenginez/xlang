@@ -81,11 +81,37 @@ namespace
 
 			for (const auto &function : mir.functions)
 				write_function(*function);
+			write_imports(mir);
 		}
 
 		x::module result() { return std::move(_module); }
 
 	private:
+		std::uint32_t call_target(const mir_function *function)
+		{
+			if (!function->imported_module.empty())
+				_used_imports.insert(function);
+			return _functions.at(function);
+		}
+
+		void write_imports(const mir_module &mir)
+		{
+			std::unordered_map<std::string, std::size_t> libraries;
+			for (const auto &path : mir.module_imports)
+			{
+				libraries.emplace(path, _module._import.modules.size());
+				_module._import.modules.push_back({module_version, string_index(path), {}});
+			}
+			for (const auto &function : mir.functions)
+				if (_used_imports.contains(function.get()))
+				{
+					using kind = module::import_section::import_t;
+					auto &library = _module._import.modules.at(libraries.at(function->imported_module));
+					library.entries.push_back({function->is_async ? kind::async_function_ : kind::function_,
+						string_index(function->imported_symbol), _functions.at(function.get())});
+				}
+		}
+
 		std::uint32_t string_index(const std::string &text)
 		{
 			auto [entry, inserted] = _strings.try_emplace(text, static_cast<std::uint32_t>(_strings.size()));
@@ -342,7 +368,7 @@ namespace
 				for (std::size_t i = 1; i < inst.operands.size(); ++i)
 					load(*inst.operands[i]);
 				if (inst.opcode() == instruction::inst_call)
-					write(opcode::call_, _owner._functions.at(callee.function));
+					write(opcode::call_, _owner.call_target(callee.function));
 				else if (callee.fullname == println_name)
 					write(opcode::callnative_, static_cast<std::uint32_t>(builtin_function::println));
 				else if (callee.fullname == sleep_name)
@@ -537,7 +563,7 @@ namespace
 					const auto &target = static_cast<const mir_function_operand &>(*args[0]);
 					for (std::size_t i = 1; i < args.size(); ++i)
 						load(*args[i]);
-					write(opcode::newclosure_, _owner._functions.at(target.function));
+					write(opcode::newclosure_, _owner.call_target(target.function));
 					module::write_u32(_code, _owner.type_index(*inst.result_type));
 					break;
 				}
@@ -546,7 +572,7 @@ namespace
 					const auto &target = static_cast<const mir_function_operand &>(*args[0]);
 					for (std::size_t i = 1; i < args.size(); ++i)
 						load(*args[i]);
-					write(opcode::spawn_task_, _owner._functions.at(target.function));
+					write(opcode::spawn_task_, _owner.call_target(target.function));
 					module::write_u32(_code, _owner.type_index(*inst.result_type));
 					break;
 				}
@@ -615,7 +641,7 @@ namespace
 		void write_function(const mir_function &function)
 		{
 			auto &code = _module._code.entries.emplace_back().code;
-			if (function.is_abstract || function.is_external)
+			if (function.is_abstract || function.is_external || !function.imported_module.empty())
 			{
 				module::write_u32(code, 0);
 				module::write_u8(code, static_cast<std::uint8_t>(opcode::halt_));
@@ -628,6 +654,7 @@ namespace
 		std::unordered_map<std::string, std::uint32_t> _strings;
 		std::unordered_map<std::string, std::uint32_t> _types;
 		std::unordered_map<const mir_function *, std::uint32_t> _functions;
+		std::unordered_set<const mir_function *> _used_imports;
 		std::unordered_set<const mir_type *> _class_layouts;
 		std::vector<std::uint32_t> _public_fields;
 	};

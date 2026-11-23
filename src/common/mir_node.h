@@ -330,6 +330,8 @@ namespace x
 		bool foreign_static = false;
 		std::string foreign_library;
 		std::string foreign_symbol;
+		std::string imported_module;
+		std::string imported_symbol;
 		bool is_abstract = false;
 		bool is_native = false;
 		bool is_virtual = false;
@@ -390,6 +392,7 @@ namespace x
 		mir_function *entry = nullptr;
 		mir_function *initializer = nullptr;
 		std::vector<std::pair<std::string, mir_function *>> function_exports;
+		std::vector<std::string> module_imports;
 		std::map<std::string, std::shared_ptr<mir_type>> types;
 		std::vector<std::shared_ptr<mir_global_operand>> globals;
 

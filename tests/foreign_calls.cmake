@@ -66,3 +66,13 @@ expect_command(1 "" "could not load native library" "${X}" run modules/missing_l
 
 file(WRITE "${work}/invalid_ffi_type.x" "import \"${library}\", type=dynamic as ffi; [extern=\"ffi.record_value\"] func bad(items: int32[]); func main() {}")
 expect_command(1 "" "extern parameters require C-compatible scalar types" "${XC}" invalid_ffi_type.x)
+
+file(MAKE_DIRECTORY "${module_directory}/deps")
+configure_file("${FIXTURE}" "${module_directory}/deps/linked_${library_file}" COPYONLY)
+file(WRITE "${module_directory}/deps/native.x"
+	"import \"./linked_${library_file}\", type=dynamic as ffi; [extern=\"ffi.narrow\"] public func n() -> int8;")
+file(WRITE "${module_directory}/app.x"
+	"import \"./deps/native.xmod\", type=module as native; func main() -> int32 { return cast<int32>(native.n()) + 49; }")
+expect_command(0 "" "^$" "${XC}" --library modules/deps/native.x)
+expect_command(0 "" "^$" "${XC}" modules/app.x)
+expect_command(42 "" "^$" "${X}" run modules/app.xmod)

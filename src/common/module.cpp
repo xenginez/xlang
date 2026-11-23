@@ -471,7 +471,7 @@ std::vector<std::byte> x::module::save_to_memory(const module &mod)
 	return bytes;
 }
 
-std::shared_ptr<x::module> x::module::load_from_memory(const std::vector<std::byte> &bytes)
+std::shared_ptr<x::module> x::module::load_from_memory(const std::vector<std::byte> &bytes, std::size_t *decoded_size)
 try
 {
 	if (bytes.size() < 8 || bytes.size() > max_file_size)
@@ -497,7 +497,13 @@ try
 		{
 			offset += read_u8(decompressed, offset, section_type);
 			if (section_type == static_cast<std::uint8_t>(section_t::end_))
-				return offset == decompressed.size() ? mod : nullptr;
+			{
+				if (offset != decompressed.size())
+					return nullptr;
+				if (decoded_size)
+					*decoded_size = decompressed.size();
+				return mod;
+			}
 			if (seen[section_type])
 				return nullptr;
 			seen[section_type] = true;

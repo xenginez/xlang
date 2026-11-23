@@ -115,6 +115,7 @@ namespace x
 				table_,
 				global_,
 				function_,
+				async_function_,
 			};
 			struct entry
 			{
@@ -247,7 +248,7 @@ namespace x
 
 	public:
 		static std::vector<std::byte> save_to_memory(const module &mod);
-		static std::shared_ptr<module> load_from_memory(const std::vector<std::byte> &data);
+		static std::shared_ptr<module> load_from_memory(const std::vector<std::byte> &data, std::size_t *decoded_size = nullptr);
 
 	public:
 		static int write_i8(std::vector<std::byte> &bytes, std::int8_t value);

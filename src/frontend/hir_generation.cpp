@@ -34,7 +34,7 @@ namespace
 	public:
 		hir_lowering(std::span<const source_module> sources, bool library)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()),
+			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
 			  _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
 		{
@@ -703,9 +703,11 @@ namespace
 		{
 			if (const auto *import = dynamic_cast<const import_node *>(&node))
 			{
-				if (import->source == "std.io")
+				if (import->import_type == import_t::module_)
+					declare_module_import(*import);
+				else if (import->import_type == import_t::source_ && import->source == "std.io")
 					_io_aliases[_source_index].insert(import->alias);
-				else if (import->source == "std.async")
+				else if (import->import_type == import_t::source_ && import->source == "std.async")
 					_async_aliases[_source_index].insert(import->alias);
 				return;
 			}
@@ -742,6 +744,34 @@ namespace
 				[&](auto *other) { return same_parameters(*other, *function); }))
 				fail(node, std::format("duplicate function signature '{}'", fullname));
 			overloads.push_back(function.get());
+		}
+
+		void declare_module_import(const import_node &declaration)
+		{
+			const auto &library = _sources[_source_index].binary_libraries.at(declaration.alias);
+			if (_import_paths.insert(library.runtime_path).second)
+				_module->module_imports.push_back(library.runtime_path);
+			for (const auto &symbol : *library.exports)
+			{
+				const auto name = declaration.alias + "." + symbol.name;
+				auto function = std::make_shared<hir_function>(name);
+				function->set_fullname(std::format("<module import {}:{}:{}>", _source_index, name, symbol.index));
+				function->source_path = _sources[_source_index].program->path();
+				function->set_location(declaration.line(), declaration.column());
+				function->is_async = symbol.is_async;
+				function->imported_module = library.runtime_path;
+				function->imported_symbol = symbol.name;
+				function->return_type = type(base_type(symbol.signature.result, declaration.line(), declaration.column()), true);
+				for (auto parameter_type : symbol.signature.parameters)
+				{
+					auto parameter = at<hir_parameter>(declaration);
+					parameter->index = static_cast<std::uint32_t>(function->parameters.size());
+					parameter->type = type(base_type(parameter_type, declaration.line(), declaration.column()), false);
+					function->parameters.push_back(std::move(parameter));
+				}
+				_module_functions[_source_index][name].push_back(function.get());
+				_module->add_function(std::move(function));
+			}
 		}
 
 		void declare_global(const variable_declaration &source, const std::string &scope)
@@ -1390,7 +1420,12 @@ namespace
 		{
 			const auto [entry, imported] = find_name(name, _functions);
 			if (!entry)
+			{
+				const auto &binary = _module_functions[_source_index];
+				if (const auto function = binary.find(name); function != binary.end())
+					return function->second;
 				return {};
+			}
 			if (!imported)
 				return *entry;
 			overload_set visible;
@@ -2548,6 +2583,11 @@ namespace
 			}
 			if (member)
 			{
+				const auto dot = name.find('.');
+				const auto owner_name = name.substr(0, dot);
+				if (dot != std::string::npos && _sources[_source_index].binary_libraries.contains(owner_name) &&
+					!find_name(owner_name, _globals).first)
+					fail(input, std::format("unknown library function '{}'", name));
 				node->receiver = expression(*member->object);
 				node->direct_dispatch = member->object->ast_type() == astnode_t::base_expression;
 				const auto &type = node->receiver->result_type;
@@ -2962,6 +3002,8 @@ namespace
 		std::shared_ptr<hir_module> _module;
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
+		std::vector<std::map<std::string, overload_set>> _module_functions;
+		std::set<std::string> _import_paths;
 		std::vector<std::map<std::string, named_type>> _named_types;
 		std::vector<std::map<std::string, function_template>> _function_templates;
 		std::vector<std::map<std::string, type_template>> _type_templates;

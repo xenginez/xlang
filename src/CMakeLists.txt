@@ -1,4 +1,4 @@
-add_library(xlang_module STATIC common/module.cpp common/module_file.cpp)
+add_library(xlang_module STATIC common/bytecode.cpp common/module.cpp common/module_file.cpp common/module_interface.cpp)
 target_include_directories(xlang_module PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(xlang_module PUBLIC cxx_std_20)
 target_compile_options(xlang_module PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
@@ -18,6 +18,10 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/end_to_end.cmake)
+	add_test(NAME xlang.module_linking
+		COMMAND ${CMAKE_COMMAND}
+		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
+		-P ${PROJECT_SOURCE_DIR}/tests/module_linking.cmake)
 	if(XLANG_ENABLE_FFI)
 		add_library(xlang_foreign_fixture SHARED ../tests/foreign_fixture.c)
 		add_test(NAME xlang.foreign_calls

@@ -22,6 +22,7 @@ namespace
 	public:
 		std::vector<source_module> load(const std::filesystem::path &root, std::string_view name)
 		{
+			_root_directory = std::filesystem::canonical(root).parent_path();
 			load_file(root, name, 0);
 			return std::move(_sources);
 		}
@@ -32,6 +33,25 @@ namespace
 			std::size_t index;
 			bool visiting;
 		};
+
+		source_module::binary_import load_library(const std::filesystem::path &directory, std::string_view name)
+		{
+			const auto path = (directory / relative_module_path(name)).lexically_normal();
+			const auto file = std::filesystem::canonical(path);
+			const auto relative = path.lexically_relative(_root_directory);
+			if (relative.empty())
+				throw std::runtime_error("cannot describe a module path relative to the root source");
+			auto &exports = _library_exports[file];
+			if (!exports)
+			{
+				const auto compiled = module::load_from_memory(read_file(file));
+				if (!compiled || compiled->_version != module_version)
+					throw std::runtime_error("invalid or unsupported xlang library module");
+				exports = std::make_shared<const std::vector<module_function_export>>(module_exports(*compiled));
+			}
+			const auto utf8 = relative.generic_u8string();
+			return {std::string(utf8.begin(), utf8.end()), file, exports};
+		}
 
 		static std::shared_ptr<program_node> parse(const std::vector<std::byte> &bytes, std::string_view name)
 		{
@@ -78,7 +98,7 @@ namespace
 			const auto index = _sources.size();
 			const auto record = _files.emplace(path, file_record{index, true}).first;
 			const auto program = parse(bytes, name);
-			_sources.push_back({program, {}});
+			_sources.push_back({program, {}, {}, {}});
 			std::set<std::string> aliases;
 			for (const auto &node : program->nodes)
 			{
@@ -91,6 +111,11 @@ namespace
 						throw std::runtime_error("duplicate import alias '" + import->alias + "'");
 					if (!import->version.empty() || import->arch != arch_t::none || import->platform != platform_t::none)
 						throw std::runtime_error("import version, architecture and platform filters are not supported");
+					if (import->import_type == import_t::module_)
+					{
+						_sources[index].binary_libraries.emplace(import->alias, load_library(path.parent_path(), import->source));
+						continue;
+					}
 					if (import->import_type == import_t::dynamic_)
 					{
 						if (import->source.find('\0') != std::string::npos)
@@ -110,7 +135,7 @@ namespace
 						continue;
 					}
 					if (import->import_type != import_t::source_)
-						throw std::runtime_error("only source and native library imports are supported");
+						throw std::runtime_error("only source, xlang module and native library imports are supported");
 					if (import->source == "std.io" || import->source == "std.async")
 						continue;
 					if (import->source.find('\0') != std::string::npos)
@@ -135,6 +160,8 @@ namespace
 		}
 
 		std::map<std::filesystem::path, file_record> _files;
+		std::filesystem::path _root_directory;
+		std::map<std::filesystem::path, std::shared_ptr<const std::vector<module_function_export>>> _library_exports;
 		std::vector<source_module> _sources;
 		std::size_t _source_bytes = 0;
 	};
