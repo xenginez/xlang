@@ -42,25 +42,52 @@ namespace
 				_builder.create_jmp(target);
 		}
 
+		void emit_defers(std::size_t remaining_scopes)
+		{
+			for (auto scope = _defer_scopes.size(); scope > remaining_scopes; --scope)
+			{
+				for (auto index = _defer_scopes[scope - 1].size(); index > 0; --index)
+				{
+					const auto *cleanup = _defer_scopes[scope - 1][index - 1];
+					statement(*cleanup);
+					if (!_builder.current_block())
+						return;
+				}
+			}
+		}
+
+		operand local_slot(const hir_local_stmt &local, const std::shared_ptr<mir_type> &type)
+		{
+			const auto [entry, inserted] = _variables.try_emplace(&local);
+			if (inserted)
+				entry->second = _target.create_local(local.name, type);
+			return entry->second;
+		}
+
 		void statement(const hir_statement &node)
 		{
 			switch (node.kind())
 			{
 			case hirnode_t::stmt_block:
+				_defer_scopes.emplace_back();
 				for (const auto &child : static_cast<const hir_block_stmt &>(node).statements)
 				{
 					if (!_builder.current_block())
 						break;
 					statement(*child);
 				}
+				if (_builder.current_block())
+					emit_defers(_defer_scopes.size() - 1);
+				_defer_scopes.pop_back();
+				return;
+			case hirnode_t::stmt_defer:
+				_defer_scopes.back().push_back(static_cast<const hir_defer_stmt &>(node).body.get());
 				return;
 			case hirnode_t::stmt_local:
 			{
 				const auto &local = static_cast<const hir_local_stmt &>(node);
 				auto value = expression(*local.init_value);
-				auto slot = _target.create_local(local.name, value->type());
-				_builder.create_store(slot, value);
-				_variables.emplace(&node, std::move(slot));
+				_builder.create_store(local_slot(local, value->type()), value);
 				return;
 			}
 			case hirnode_t::stmt_if:
@@ -82,20 +109,29 @@ namespace
 				lower_switch(static_cast<const hir_switch_stmt &>(node));
 				return;
 			case hirnode_t::stmt_break:
-				_builder.create_jmp(_control_targets.back().exit);
+			{
+				const auto target = _control_targets.back();
+				emit_defers(target.scope_count);
+				jump_if_reachable(target.exit);
 				break;
+			}
 			case hirnode_t::stmt_continue:
 			{
-				const auto target = std::find_if(_control_targets.rbegin(), _control_targets.rend(),
+				const auto target = *std::find_if(_control_targets.rbegin(), _control_targets.rend(),
 					[](const control_target &scope) { return scope.continue_target != nullptr; });
-				_builder.create_jmp(target->continue_target);
+				emit_defers(target.scope_count);
+				jump_if_reachable(target.continue_target);
 				break;
 			}
 			case hirnode_t::stmt_return:
 			{
 				const auto &value = static_cast<const hir_return_stmt &>(node).value;
-				if (value)
-					_builder.create_ret(expression(*value));
+				auto result = value ? expression(*value) : operand{};
+				emit_defers(0);
+				if (!_builder.current_block())
+					break;
+				if (result)
+					_builder.create_ret(result);
 				else
 					_builder.create_ret();
 				break;
@@ -151,7 +187,7 @@ namespace
 			_builder.create_jz(value, body, exit);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({condition_block, exit});
+			_control_targets.push_back({condition_block, exit, _defer_scopes.size()});
 			statement(*node.body);
 			_control_targets.pop_back();
 			jump_if_reachable(condition_block);
@@ -176,7 +212,7 @@ namespace
 			_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({test, exit});
+			_control_targets.push_back({test, exit, _defer_scopes.size()});
 			statement(*node.body);
 			_control_targets.pop_back();
 			jump_if_reachable(test);
@@ -199,13 +235,11 @@ namespace
 			_builder.create_store(counter, _builder.create_const_int(0, int_type));
 			auto length = _builder.create_arrlen(array)->result;
 
-			auto item = _target.create_local(node.value_variable->name, array->type()->element_type);
-			_variables.emplace(node.value_variable.get(), item);
+			auto item = local_slot(*node.value_variable, array->type()->element_type);
 			operand index;
 			if (node.index_variable)
 			{
-				index = _target.create_local(node.index_variable->name, int_type);
-				_variables.emplace(node.index_variable.get(), index);
+				index = local_slot(*node.index_variable, int_type);
 			}
 
 			counted_loop(
@@ -243,7 +277,7 @@ namespace
 				_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({increment, exit});
+			_control_targets.push_back({increment, exit, _defer_scopes.size()});
 			execute_body();
 			_control_targets.pop_back();
 			jump_if_reachable(increment);
@@ -265,7 +299,7 @@ namespace
 		{
 			auto selector = expression(*node.condition);
 			auto *exit = _target.create_basic_block("switch.end");
-			_control_targets.push_back({nullptr, exit});
+			_control_targets.push_back({nullptr, exit, _defer_scopes.size()});
 
 			for (const auto &branch : node.cases)
 			{
@@ -542,6 +576,7 @@ namespace
 		{
 			mir_basic_block *continue_target;
 			mir_basic_block *exit;
+			std::size_t scope_count;
 		};
 
 		mir_builder _builder;
@@ -549,6 +584,7 @@ namespace
 		const std::unordered_map<const hir_function *, mir_function *> &_functions;
 		std::unordered_map<const hir_node *, operand> _variables;
 		std::vector<control_target> _control_targets;
+		std::vector<std::vector<const hir_statement *>> _defer_scopes;
 	};
 }
 

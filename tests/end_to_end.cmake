@@ -1073,3 +1073,50 @@ func f(n: int32) {}
 func main() {}
 ]=])
 expect_command(1 "" "duplicate function signature 'f'" "${XC}" alias_overload.x)
+
+file(WRITE "${work}/defer.x" [=[
+import "std.io" as io;
+
+func choose(flag: bool) -> int32 {
+	var result = 42;
+	defer {
+		var text = "out";
+		foreach (word, i : ["er"]) {
+			if (i == 0) { io.println(text + word); }
+		}
+		result = 0;
+	}
+	if (flag) { defer { io.println("early"); } return result; }
+	return result;
+}
+
+func main() -> int32 {
+	if (true) defer { io.println("branch"); }
+	var text = "old";
+	defer { io.println(text); }
+	for (var i = 0; i < 4; i++) {
+		defer { io.println("iteration"); }
+		switch (i) {
+			case 0: defer { io.println("continue"); } continue;
+			case 1: defer { io.println("case"); } break;
+			default: break;
+		}
+		if (i == 2) break;
+	}
+	{
+		defer { io.println("first"); }
+		defer { defer { io.println("nested"); } io.println("second"); }
+	}
+	text = "new";
+	if (choose(false) == 42) { return choose(true); }
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" defer.x)
+expect_command(42 "branch\ncontinue\niteration\ncase\niteration\niteration\nsecond\nnested\nfirst\nouter\nearly\nouter\nnew\n" "^$" "${X}" run defer.xmod)
+
+file(WRITE "${work}/defer_return.x" "func main() { defer { return; } }")
+expect_command(1 "" "'return' cannot leave a defer block" "${XC}" defer_return.x)
+
+file(WRITE "${work}/defer_continue.x" "func main() { while (true) { defer { continue; } } }")
+expect_command(1 "" "'continue' requires a loop" "${XC}" defer_continue.x)

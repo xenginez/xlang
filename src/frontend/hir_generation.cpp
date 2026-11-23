@@ -997,6 +997,12 @@ namespace
 			_scopes.emplace_back();
 			auto result = statement(source);
 			_scopes.pop_back();
+			if (result->kind() == hirnode_t::stmt_defer)
+			{
+				auto scope = at<hir_block_stmt>(source);
+				scope->statements.push_back(std::move(result));
+				return scope;
+			}
 			return result;
 		}
 
@@ -1100,6 +1106,8 @@ namespace
 				return at<hir_continue_stmt>(source);
 			case astnode_t::return_statement:
 			{
+				if (_in_defer)
+					fail(source, "'return' cannot leave a defer block");
 				const auto &input = static_cast<const return_statement &>(source);
 				auto node = at<hir_return_stmt>(source);
 				if (input.expressions.size() > 1)
@@ -1109,6 +1117,19 @@ namespace
 				if (node->value && node->value->result_type->is_void())
 					fail(source, "cannot return a void expression");
 				require_type(source, node->value ? node->value->result_type : _module->type_void, _function->return_type);
+				return node;
+			}
+			case astnode_t::defer_statement:
+			{
+				const auto &input = static_cast<const defer_statement &>(source);
+				auto node = at<hir_defer_stmt>(source);
+				const auto loops = std::exchange(_loop_depth, 0);
+				const auto switches = std::exchange(_switch_depth, 0);
+				const auto inside_defer = std::exchange(_in_defer, true);
+				node->body = statement(*input.body);
+				_in_defer = inside_defer;
+				_switch_depth = switches;
+				_loop_depth = loops;
 				return node;
 			}
 			default:
@@ -1729,6 +1750,7 @@ namespace
 		hir_function *_function = nullptr;
 		std::size_t _source_index = 0;
 		std::size_t _alias_depth = 0;
+		bool _in_defer = false;
 		std::string _namespace;
 		std::size_t _loop_depth = 0;
 		std::size_t _switch_depth = 0;
