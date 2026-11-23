@@ -13,6 +13,10 @@ namespace x
 	{
 		print, println, read_line, to_bytes, from_bytes, sqrt, pow, floor, ceil, round, exp, log,
 		regex_matches, regex_search, regex_replace,
+		fs_read, fs_write, fs_exists, fs_is_file, fs_is_directory, fs_create_directories, fs_remove, fs_size, fs_list,
+		path_join, path_parent, path_name, path_extension, path_normalize,
+		current_directory, environment_has, environment_get, platform, architecture,
+		wall_time, monotonic_time, thread_id, cpu_count, process_id, run_process,
 	};
 
 	struct standard_signature
@@ -47,6 +51,31 @@ namespace x
 		{"regexMatches", standard_type::bool_, {standard_type::string_, standard_type::string_}},
 		{"regexSearch", standard_type::int32_, {standard_type::string_, standard_type::string_}},
 		{"regexReplace", standard_type::string_, {standard_type::string_, standard_type::string_, standard_type::string_}},
+		{"fsRead", standard_type::bytes, {standard_type::string_}},
+		{"fsWrite", standard_type::void_, {standard_type::string_, standard_type::bytes}},
+		{"fsExists", standard_type::bool_, {standard_type::string_}},
+		{"fsIsFile", standard_type::bool_, {standard_type::string_}},
+		{"fsIsDirectory", standard_type::bool_, {standard_type::string_}},
+		{"fsCreateDirectories", standard_type::bool_, {standard_type::string_}},
+		{"fsRemove", standard_type::bool_, {standard_type::string_}},
+		{"fsSize", standard_type::int64_, {standard_type::string_}},
+		{"fsList", standard_type::strings, {standard_type::string_}},
+		{"pathJoin", standard_type::string_, {standard_type::string_, standard_type::string_}},
+		{"pathParent", standard_type::string_, {standard_type::string_}},
+		{"pathName", standard_type::string_, {standard_type::string_}},
+		{"pathExtension", standard_type::string_, {standard_type::string_}},
+		{"pathNormalize", standard_type::string_, {standard_type::string_}},
+		{"currentDirectory", standard_type::string_, {}},
+		{"environmentHas", standard_type::bool_, {standard_type::string_}},
+		{"environmentGet", standard_type::string_, {standard_type::string_}},
+		{"platform", standard_type::string_, {}},
+		{"architecture", standard_type::string_, {}},
+		{"wallTime", standard_type::int64_, {}},
+		{"monotonicTime", standard_type::int64_, {}},
+		{"threadId", standard_type::int64_, {}},
+		{"cpuCount", standard_type::int32_, {}},
+		{"processId", standard_type::int64_, {}},
+		{"runProcess", standard_type::int32_, {standard_type::string_, standard_type::strings}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

@@ -16,7 +16,7 @@ function(expect_command expected output_pattern error_pattern)
 	endif()
 endfunction()
 
-foreach(module IN ITEMS io numeric encoding fmt container json regex sync concurrent)
+foreach(module IN ITEMS io numeric encoding fmt container json regex sync concurrent fs os processing threading time)
 	expect_command(0 "^$" "^$" "${XC}" --library "${LIB}/${module}.x" -o "compiled/${module}.xmod")
 endforeach()
 
@@ -132,3 +132,58 @@ func main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" tasks.x)
 expect_command(42 "^$" "^$" "${X}" run tasks.xmod)
+
+file(WRITE "${work}/child process.x" "func main() -> int32 { return 42; }")
+expect_command(0 "^$" "^$" "${XC}" "child process.x")
+file(WRITE "${work}/system.x" [=[
+import "./compiled/fs.xmod", type=module as fs;
+import "std.os" as os;
+import "std.time" as time;
+import "std.threading" as threading;
+import "std.processing" as processing;
+func main() -> int32 {
+	var directory = "system-api";
+	fs.createDirectories(directory);
+	var text = fs.join(directory, "中文.txt");
+	var data = fs.join(directory, "binary");
+	fs.writeText(text, "旧值");
+	fs.writeText(text, "你好");
+	fs.writeBytes(data, [0, 255, 10]);
+	if (!fs.isDirectory(directory) || !fs.isFile(text) || !fs.exists(data) || fs.size(text) != 6) { return 1; }
+	var names = fs.list(directory);
+	if (len(names) != 2 || names[0] != "binary" || names[1] != "中文.txt") { return 2; }
+	if (fs.readText(text) != "你好" || fs.readBytes(data)[1] != 255) { return 3; }
+	if (fs.normalize("./system-api/../same") != "same" || fs.name(text) != "中文.txt" ||
+		fs.extension(text) != ".txt" || fs.parent(text) != directory) { return 4; }
+	try { fs.readText(data); return 5; } catch (error: string) {}
+	if (!fs.remove(text) || !fs.remove(data) || !fs.remove(directory)) { return 6; }
+	if (os.platform() == "" || os.architecture() == "" || os.currentDirectory() == "" ||
+		!os.hasEnv("XLANG_TEST_EXECUTABLE") || processing.currentId() <= 0) { return 7; }
+	if (threading.currentId() <= 0 || threading.hardwareConcurrency() < 1 ||
+		time.unixMilliseconds() <= 0 || time.secondsToMilliseconds(2) != 2000) { return 8; }
+	var before = time.monotonicNanoseconds();
+	await threading.yieldNow();
+	await time.sleep(2);
+	if (time.monotonicNanoseconds() <= before) { return 9; }
+	try { processing.run("./unavailable-child-xlang", []); return 10; } catch (error: string) {}
+	return processing.run(os.getEnv("XLANG_TEST_EXECUTABLE"), ["run", "child process.xmod"]);
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" system.x)
+expect_command(42 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_TEST_EXECUTABLE=${X}" "${X}" run system.xmod)
+
+file(WRITE "${work}/read_line.x" [=[
+import "std.io" as io;
+func main() -> int32 {
+	if (io.readLine() != "first" || io.readLine() != "") { return 1; }
+	try { io.readLine(); } catch (error: string) { return 42; }
+	return 0;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" read_line.x)
+file(WRITE "${work}/input.txt" "first\n\n")
+execute_process(COMMAND "${X}" run read_line.xmod WORKING_DIRECTORY "${work}"
+	INPUT_FILE "${work}/input.txt" RESULT_VARIABLE code ERROR_VARIABLE error TIMEOUT 20)
+if(NOT code STREQUAL "42" OR error)
+	message(FATAL_ERROR "Unexpected line input result ${code}: ${error}")
+endif()

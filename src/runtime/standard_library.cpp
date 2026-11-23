@@ -1,10 +1,18 @@
 #include "standard_library.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 
-#include "common/module.h"
+#include "common/module_file.h"
+#include "standard_process.h"
 #include "standard_regex.h"
 
 namespace
@@ -15,6 +23,81 @@ namespace
 			throw std::runtime_error("numeric result is outside the finite float64 domain");
 		return result;
 	}
+
+	std::filesystem::path path_from(const std::string &text)
+	{
+		if (text.find('\0') != std::string::npos)
+			throw std::runtime_error("path cannot contain NUL bytes");
+		return x::utf8_path(text);
+	}
+
+	std::string path_text(const std::filesystem::path &path)
+	{
+		const auto text = path.generic_u8string();
+		return {text.begin(), text.end()};
+	}
+
+	std::optional<std::string> environment(const std::string &name)
+	{
+		if (name.empty() || name.find('=') != std::string::npos || name.find('\0') != std::string::npos)
+			throw std::runtime_error("invalid environment variable name");
+#ifdef _WIN32
+		wchar_t *buffer = nullptr;
+		if (_wdupenv_s(&buffer, nullptr, x::utf8_path(name).c_str()) != 0)
+			throw std::runtime_error("cannot read environment variable");
+		const std::unique_ptr<wchar_t, decltype(&std::free)> value(buffer, std::free);
+		if (value)
+		{
+			const auto text = std::filesystem::path(value.get()).u8string();
+			return std::string(text.begin(), text.end());
+		}
+#else
+		if (const auto *value = std::getenv(name.c_str()))
+			return std::string(value);
+#endif
+		return {};
+	}
+
+	std::string platform()
+	{
+#if defined(_WIN32)
+		return "windows";
+#elif defined(__ANDROID__)
+		return "android";
+#elif defined(__APPLE__)
+		return "darwin";
+#elif defined(__linux__)
+		return "linux";
+#elif defined(__FreeBSD__)
+		return "freebsd";
+#else
+		return "unknown";
+#endif
+	}
+
+	std::string architecture()
+	{
+#if defined(_M_X64) || defined(__x86_64__)
+		return "x86_64";
+#elif defined(_M_ARM64) || defined(__aarch64__)
+		return "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+		return "x86";
+#elif defined(_M_ARM) || defined(__arm__)
+		return "arm";
+#elif defined(__riscv)
+		return "riscv";
+#else
+		return "unknown";
+#endif
+	}
+
+	std::int64_t thread_id()
+	{
+		static std::atomic<std::int64_t> next{1};
+		thread_local const auto id = next.fetch_add(1, std::memory_order_relaxed);
+		return id;
+	}
 }
 
 x::standard_value x::standard_library::invoke(standard_function function, std::span<const standard_value> arguments)
@@ -22,6 +105,7 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	using fn = standard_function;
 	const auto text = [&](std::size_t index) -> const std::string & { return std::get<std::string>(arguments[index]); };
 	const auto number = [&](std::size_t index) { return std::get<double>(arguments[index]); };
+	const auto path = [&](std::size_t index) { return path_from(text(index)); };
 	switch (function)
 	{
 	case fn::print: case fn::println:
@@ -70,6 +154,66 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::regex_matches: return regex_matches(text(0), text(1));
 	case fn::regex_search: return regex_search(text(0), text(1));
 	case fn::regex_replace: return regex_replace(text(0), text(1), text(2));
+	case fn::fs_read:
+	{
+		auto bytes = read_file(path(0));
+		if (bytes.size() > 1024 * 1024)
+			throw std::runtime_error("file exceeds byte array size limit");
+		return bytes;
+	}
+	case fn::fs_write:
+		write_file_atomically(path(0), std::get<std::vector<std::byte>>(arguments[1]));
+		return {};
+	case fn::fs_exists: return std::filesystem::exists(path(0));
+	case fn::fs_is_file: return std::filesystem::is_regular_file(path(0));
+	case fn::fs_is_directory: return std::filesystem::is_directory(path(0));
+	case fn::fs_create_directories: return std::filesystem::create_directories(path(0));
+	case fn::fs_remove: return std::filesystem::remove(path(0));
+	case fn::fs_size:
+	{
+		const auto size = std::filesystem::file_size(path(0));
+		if (size > static_cast<std::uintmax_t>(std::numeric_limits<std::int64_t>::max()))
+			throw std::runtime_error("file size exceeds int64 range");
+		return static_cast<std::int64_t>(size);
+	}
+	case fn::fs_list:
+	{
+		std::vector<std::string> names;
+		for (const auto &entry : std::filesystem::directory_iterator(path(0)))
+		{
+			if (names.size() >= 1024 * 1024)
+				throw std::runtime_error("directory exceeds array size limit");
+			names.push_back(path_text(entry.path().filename()));
+		}
+		std::ranges::sort(names);
+		return names;
+	}
+	case fn::path_join: return path_text(path(0) / path(1));
+	case fn::path_parent: return path_text(path(0).parent_path());
+	case fn::path_name: return path_text(path(0).filename());
+	case fn::path_extension: return path_text(path(0).extension());
+	case fn::path_normalize: return path_text(path(0).lexically_normal());
+	case fn::current_directory: return path_text(std::filesystem::current_path());
+	case fn::environment_has: return environment(text(0)).has_value();
+	case fn::environment_get:
+	{
+		auto current = environment(text(0));
+		if (!current)
+			throw std::runtime_error("environment variable was not found");
+		return std::move(*current);
+	}
+	case fn::platform: return platform();
+	case fn::architecture: return architecture();
+	case fn::wall_time:
+		return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count());
+	case fn::monotonic_time:
+		return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+	case fn::thread_id: return thread_id();
+	case fn::cpu_count: return static_cast<std::int32_t>(std::max(1u, std::thread::hardware_concurrency()));
+	case fn::process_id: return current_process_id();
+	case fn::run_process: return run_process(text(0), std::get<std::vector<std::string>>(arguments[1]));
 	}
 	throw std::logic_error("unknown standard library function");
 }

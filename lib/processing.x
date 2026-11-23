@@ -1,27 +1,6 @@
-public namespace processing {
-	public using pid_t = uint64;
+import "std.internal" as host;
 
-	public var static const id: pid_t = 0;
-
-	public func static get_processes() -> process[];
-
-	public func static fork() -> pid_t, process?;
-
-	public class process {
-		pid();
-		start();
-		kill();
-		terminate();
-		redirect();
-		daemon();
-		wait_for_exit();
-	}
-
-	public class pipe {
-
-	}
-
-	public class shared_memory {
-
-	}
+public func currentId() -> int64 { return host.processId(); }
+public func run(executable: string, arguments: string[]) -> int32 {
+	return host.runProcess(executable, arguments);
 }

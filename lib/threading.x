@@ -1,21 +1,7 @@
-public namespace threading {
-	public var thread_local const id: uint64 = 0;
+import "std.internal" as host;
+import "std.async" as tasks;
 
-	public class token {
-
-	}
-
-	public class thread {
-		public using worker_callback_t = func(tk: token);
-
-		start()
-		join()
-		detach()
-		joinable()
-		interrupt()
-	}
-
-	public class thread_pool {
-
-	}
-}
+public func currentId() -> int64 { return host.threadId(); }
+public func hardwareConcurrency() -> int32 { return host.cpuCount(); }
+public func sleep(milliseconds: int32) -> task<void> { return tasks.sleep(milliseconds); }
+public func async yieldNow() { yield; }
