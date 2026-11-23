@@ -439,6 +439,8 @@ namespace x
 		// declarations
 		std::vector<std::shared_ptr<hir_function>> functions;
 		hir_function *entry = nullptr;
+		hir_function *initializer = nullptr;
+		std::vector<std::pair<std::string, hir_function *>> function_exports;
 		std::vector<std::shared_ptr<hir_local_stmt>> globals;
 		std::vector<std::shared_ptr<hir_enum_decl>> enums;
 		std::vector<std::shared_ptr<hir_class_decl>> classes;

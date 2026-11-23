@@ -806,6 +806,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		target->access = source->access;
 		target->is_abstract = source->is_abstract;
 		target->is_external = source->is_external;
+		target->is_async = source->is_async;
 		target->foreign_static = source->foreign_static;
 		target->foreign_library = source->foreign_library;
 		target->foreign_symbol = source->foreign_symbol;
@@ -861,6 +862,11 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &source : hir.functions)
 		if (!source->is_abstract && !source->is_external)
 			function_lowering(*source, *functions.at(source.get()), functions, globals);
-	result->entry = functions.at(hir.entry);
+	if (hir.entry)
+		result->entry = functions.at(hir.entry);
+	if (hir.initializer)
+		result->initializer = functions.at(hir.initializer);
+	for (const auto &[name, function] : hir.function_exports)
+		result->function_exports.emplace_back(name, functions.at(function));
 	return result;
 }

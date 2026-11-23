@@ -326,6 +326,7 @@ namespace x
 
 	public:
 		bool is_external = false;
+		bool is_async = false;
 		bool foreign_static = false;
 		std::string foreign_library;
 		std::string foreign_symbol;
@@ -387,6 +388,8 @@ namespace x
 
 		std::vector<std::shared_ptr<mir_function>> functions;
 		mir_function *entry = nullptr;
+		mir_function *initializer = nullptr;
+		std::vector<std::pair<std::string, mir_function *>> function_exports;
 		std::map<std::string, std::shared_ptr<mir_type>> types;
 		std::vector<std::shared_ptr<mir_global_operand>> globals;
 

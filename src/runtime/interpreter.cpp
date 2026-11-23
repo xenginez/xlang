@@ -658,8 +658,11 @@ namespace
 	std::uint32_t entry_index(const module &mod)
 	{
 		const module::custom_section::entry *metadata = nullptr;
+		bool is_library = false;
 		for (const auto &entry : mod._custom.entries)
 		{
+			if (entry.name == module_initializer_section_name)
+				is_library = true;
 			if (entry.name == entry_section_name)
 			{
 				if (metadata)
@@ -667,6 +670,8 @@ namespace
 				metadata = &entry;
 			}
 		}
+		if (is_library && !metadata)
+			invalid("library module has no executable entry function");
 		if (!metadata || metadata->data.size() != sizeof(std::uint32_t))
 			invalid("missing or invalid module entry record");
 		int offset = 0;

@@ -16,9 +16,11 @@ int main(int argc, char **argv)
 	std::string input_name;
 	std::string output_name;
 	bool check_only = false;
+	bool library = false;
 	app.add_option("source", input_name, "Path to an xlang source file")->required();
 	auto *output_option = app.add_option("-o,--output", output_name, "Output module path (default: source.xmod)");
 	app.add_flag("--check", check_only, "Validate the source without writing a module")->excludes(output_option);
+	app.add_flag("--library", library, "Compile a library module without an executable entry function");
 	app.set_version_flag("--version", x::version);
 	CLI11_PARSE(app, argc, app.ensure_utf8(argv));
 
@@ -29,7 +31,7 @@ int main(int argc, char **argv)
 		if (sources.empty())
 			return 1;
 
-		const auto hir = x::generate_hir(sources);
+		const auto hir = x::generate_hir(sources, library);
 		const auto mir = x::generate_mir(*hir);
 		const auto mod = x::generate_bytecode(*mir);
 		if (check_only)

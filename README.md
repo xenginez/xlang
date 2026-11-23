@@ -32,6 +32,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 使用 `import "./helper.x" as helper;` 导入相对路径下的源码，然后用 `helper.funcName()` 调用其中声明为 `public` 的函数。依赖随入口文件一起编译，运行时只需要生成的模块。
 
+`xc --library helper.x -o helper.xmod` 可单独编译库模块。库模块包含全局初始化代码，以及根源文件中使用基本类型签名的公开函数信息，并且无需声明 `main`。
+
 在模块或命名空间中可用 `using Count = int32;` 为已有类型声明别名。别名与原类型可互换，`public using` 可通过导入访问，循环别名会报编译错误。
 
 模块和命名空间可以声明全局 `var` 和 `var const`。全局变量需要初始化表达式，可省略类型。依赖中的全局变量先初始化，各模块内按声明顺序初始化，完成后再进入 `main`。导入方可通过别名访问 `public` 全局变量。

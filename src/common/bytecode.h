@@ -10,6 +10,8 @@ namespace x
 	inline constexpr std::uint32_t no_module_index = UINT32_MAX;
 	inline constexpr std::uint32_t max_inheritance_depth = 128;
 	inline constexpr std::string_view entry_section_name = "entry";
+	inline constexpr std::string_view module_initializer_section_name = "module_initializer";
+	inline constexpr std::string_view function_exports_section_name = "function_exports";
 	inline constexpr std::string_view abstract_classes_section_name = "abstract_classes";
 	inline constexpr std::string_view public_fields_section_name = "public_fields";
 	inline constexpr std::string_view foreign_functions_section_name = "foreign_functions";

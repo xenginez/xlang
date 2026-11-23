@@ -32,7 +32,7 @@ namespace
 	class hir_lowering
 	{
 	public:
-		explicit hir_lowering(std::span<const source_module> sources)
+		hir_lowering(std::span<const source_module> sources, bool library)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
 			  _functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
@@ -56,9 +56,14 @@ namespace
 			complete_type_layouts();
 			_layouts_ready = true;
 			_source_index = 0;
-			_module->entry = select_entry();
-			if (!_module->globals.empty())
-				initialize_globals();
+			if (library)
+				_module->initializer = build_entry(nullptr);
+			else
+			{
+				_module->entry = select_entry();
+				if (!_module->globals.empty())
+					_module->entry = build_entry(_module->entry);
+			}
 
 			for (std::size_t i = 0; i < _definitions.size(); ++i)
 			{
@@ -77,6 +82,8 @@ namespace
 				_function->body = initializers ? constructor_body(body, *initializers) : block(body);
 				_scopes.pop_back();
 			}
+			if (library)
+				collect_exports();
 		}
 
 		std::shared_ptr<hir_module> result() { return std::move(_module); }
@@ -780,44 +787,64 @@ namespace
 			}
 		}
 
-		void initialize_globals()
+		void collect_exports()
 		{
-			auto *main = _module->entry;
-			auto entry = std::make_shared<hir_function>("<entry>");
-			entry->set_fullname("<entry>");
-			entry->return_type = main->return_type;
-			_function = entry.get();
-			auto body = std::make_shared<hir_block_stmt>();
-			std::vector<bool> initialized(_sources.size());
-			initialize_source_globals(0, initialized, *body);
+			for (const auto &[name, overloads] : _functions.front())
+			{
+				if (name.find(' ') != std::string::npos)
+					continue; // Operators do not have an importable function name.
+				for (auto *function : overloads)
+					if (function->access == access_modifier_t::public_ && function->return_type->is_base() &&
+						std::all_of(function->parameters.begin(), function->parameters.end(),
+							[](const auto &parameter) { return parameter->type->is_base(); }))
+						_module->function_exports.emplace_back(name, function);
+			}
+		}
 
+		hir_function *build_entry(hir_function *main)
+		{
+			const auto name = main ? "<entry>" : "<module initializer>";
+			auto entry = std::make_shared<hir_function>(name);
+			entry->set_fullname(name);
+			entry->return_type = main ? main->return_type : _module->type_void;
+			_function = entry.get();
+			entry->body = std::make_shared<hir_block_stmt>();
+			auto &body = *entry->body;
+			std::vector<bool> initialized(_sources.size());
+			initialize_source_globals(0, initialized, body);
+			if (main)
+				append_main_call(body, *main);
+			auto *result = entry.get();
+			_module->add_function(std::move(entry));
+			return result;
+		}
+
+		void append_main_call(hir_block_stmt &body, hir_function &main)
+		{
 			auto call = std::make_shared<hir_call_expr>();
-			call->resolved_function = main;
-			call->result_type = main->is_async ? task_type_for(main->return_type) : main->return_type;
+			call->resolved_function = &main;
+			call->result_type = main.is_async ? task_type_for(main.return_type) : main.return_type;
 			std::shared_ptr<hir_expression> result = call;
-			if (main->is_async)
+			if (main.is_async)
 			{
 				auto await = std::make_shared<hir_unary_expr>();
 				await->op = operator_t::await_;
 				await->operand = std::move(call);
-				await->result_type = main->return_type;
+				await->result_type = main.return_type;
 				result = std::move(await);
 			}
-			if (main->return_type->is_void())
+			if (main.return_type->is_void())
 			{
 				auto invoke = std::make_shared<hir_expr_stmt>();
 				invoke->expression = std::move(result);
-				body->statements.push_back(std::move(invoke));
+				body.statements.push_back(std::move(invoke));
 			}
 			else
 			{
 				auto finish = std::make_shared<hir_return_stmt>();
 				finish->value = std::move(result);
-				body->statements.push_back(std::move(finish));
+				body.statements.push_back(std::move(finish));
 			}
-			entry->body = std::move(body);
-			_module->entry = entry.get();
-			_module->add_function(std::move(entry));
 		}
 
 		std::shared_ptr<hir_function> declare_function(const function_declaration &source, const std::string &scope,
@@ -2974,9 +3001,9 @@ namespace
 	};
 }
 
-std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources)
+std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources, bool library)
 {
 	if (sources.empty())
 		throw std::logic_error("expected at least one source module");
-	return hir_lowering(sources).result();
+	return hir_lowering(sources, library).result();
 }

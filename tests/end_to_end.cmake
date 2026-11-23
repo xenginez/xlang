@@ -16,6 +16,16 @@ function(expect_command expected_code expected_output expected_error)
 	endif()
 endfunction()
 
+file(WRITE "${work}/library.x" [=[
+var value = 41;
+public func read(increment: int32) -> int32 { return value + increment; }
+public func async readAsync() -> int32 { return value; }
+]=])
+expect_command(0 "" "^$" "${XC}" --library --check library.x)
+expect_command(0 "" "^$" "${XC}" --library library.x -o library.xmod)
+expect_command(1 "" "library module has no executable entry function" "${X}" run library.xmod)
+expect_command(1 "" "missing entry function 'main'" "${XC}" --check library.x)
+
 file(WRITE "${work}/control.x" [=[
 func add(left: int32, right: int32) -> int32 {
 	return left + right;

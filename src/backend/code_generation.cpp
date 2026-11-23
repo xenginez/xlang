@@ -64,9 +64,20 @@ namespace
 			if (!static_foreign.data.empty())
 				_module._custom.entries.push_back(std::move(static_foreign));
 
-			auto &metadata = _module._custom.entries.emplace_back();
-			metadata.name = entry_section_name;
-			module::write_u32(metadata.data, _functions.at(mir.entry));
+			auto &entry = _module._custom.entries.emplace_back();
+			entry.name = mir.entry ? entry_section_name : module_initializer_section_name;
+			module::write_u32(entry.data, _functions.at(mir.entry ? mir.entry : mir.initializer));
+			if (!mir.function_exports.empty())
+			{
+				auto &exports = _module._custom.entries.emplace_back();
+				exports.name = function_exports_section_name;
+				for (const auto &[name, function] : mir.function_exports)
+				{
+					module::write_u32(exports.data, string_index(name));
+					module::write_u32(exports.data, _functions.at(function));
+					module::write_u8(exports.data, function->is_async);
+				}
+			}
 
 			for (const auto &function : mir.functions)
 				write_function(*function);
