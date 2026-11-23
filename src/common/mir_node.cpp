@@ -373,6 +373,10 @@ bool x::mir_instruction::has_side_effects() const
 	case x::mirnode_t::inst_stfield:
 	case x::mirnode_t::inst_newobj:
 	case x::mirnode_t::inst_newarr:
+	case x::mirnode_t::inst_new_generator:
+	case x::mirnode_t::inst_next_generator:
+	case x::mirnode_t::inst_close_generator:
+	case x::mirnode_t::inst_yield_generator:
 	case x::mirnode_t::inst_throw:
 	case x::mirnode_t::inst_rethrow:
 		return true;
@@ -934,13 +938,13 @@ std::shared_ptr<x::mir_operand> x::mir_builder::create_stringify(std::shared_ptr
 	return insert_instruction(inst)->result;
 }
 
-std::shared_ptr<x::mir_operand> x::mir_builder::create_spawn(mir_function *target, std::shared_ptr<mir_type> task_type,
+std::shared_ptr<x::mir_operand> x::mir_builder::create_coroutine(mirnode_t operation, mir_function *target, std::shared_ptr<mir_type> type,
 	const std::vector<std::shared_ptr<mir_operand>> &arguments)
 {
-	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_spawn_task);
+	auto inst = std::make_shared<mir_instruction>(operation);
 	inst->operands.push_back(create_function_ref(target));
 	inst->operands.insert(inst->operands.end(), arguments.begin(), arguments.end());
-	create_result(inst, std::move(task_type));
+	create_result(inst, std::move(type));
 	return insert_instruction(inst)->result;
 }
 
@@ -954,9 +958,28 @@ std::shared_ptr<x::mir_operand> x::mir_builder::create_await(std::shared_ptr<mir
 	return insert_instruction(inst)->result;
 }
 
-void x::mir_builder::create_yield()
+void x::mir_builder::create_yield(std::shared_ptr<mir_operand> value, mir_basic_block *on_close)
 {
-	insert_instruction(std::make_shared<mir_instruction>(mirnode_t::inst_yield_task));
+	auto inst = std::make_shared<mir_instruction>(value ? mirnode_t::inst_yield_generator : mirnode_t::inst_yield_task);
+	if (value)
+	{
+		inst->operands.push_back(std::move(value));
+		inst->operands.push_back(create_label(on_close));
+		_current_block->add_successor(on_close);
+		on_close->add_predecessor(_current_block);
+	}
+	insert_instruction(std::move(inst));
+}
+
+std::shared_ptr<x::mir_operand> x::mir_builder::create_generator_operation(mirnode_t operation, std::shared_ptr<mir_operand> generator)
+{
+	auto inst = std::make_shared<mir_instruction>(operation);
+	if (operation == mirnode_t::inst_next_generator)
+		create_result(inst, _function->parent()->type_bool);
+	else if (operation == mirnode_t::inst_generator_current)
+		create_result(inst, generator->type()->return_type);
+	inst->operands.push_back(std::move(generator));
+	return insert_instruction(std::move(inst))->result;
 }
 
 std::shared_ptr<x::mir_operand> x::mir_builder::create_dynamic_field_load(

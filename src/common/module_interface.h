@@ -12,7 +12,7 @@
 
 namespace x
 {
-	enum class module_type_kind { primitive, array, tuple, function, task, enumeration, interface_, class_, structure };
+	enum class module_type_kind { primitive, array, tuple, function, task, enumeration, interface_, class_, structure, generator };
 	struct module_type;
 	using module_type_ref = std::shared_ptr<const module_type>;
 

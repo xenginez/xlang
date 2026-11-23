@@ -209,6 +209,8 @@ namespace x
 		bool is_override = false;
 		bool is_static = false;
 		bool is_async = false;
+		hir_function *generator_body = nullptr;
+		std::shared_ptr<hir_type> yield_type;
 		bool is_operator = false;
 		bool is_constructor = false;
 		bool is_abstract = false;

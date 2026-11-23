@@ -898,6 +898,15 @@ std::shared_ptr<x::declaration> x::parser::parse_function_declaration(bool const
 		for (;;)
 		{
 			x::qualified_t qualifier;
+			if (peek().is_identifier() && peek().value() == "generator" && _current + 1 < _tokens.size() &&
+				!_tokens[_current + 1].is(operator_t::leftparent_))
+			{
+				get();
+				if (function_node->is_generator)
+					error("duplicate generator modifier");
+				function_node->is_generator = true;
+				continue;
+			}
 			if (match(x::keyword_t::virtual_)) qualifier = x::qualified_t::virtual_;
 			else if (match(x::keyword_t::override_)) qualifier = x::qualified_t::override_;
 			else if (match(x::keyword_t::static_)) qualifier = x::qualified_t::static_;

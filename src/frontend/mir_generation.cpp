@@ -57,12 +57,13 @@ namespace
 			}
 		}
 
-		void register_cleanup(const hir_statement &body)
+		template<typename Body>
+		void register_cleanup(Body body)
 		{
 			auto *origin = _builder.current_block();
 			auto *cleanup = _target.create_basic_block("cleanup");
 			_builder.set_insert_point(cleanup);
-			statement(body);
+			body();
 			if (_builder.current_block())
 				_builder.create_exception_control(mirnode_t::inst_ret_cleanup);
 			_builder.set_insert_point(origin);
@@ -97,7 +98,7 @@ namespace
 				_scope_handlers.pop_back();
 				return;
 			case hirnode_t::stmt_defer:
-				register_cleanup(*static_cast<const hir_defer_stmt &>(node).body);
+				register_cleanup([&] { statement(*static_cast<const hir_defer_stmt &>(node).body); });
 				return;
 			case hirnode_t::stmt_try:
 				lower_try(static_cast<const hir_try_stmt &>(node));
@@ -173,7 +174,7 @@ namespace
 				expression(*static_cast<const hir_expr_stmt &>(node).expression);
 				return;
 			case hirnode_t::stmt_yield:
-				_builder.create_yield();
+				lower_yield(static_cast<const hir_yield_stmt &>(node));
 				return;
 			default:
 				throw std::logic_error("unsupported HIR statement in MIR generation");
@@ -186,7 +187,7 @@ namespace
 			if (node.finally_block)
 			{
 				_scope_handlers.emplace_back();
-				register_cleanup(*node.finally_block->body);
+				register_cleanup([&] { statement(*node.finally_block->body); });
 			}
 			if (node.catch_blocks.empty())
 				statement(*node.try_block);
@@ -334,6 +335,11 @@ namespace
 				lower_range_loop(node);
 				return;
 			}
+			if (node.iterable->result_type->kind == type_kind_t::generator_)
+			{
+				lower_generator_loop(node);
+				return;
+			}
 			auto array = expression(*node.iterable);
 			const auto int_type = _target.parent()->type_int32;
 			auto counter = _target.create_local("", int_type);
@@ -365,6 +371,59 @@ namespace
 					auto next = _builder.create_add(current, _builder.create_const_int(1, int_type))->result;
 					_builder.create_store(counter, next);
 				});
+		}
+
+		void lower_generator_loop(const hir_foreach_stmt &node)
+		{
+			const auto generator = expression(*node.iterable);
+			const auto item = local_slot(*node.value_variable, generator->type()->return_type);
+			const auto int_type = _target.parent()->type_int32;
+			operand index;
+			operand counter;
+			if (node.index_variable)
+			{
+				index = local_slot(*node.index_variable, int_type);
+				counter = _target.create_local("", int_type);
+				_builder.create_store(counter, _builder.create_const_int(0, int_type));
+			}
+			_scope_handlers.emplace_back();
+			register_cleanup([&] { _builder.create_generator_operation(mirnode_t::inst_close_generator, generator); });
+			counted_loop(
+				node.label,
+				[&] { return _builder.create_generator_operation(mirnode_t::inst_next_generator, generator); },
+				[&] {
+					_builder.create_store(item, _builder.create_generator_operation(mirnode_t::inst_generator_current, generator));
+					if (index)
+						_builder.create_store(index, _builder.create_load(counter)->result);
+					statement(*node.body);
+				},
+				[&](mir_basic_block *) {
+					if (counter)
+					{
+						const auto current = _builder.create_load(counter)->result;
+						_builder.create_store(counter, _builder.create_add(current, _builder.create_const_int(1, int_type))->result);
+					}
+				});
+			if (_builder.current_block())
+				leave_scopes(_scope_handlers.size() - 1);
+			_scope_handlers.pop_back();
+		}
+
+		void lower_yield(const hir_yield_stmt &node)
+		{
+			if (!node.value)
+			{
+				_builder.create_yield();
+				return;
+			}
+			auto value = expression(*node.value);
+			auto *origin = _builder.current_block();
+			auto *close = _target.create_basic_block("generator.close");
+			_builder.set_insert_point(close);
+			leave_scopes(0);
+			_builder.create_ret();
+			_builder.set_insert_point(origin);
+			_builder.create_yield(std::move(value), close);
 		}
 
 		void lower_range_loop(const hir_foreach_stmt &node)
@@ -853,7 +912,7 @@ namespace
 				if (receiver)
 					arguments.insert(arguments.begin(), receiver);
 				if (call.resolved_function && call.resolved_function->is_async)
-					return _builder.create_spawn(_functions.at(call.resolved_function),
+					return _builder.create_coroutine(mirnode_t::inst_spawn_task, _functions.at(call.resolved_function),
 						_target.parent()->find_type(call.result_type->fullname), arguments);
 				if (call.resolved_function)
 					return _builder.create_call(_functions.at(call.resolved_function), arguments)->result;
@@ -947,7 +1006,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	}
 	for (const auto &[name, type] : hir.types)
 		if (type->kind == type_kind_t::array_ || type->kind == type_kind_t::tuple_ ||
-			type->kind == type_kind_t::function_ || type->kind == type_kind_t::task_)
+			type->kind == type_kind_t::function_ || type->kind == type_kind_t::task_ || type->kind == type_kind_t::generator_)
 			result->add_type(std::make_shared<mir_type>(name, type->kind));
 	for (const auto &[name, type] : hir.types)
 		if (type->kind == type_kind_t::array_)
@@ -969,7 +1028,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 			for (const auto &parameter : type->param_types)
 				signature->param_types.push_back(result->find_type(parameter->fullname));
 		}
-		else if (type->kind == type_kind_t::task_)
+		else if (type->kind == type_kind_t::task_ || type->kind == type_kind_t::generator_)
 			result->find_type(name)->return_type = result->find_type(type->return_type->fullname);
 	for (const auto &object : hir.classes)
 	{
@@ -1068,8 +1127,20 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		result->globals.push_back(std::move(slot));
 	}
 	for (const auto &source : hir.functions)
-		if (!source->is_abstract && !source->is_external && !source->is_imported_member && source->imported_module.empty())
-			function_lowering(*source, *functions.at(source.get()), functions, globals);
+	{
+		auto &target = *functions.at(source.get());
+		if (source->generator_body)
+		{
+			mir_builder builder(&target);
+			builder.set_insert_point(target.create_basic_block("entry"));
+			const std::vector<operand> arguments(target.parameters.begin(), target.parameters.end());
+			auto generator = builder.create_coroutine(mirnode_t::inst_new_generator, functions.at(source->generator_body),
+				target.return_type, arguments);
+			builder.create_ret(std::move(generator));
+		}
+		else if (!source->is_abstract && !source->is_external && !source->is_imported_member && source->imported_module.empty())
+			function_lowering(*source, target, functions, globals);
+	}
 	if (hir.entry)
 		result->entry = functions.at(hir.entry);
 	if (hir.initializer)

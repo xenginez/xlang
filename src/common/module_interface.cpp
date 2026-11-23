@@ -105,6 +105,8 @@ x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, st
 	}
 	else if (const auto *task = std::get_if<types::task_type>(&info))
 		entry.type = read_children(module_type_kind::task, {}, depth, task->result);
+	else if (const auto *generator = std::get_if<types::generator_type>(&info))
+		entry.type = read_children(module_type_kind::generator, std::span(&generator->element, 1), depth);
 	else if (const auto *record = std::get_if<types::struct_type>(&info))
 	{
 		const auto &name = _module._string.strings.at(record->name);

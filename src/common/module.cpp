@@ -178,6 +178,10 @@ namespace
 		{
 			return x::module::write_u32(bytes, type.result);
 		}
+		int operator()(const x::module::type_section::generator_type &type)
+		{
+			return x::module::write_u32(bytes, type.element);
+		}
 		int operator()(const x::module::type_section::struct_type &type)
 		{
 			if (type.fields.size() != type.element_types.size())
@@ -324,6 +328,10 @@ namespace
 		int operator()(x::module::type_section::task_type &type)
 		{
 			return x::module::read_u32(bytes, offset, type.result);
+		}
+		int operator()(x::module::type_section::generator_type &type)
+		{
+			return x::module::read_u32(bytes, offset, type.element);
 		}
 		int operator()(x::module::type_section::struct_type &type)
 		{
@@ -597,6 +605,9 @@ try
 						break;
 					case type_section::type_t::struct_:
 						entry.info = type_section::struct_type{};
+						break;
+					case type_section::type_t::generator_:
+						entry.info = type_section::generator_type{};
 						break;
 					}
 					offset += std::visit(type_entry_reader(decompressed, offset), entry.info);

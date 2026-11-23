@@ -36,6 +36,7 @@ namespace x
 				namespace_,
 				task_,
 				struct_,
+				generator_,
 			};
 			struct base_type
 			{
@@ -87,6 +88,10 @@ namespace x
 			{
 				std::uint32_t result;
 			};
+			struct generator_type
+			{
+				std::uint32_t element;
+			};
 			struct struct_type
 			{
 				struct field
@@ -117,7 +122,8 @@ namespace x
 					interface_type,
 					namespace_type,
 					task_type,
-					struct_type>
+					struct_type,
+					generator_type>
 					info;
 			};
 

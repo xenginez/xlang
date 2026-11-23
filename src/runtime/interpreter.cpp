@@ -40,6 +40,11 @@ namespace
 	using tuple_ref = tuple_storage *;
 	using closure_ref = closure_storage *;
 	using task_ref = task_storage *;
+	struct generator_ref
+	{
+		task_ref context;
+		bool operator==(const generator_ref &) const = default;
+	};
 	struct string_storage : gc_node
 	{
 		std::string text;
@@ -79,7 +84,7 @@ namespace
 		bool operator==(const floating_value &) const = default;
 	};
 	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value,
-		object_ref, tuple_ref, closure_ref, wide_integer, floating_value, task_ref>;
+		object_ref, tuple_ref, closure_ref, wide_integer, floating_value, task_ref, generator_ref>;
 
 	void trace_values(std::span<const value> values, const gc_visitor &visit);
 
@@ -122,12 +127,13 @@ namespace
 		std::optional<std::uint32_t> tuple_index;
 		std::optional<std::uint32_t> function_index;
 		std::optional<std::uint32_t> task_index;
+		std::optional<std::uint32_t> generator_index;
 		bool operator==(const value_type &) const = default;
 
 		bool is_dynamic() const
 		{
 			return base == basetype_t::object_ && !array_index && !object_index &&
-				!tuple_index && !function_index && !task_index;
+				!tuple_index && !function_index && !task_index && !generator_index;
 		}
 	};
 
@@ -256,6 +262,15 @@ namespace
 
 	enum class task_status { pending, finished, failed };
 
+	struct generator_state
+	{
+		std::size_t &slots;
+		task_ref caller = nullptr;
+		std::optional<int> close_pc;
+		std::optional<value> current;
+		bool closing = false;
+	};
+
 	struct task_storage : gc_node
 	{
 		std::uint32_t type_index;
@@ -267,8 +282,16 @@ namespace
 		std::optional<value> result;
 		task_ref awaiting = nullptr;
 		std::vector<task_ref> waiters;
+		std::optional<generator_state> generator;
 
 		task_storage(std::uint32_t type, std::size_t &used) : gc_node(used, 1), type_index(type) {}
+
+		~task_storage() override
+		{
+			if (generator)
+				for (const auto &frame : frames)
+					generator->slots -= frame.locals.size() + frame.arguments.size();
+		}
 
 		void trace(const gc_visitor &visit) const override
 		{
@@ -286,6 +309,12 @@ namespace
 			visit(awaiting);
 			for (auto *waiter : waiters)
 				visit(waiter);
+			if (generator)
+			{
+				visit(generator->caller);
+				if (generator->current)
+					visit(heap_reference(*generator->current));
+			}
 		}
 	};
 
@@ -297,6 +326,8 @@ namespace
 				return item;
 			else if constexpr (std::is_same_v<type, string_value>)
 				return item.storage;
+			else if constexpr (std::is_same_v<type, generator_ref>)
+				return item.context;
 			else
 				return nullptr;
 		}, input);
@@ -348,6 +379,8 @@ namespace
 			return {.base = basetype_t::object_, .function_index = index};
 		if (std::holds_alternative<module::type_section::task_type>(entry.info))
 			return {.base = basetype_t::object_, .task_index = index};
+		if (std::holds_alternative<module::type_section::generator_type>(entry.info))
+			return {.base = basetype_t::object_, .generator_index = index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
 			if (array->dimensions != 1)
@@ -378,6 +411,14 @@ namespace
 	{
 		const auto result = task_layout(mod, index).result;
 		return result == no_module_index ? value_type{} : read_type(mod, result);
+	}
+
+	std::uint32_t generator_element(const module &mod, std::uint32_t index)
+	{
+		const auto *type = std::get_if<module::type_section::generator_type>(&mod._type.entries.at(index).info);
+		if (!type || read_type(mod, type->element).base == basetype_t::void_)
+			invalid("invalid generator type");
+		return type->element;
 	}
 
 	const module::type_section::class_type &class_type(const module &mod, std::uint32_t index)
@@ -501,6 +542,11 @@ namespace
 					invalid("invalid task function");
 				task_result(mod, extra);
 				break;
+			case opcode::new_generator_:
+				if (arg >= mod._function.entries.size())
+					invalid("invalid generator function");
+				generator_element(mod, extra);
+				break;
 			case opcode::sleep_task_:
 				if (task_result(mod, arg).base != basetype_t::void_)
 					invalid("timer requires a void task type");
@@ -594,7 +640,7 @@ namespace
 					invalid("invalid field index");
 				break;
 			case opcode::jmp_: case opcode::jz_:
-			case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_:
+			case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::yield_generator_:
 				jumps.push_back(arg);
 				break;
 			case opcode::exception_matches_:
@@ -656,6 +702,8 @@ namespace
 			return {.base = basetype_t::object_, .function_index = (*closure)->type_index};
 		if (const auto *task = std::get_if<task_ref>(&input))
 			return {.base = basetype_t::object_, .task_index = (*task)->type_index};
+		if (const auto *generator = std::get_if<generator_ref>(&input))
+			return {.base = basetype_t::object_, .generator_index = generator->context->type_index};
 		invalid("unexpected uninitialized value");
 	}
 
@@ -712,7 +760,7 @@ namespace
 	{
 		if (type.object_index || type.is_dynamic())
 			return static_cast<object_ref>(nullptr);
-		if (type.array_index || type.enum_index || type.tuple_index || type.function_index || type.task_index)
+		if (type.array_index || type.enum_index || type.tuple_index || type.function_index || type.task_index || type.generator_index)
 			return std::monostate{};
 		switch (type.base)
 		{
@@ -782,6 +830,8 @@ namespace
 					std::holds_alternative<module::type_section::struct_type>(entry.info) ||
 					std::holds_alternative<module::type_section::array_type>(entry.info))
 					validate_aggregate(index, aggregate_depths, 0);
+				if (std::holds_alternative<module::type_section::generator_type>(entry.info))
+					generator_element(mod, index);
 				if (const auto *contract = std::get_if<module::type_section::interface_type>(&entry.info))
 				{
 					if (contract->name >= mod._string.strings.size() ||
@@ -1038,13 +1088,28 @@ namespace
 				}
 				case opcode::newtuple_: allocate_tuple(arg); break;
 				case opcode::newclosure_: allocate_closure(arg, extra); break;
-				case opcode::spawn_task_: spawn_task(arg, extra); break;
+				case opcode::spawn_task_: case opcode::new_generator_:
+					create_coroutine(arg, extra, op == opcode::new_generator_);
+					break;
+				case opcode::next_generator_: resume_generator(false); break;
+				case opcode::close_generator_: resume_generator(true); break;
+				case opcode::generator_current_:
+				{
+					const auto &state = *pop_as<generator_ref>().context->generator;
+					if (!state.current)
+						invalid("generator has no current value");
+					push(*state.current);
+					break;
+				}
+				case opcode::yield_generator_: yield_generator(static_cast<int>(arg)); break;
 				case opcode::sleep_task_: sleep_task(arg); break;
 				case opcode::read_text_task_: case opcode::write_text_task_:
 					submit_file_task(arg, op == opcode::write_text_task_);
 					break;
 				case opcode::await_task_: await_task(); break;
 				case opcode::yield_task_:
+					if (_active->generator)
+						invalid("a generator cannot suspend as a task");
 					_ready_tasks.push_back(_active);
 					_active = nullptr;
 					break;
@@ -1210,6 +1275,11 @@ namespace
 					trace_values(_globals, visit);
 					trace_values(extra_roots, visit);
 					visit(_root);
+					for (auto *producer = _active; producer && producer->generator; producer = producer->generator->caller)
+					{
+						visit(producer);
+						producer->trace(visit);
+					}
 					for (auto *task : _pending_tasks)
 					{
 						visit(task);
@@ -1378,6 +1448,13 @@ namespace
 					append("void");
 				else
 					append_type_name(text, read_type(_module, result), depth + 1);
+				append(">");
+			}
+			else if (type.generator_index)
+			{
+				const auto element = generator_element(_module, *type.generator_index);
+				append("generator<");
+				append_type_name(text, read_type(_module, element), depth + 1);
 				append(">");
 			}
 			else if (const auto *integer = integer_format_of(type.base))
@@ -1668,6 +1745,20 @@ namespace
 
 		void complete_task(std::optional<value> result, task_status status)
 		{
+			if (_active->generator)
+			{
+				auto &state = *_active->generator;
+				_active->status = task_status::finished;
+				state.current.reset();
+				const bool closing = state.closing;
+				_active = std::exchange(state.caller, nullptr);
+				--_generator_depth;
+				if (status == task_status::failed)
+					throw_exception(std::move(*result));
+				else if (!closing)
+					push(false);
+				return;
+			}
 			finish_task(std::exchange(_active, nullptr), std::move(result), status);
 		}
 
@@ -1755,6 +1846,8 @@ namespace
 
 		void await_task()
 		{
+			if (_active->generator)
+				invalid("a generator cannot await a task");
 			auto *task = pop_as<task_ref>();
 			if (task == _active)
 				invalid("task cannot await itself");
@@ -1772,18 +1865,25 @@ namespace
 			}
 		}
 
-		void spawn_task(std::uint32_t function_index, std::uint32_t type_index)
+		void create_coroutine(std::uint32_t function_index, std::uint32_t type_index, bool generator)
 		{
 			const auto &target = _functions[function_index];
 			if (target.foreign)
 				invalid("cannot spawn a native function directly");
-			if (target.result != task_result(_module, type_index))
+			if (generator)
+			{
+				if (target.result != value_type{})
+					invalid("generator body must have a void result");
+			}
+			else if (target.result != task_result(_module, type_index))
 				invalid("task type does not match function result");
 			const auto count = target.parameters.size();
 			const auto slots = count + target.local_count;
 			if (count > _active->stack.size() - _active->frames.back().stack_base)
 				invalid("not enough task arguments on the operand stack");
-			if (slots > max_values - _slot_count)
+			if (generator)
+				prepare_allocation(slots, _slot_count, max_values, "generator frame limit exceeded");
+			else if (slots > max_values - _slot_count)
 				invalid("call stack limit exceeded");
 			const auto base = _active->stack.size() - count;
 			for (std::size_t i = 0; i < count; ++i)
@@ -1796,9 +1896,64 @@ namespace
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
 			_slot_count += slots;
 			_active->stack.resize(base);
+			if (generator)
+			{
+				task->generator.emplace(generator_state{_slot_count});
+				push(generator_ref{task});
+				return;
+			}
 			_pending_tasks.insert(task);
 			_ready_tasks.push_back(task);
 			push(task);
+		}
+
+		void resume_generator(bool closing)
+		{
+			auto *producer = pop_as<generator_ref>().context;
+			auto &state = *producer->generator;
+			if (producer->status == task_status::finished)
+			{
+				if (!closing)
+					push(false);
+				return;
+			}
+			if (state.caller)
+				invalid("generator is already running");
+			if (closing && !state.close_pc)
+			{
+				for (const auto &frame : producer->frames)
+					_slot_count -= frame.locals.size() + frame.arguments.size();
+				producer->frames.clear();
+				producer->status = task_status::finished;
+				return;
+			}
+			if (_generator_depth >= max_inheritance_depth)
+				invalid("generator nesting limit exceeded");
+			++_generator_depth;
+			state.caller = _active;
+			state.closing = closing;
+			if (closing)
+				producer->frames.back().pc = *state.close_pc;
+			state.close_pc.reset();
+			state.current.reset();
+			_active = producer;
+		}
+
+		void yield_generator(int close_pc)
+		{
+			if (!_active->generator || _active->generator->closing || _active->frames.size() != 1)
+				invalid("generator cannot yield here");
+			auto &state = *_active->generator;
+			auto current = pop();
+			expect_type(_module, current, read_type(_module, generator_element(_module, _active->type_index)));
+			state.current = std::move(current);
+			state.close_pc = close_pc;
+			auto *caller = std::exchange(state.caller, nullptr);
+			// A suspended generator keeps its frame when it is no longer an active GC root.
+			_active->trace([&](gc_node *child) { _heap.write_barrier(*_active, child); });
+			_active = caller;
+			--_generator_depth;
+			push(true);
 		}
 
 		void allocate_array(std::uint32_t index)
@@ -2273,6 +2428,8 @@ namespace
 		std::size_t _tuple_slots = 0;
 		std::size_t _closure_slots = 0;
 		std::size_t _task_slots = 0;
+		std::size_t _slot_count = 0;
+		std::size_t _generator_depth = 0;
 		gc_heap _heap;
 		std::size_t _allocation_debt = 0;
 		std::size_t _collection_threshold = 1024;
@@ -2286,7 +2443,6 @@ namespace
 		std::multimap<std::chrono::steady_clock::time_point, task_ref> _timers;
 		std::unique_ptr<async_file_io> _file_io;
 		std::map<std::uint64_t, task_ref> _file_tasks;
-		std::size_t _slot_count = 0;
 	};
 }
 

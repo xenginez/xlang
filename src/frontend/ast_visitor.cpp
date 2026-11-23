@@ -1063,6 +1063,7 @@ void x::copy_visitor::visit(function_declaration &node)
 	_node->name = node.name;
 	_node->access_modifier = node.access_modifier;
 	_node->is_constructor = node.is_constructor;
+	_node->is_generator = node.is_generator;
 	_node->qualifiers = node.qualifiers;
 	if (node.return_type)
 	{

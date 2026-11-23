@@ -95,6 +95,8 @@ output = "build/hello.xmod"
 
 `foreach (n : start..end)` 递增遍历整数半开区间，`start..=end` 包含结束值。端点在进入循环时从左到右各求值一次，起点大于终点时循环为空。端点使用相同的整数类型，迭代变量继承该类型。可用 `foreach (n, index : start..end)` 获取从零开始的索引。
 
+`func generator numbers(n: int32) -> int32 { yield n; yield n + 1; }` 声明同步生成器。调用返回 `generator<int32>`，函数体在 `foreach` 请求下一个值时运行，每次 `yield value;` 后暂停。循环提前退出会关闭生成器并执行已注册的 `defer` 和 `finally`。生成器抛出的异常传给迭代者，结束后的生成器再次遍历为空。用 `public func generator` 可从编译后的库导出。
+
 `do { ... } while (condition);` 在第一次检查条件之前执行循环体。`continue` 跳到条件检查，`break` 直接退出循环。
 
 `defer { ... }` 在当前作用域退出时执行。作用域内已到达的多个 `defer` 按逆序执行，包括通过 `return`、`break` 或 `continue` 退出的情况。返回值在执行清理前求值，清理代码读取局部变量当时的值。

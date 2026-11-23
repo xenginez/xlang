@@ -531,3 +531,20 @@ expect_command(42 "" "^$" "${X}" run structs/type_only.xmod)
 file(WRITE "${work}/structs/model.x" "public struct Counter { const limit: int32; count: int32; }")
 expect_command(0 "" "^$" "${XC}" --library structs/model.x)
 expect_command(1 "" "no compatible struct export for 'Counter'" "${X}" run structs/type_only.xmod)
+
+file(MAKE_DIRECTORY "${work}/generators")
+file(WRITE "${work}/generators/lib.x" [=[
+public func generator numbers(n: int32) -> int32 { yield n; yield n + 2; }
+]=])
+file(WRITE "${work}/generators/app.x" [=[
+import "./lib.xmod", type=module as lib;
+func main() -> int32 {
+	var values: generator<int32> = lib.numbers(20);
+	var total = 0;
+	foreach (n : values) { total += n; }
+	return total;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" --library generators/lib.x)
+expect_command(0 "" "^$" "${XC}" generators/app.x)
+expect_command(42 "" "^$" "${X}" run generators/app.xmod)

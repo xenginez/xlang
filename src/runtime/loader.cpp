@@ -120,6 +120,8 @@ namespace
 				remap(type.function_indices, indices.functions);
 			else if constexpr (std::is_same_v<T, types::task_type>)
 				type.result = indices.types.optional(type.result);
+			else if constexpr (std::is_same_v<T, types::generator_type>)
+				type.element = indices.types(type.element);
 		}, entry.info);
 	}
 
@@ -150,7 +152,7 @@ namespace
 			case opcode::ldfield_: case opcode::stfield_:
 				replace_word(code, position, indices.members(inst.operand));
 				break;
-			case opcode::spawn_task_: case opcode::newclosure_:
+			case opcode::spawn_task_: case opcode::newclosure_: case opcode::new_generator_:
 				replace_word(code, position + sizeof(inst.operand), indices.types(inst.extra));
 				[[fallthrough]];
 			case opcode::call_: case opcode::callvirt_: case opcode::callinterface_:

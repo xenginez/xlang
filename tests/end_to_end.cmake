@@ -1322,6 +1322,100 @@ func main() -> int32 {
 expect_command(0 "" "^$" "${XC}" escape_analysis.x)
 expect_command(42 "" "^$" "${X}" run escape_analysis.xmod)
 
+file(WRITE "${work}/generators.x" [=[
+var events = 0;
+func generator sequence(first: int32) -> int32 {
+	events = events * 10 + 1;
+	defer { events = events * 10 + 4; }
+	try {
+		foreach (n : first..first + 3) { yield n; }
+	} finally { events = events * 10 + 3; }
+}
+func main() -> int32 {
+	var generated: generator<int32> = sequence(20);
+	if (events != 0 || typeof(generated) != "generator<int32>") { return 0; }
+	var total = 0;
+	outer: while (true) {
+		foreach (n, index : generated) {
+			total += n + index;
+			if (index == 1) { break outer; }
+		}
+	}
+	foreach (n : generated) { return 1; }
+	if (events != 134) { return 0; }
+	return total;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" generators.x)
+expect_command(42 "" "^$" "${X}" run generators.xmod)
+
+file(WRITE "${work}/generator_exceptions.x" [=[
+var cleaned = false;
+func generator failing() -> int32 {
+	defer { cleaned = true; }
+	yield 40;
+	throw "failure";
+}
+func generator relay() -> int32 {
+	foreach (n : failing()) { yield n; }
+}
+func main() -> int32 {
+	var total = 0;
+	try {
+		foreach (n : relay()) { total += n; }
+	} catch (error: string) {
+		if (error == "failure" && cleaned) { return total + 2; }
+	}
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" generator_exceptions.x)
+expect_command(42 "" "^$" "${X}" run generator_exceptions.xmod)
+
+file(WRITE "${work}/generator_gc.x" [=[
+func generator words() -> string {
+	foreach (n : 0..2000) {
+		var text = $"word-{n}";
+		yield text;
+		if (text != $"word-{n}") { throw "lost suspended local"; }
+	}
+}
+func main() -> int32 {
+	var seen = 0;
+	foreach (value, index : words()) {
+		if (value != $"word-{index}") { return 0; }
+		seen++;
+	}
+	if (seen == 2000) { return 42; }
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" generator_gc.x)
+expect_command(42 "" "^$" "${X}" run generator_gc.xmod)
+
+file(WRITE "${work}/generator_templates.x" [=[
+template<T> func generator empty() -> T { return; }
+template<T> func generator single(value: T) -> T { yield value; }
+template<T> func count(values: generator<T>) -> int32 {
+	var result = 0;
+	foreach (item : values) { result++; }
+	return result;
+}
+func main() -> int32 {
+	var none: generator<int32> = empty();
+	return 41 + count(none) + count(single("one"));
+}
+]=])
+expect_command(0 "" "^$" "${XC}" generator_templates.x)
+expect_command(42 "" "^$" "${X}" run generator_templates.xmod)
+
+file(WRITE "${work}/generator_wrong_type.x" "func generator bad() -> int32 { yield true; } func main() {}")
+expect_command(1 "" "expected int32, got bool" "${XC}" generator_wrong_type.x)
+file(WRITE "${work}/generator_cleanup_yield.x" "func generator bad() -> int32 { defer { yield 1; } } func main() {}")
+expect_command(1 "" "generator yield requires a value and must be outside a cleanup" "${XC}" generator_cleanup_yield.x)
+file(WRITE "${work}/generator_await.x" "func async work() {} func generator bad() -> int32 { await work(); } func main() {}")
+expect_command(1 "" "a generator cannot await a task" "${XC}" generator_await.x)
+
 file(WRITE "${work}/dependencies/global_state.x" [=[
 import "std.io" as io;
 namespace state {

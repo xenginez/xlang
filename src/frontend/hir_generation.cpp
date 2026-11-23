@@ -281,6 +281,12 @@ namespace
 						fail(node, "task expects one result type");
 					return task_type_for(type(*applied->type_arguments.front(), true));
 				}
+				if (template_name == "generator")
+				{
+					if (applied->type_arguments.size() != 1)
+						fail(node, "generator expects one element type");
+					return generator_type_for(type(*applied->type_arguments.front(), false));
+				}
 				return specialize_type(node, template_name, applied->type_arguments);
 			}
 			if (const auto *function = dynamic_cast<const function_type *>(&node))
@@ -348,6 +354,18 @@ namespace
 			task->return_type = result;
 			_module->add_type(task);
 			return task;
+		}
+
+		std::shared_ptr<hir_type> generator_type_for(const std::shared_ptr<hir_type> &element)
+		{
+			const auto identity = std::format("generator<{}>", element->fullname);
+			if (auto existing = _module->find_type(identity))
+				return existing;
+			auto result = std::make_shared<hir_type>(std::format("generator<{}>", element->name), type_kind_t::generator_);
+			result->fullname = identity;
+			result->return_type = element;
+			_module->add_type(result);
+			return result;
 		}
 
 		std::shared_ptr<hir_type> function_type_for(const std::shared_ptr<hir_type> &result,
@@ -846,6 +864,9 @@ namespace
 			case module_type_kind::task:
 				result = task_type_for(imported_type(source, shape->children.front()));
 				break;
+			case module_type_kind::generator:
+				result = generator_type_for(imported_type(source, shape->children.front()));
+				break;
 			case module_type_kind::enumeration:
 				result = declare_imported_enum(source, *shape->enumeration);
 				break;
@@ -1133,6 +1154,8 @@ namespace
 			const auto *object = dynamic_cast<hir_class_decl *>(owner);
 			const bool abstract_method = source.qualifiers & qualified_t::abstract_;
 			const bool is_foreign = source.attributes.size() == 1 && source.attributes.front()->name == "extern";
+			if (source.is_generator && (owner || is_foreign || source.qualifiers != qualified_t::none_))
+				fail(source, "generator functions must be module functions without modifiers");
 			if (contract && (source.body || source.is_constructor || source.qualifiers != qualified_t::none_
 				|| source.access_modifier != access_modifier_t::public_))
 				fail(source, "interface members must be public method signatures");
@@ -1205,7 +1228,23 @@ namespace
 				qualified += function->parameters[i]->type->fullname;
 			}
 			function->set_fullname(qualified + ")");
-			if (!function->is_abstract && !is_foreign)
+			if (source.is_generator)
+			{
+				if (function->return_type->is_void())
+					fail(source, "generator function requires a non-void element type");
+				auto body = std::make_shared<hir_function>(source.name + "<generator>");
+				body->source_path = function->source_path;
+				body->set_location(source.line(), source.column());
+				body->set_fullname(function->fullname() + "<generator>");
+				body->parameters = function->parameters;
+				body->yield_type = function->return_type;
+				body->return_type = _module->type_void;
+				function->return_type = generator_type_for(body->yield_type);
+				function->generator_body = body.get();
+				_definitions.push_back({&source, body.get(), _source_index, scope, nullptr, _type_bindings});
+				_module->add_function(std::move(body));
+			}
+			else if (!function->is_abstract && !is_foreign)
 				_definitions.push_back({&source, function.get(), _source_index, scope, class_source, _type_bindings});
 			_module->add_function(function);
 			return function;
@@ -1315,7 +1354,8 @@ namespace
 
 		std::size_t aggregate_depth(const ast_node &source, const hir_type &input, std::size_t level)
 		{
-			const bool signature = input.kind == type_kind_t::function_ || input.kind == type_kind_t::task_;
+			const bool signature = input.kind == type_kind_t::function_ || input.kind == type_kind_t::task_ ||
+				input.kind == type_kind_t::generator_;
 			if (!signature && input.kind != type_kind_t::array_ && input.kind != type_kind_t::tuple_ &&
 				input.kind != type_kind_t::struct_)
 				return 0;
@@ -2187,9 +2227,20 @@ namespace
 			case astnode_t::tuple_statement:
 				return lower_tuple_assignment(static_cast<const tuple_statement &>(source));
 			case astnode_t::yield_statement:
-				if (static_cast<const yield_statement &>(source).expression)
+			{
+				const auto &input = static_cast<const yield_statement &>(source);
+				auto node = at<hir_yield_stmt>(source);
+				if (_function->yield_type)
+				{
+					if (!input.expression || _in_finally || _in_defer)
+						fail(source, "generator yield requires a value and must be outside a cleanup");
+					node->value = expression(*input.expression, _function->yield_type);
+					require_type(source, node->value->result_type, _function->yield_type);
+				}
+				else if (input.expression)
 					fail(source, "task yield uses 'yield;' without a value");
-				return at<hir_yield_stmt>(source);
+				return node;
+			}
 			case astnode_t::defer_statement:
 			{
 				const auto &input = static_cast<const defer_statement &>(source);
@@ -2370,9 +2421,13 @@ namespace
 			else
 			{
 				node->iterable = expression(*input.collection);
-				if (node->iterable->result_type->kind != type_kind_t::array_)
-					fail(*input.collection, "foreach requires an array or integer range");
-				element = node->iterable->result_type->element_type;
+				const auto &collection = node->iterable->result_type;
+				if (collection->kind == type_kind_t::array_)
+					element = collection->element_type;
+				else if (collection->kind == type_kind_t::generator_)
+					element = collection->return_type;
+				else
+					fail(*input.collection, "foreach requires an array, integer range or generator");
 			}
 			if (!input.index.empty() && input.index == input.iterator)
 				fail(input, "foreach value and index require different names");
@@ -2900,7 +2955,9 @@ namespace
 			std::string name;
 			if (const auto *applied = template_application(pattern, name))
 			{
-				if (name == "task" && actual->kind == type_kind_t::task_ && applied->type_arguments.size() == 1)
+				const bool coroutine = (name == "task" && actual->kind == type_kind_t::task_) ||
+					(name == "generator" && actual->kind == type_kind_t::generator_);
+				if (coroutine && applied->type_arguments.size() == 1)
 				{
 					infer_type_arguments(*applied->type_arguments.front(), actual->return_type, bindings, conflict);
 					return;
@@ -2927,8 +2984,12 @@ namespace
 			const std::shared_ptr<hir_type> &expected)
 		{
 			const auto &source = *generic.source->function;
-			const auto expected_result = source.qualifiers & qualified_t::async_
-				? (expected && expected->kind == type_kind_t::task_ ? expected->return_type : nullptr) : expected;
+			auto expected_result = expected;
+			if (source.is_generator || (source.qualifiers & qualified_t::async_))
+			{
+				const auto kind = source.is_generator ? type_kind_t::generator_ : type_kind_t::task_;
+				expected_result = expected && expected->kind == kind ? expected->return_type : nullptr;
+			}
 			check_argument_count(input, name, input.arguments.size(), source.parameters.size());
 			type_bindings types;
 			for (const auto &name : generic.parameters)
@@ -3531,6 +3592,8 @@ namespace
 
 		std::shared_ptr<hir_expression> lower_unary(const unary_expression &input, const std::shared_ptr<hir_type> &expected)
 		{
+			if (input.op == operator_t::await_ && _function && _function->yield_type)
+				fail(input, "a generator cannot await a task");
 			if (input.op == operator_t::sub_ || input.op == operator_t::add_)
 				if (const auto magnitude = integer_magnitude(*input.operand))
 					return integer(input, *magnitude, input.op == operator_t::sub_, expected);

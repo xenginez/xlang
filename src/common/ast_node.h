@@ -310,6 +310,7 @@ namespace x
 		function_declaration(size_t line, size_t column) : declaration(x::astnode_t::function_declaration, line, column) {}
 		std::string name;
 		bool is_constructor = false;
+		bool is_generator = false;
 		qualified_t qualifiers = qualified_t::none_;
 		std::shared_ptr<x::type_node> return_type;
 		std::vector<std::shared_ptr<x::parameter_node>> parameters;

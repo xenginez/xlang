@@ -498,6 +498,11 @@ namespace x
 		read_text_task_,
 		write_text_task_,
 		stringify_,
+		new_generator_,
+		next_generator_,
+		generator_current_,
+		close_generator_,
+		yield_generator_,
 	};
 
 	enum class cast_mode
@@ -558,6 +563,7 @@ namespace x
 		specialization_,
 		task_,
 		struct_,
+		generator_,
 	};
 
 	enum class symbol_kind_t
@@ -705,6 +711,11 @@ namespace x
 		inst_spawn_task,
 		inst_await_task,
 		inst_yield_task,
+		inst_new_generator,
+		inst_next_generator,
+		inst_generator_current,
+		inst_close_generator,
+		inst_yield_generator,
 
 		inst_newarr,
 		inst_ldelem,

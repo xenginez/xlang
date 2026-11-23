@@ -326,6 +326,8 @@ namespace
 			else if (type.kind == type_kind_t::task_)
 				item = {types::type_t::task_, types::task_type{
 					type.return_type->is_void() ? no_module_index : type_index(*type.return_type)}};
+			else if (type.kind == type_kind_t::generator_)
+				item = {types::type_t::generator_, types::generator_type{type_index(*type.return_type)}};
 			else if (type.kind == type_kind_t::enum_)
 				item = {types::type_t::enum_, types::enum_type{string_index(type.display_name), type.enum_values}};
 			else if (type.kind == type_kind_t::interface_)
@@ -757,12 +759,13 @@ namespace
 					module::write_u32(_code, _owner.type_index(*inst.result_type));
 					break;
 				}
-				case instruction::inst_spawn_task:
+				case instruction::inst_spawn_task: case instruction::inst_new_generator:
 				{
 					const auto &target = static_cast<const mir_function_operand &>(*args[0]);
 					for (std::size_t i = 1; i < args.size(); ++i)
 						load(*args[i]);
-					write(opcode::spawn_task_, _owner.call_target(target.function));
+					write(inst.opcode() == instruction::inst_spawn_task ? opcode::spawn_task_ : opcode::new_generator_,
+						_owner.call_target(target.function));
 					module::write_u32(_code, _owner.type_index(*inst.result_type));
 					break;
 				}
@@ -772,6 +775,22 @@ namespace
 					break;
 				case instruction::inst_yield_task:
 					write(opcode::yield_task_);
+					break;
+				case instruction::inst_yield_generator:
+					load(*args[0]);
+					jump(opcode::yield_generator_, *args[1]);
+					break;
+				case instruction::inst_next_generator:
+					load(*args[0]);
+					write(opcode::next_generator_);
+					break;
+				case instruction::inst_generator_current:
+					load(*args[0]);
+					write(opcode::generator_current_);
+					break;
+				case instruction::inst_close_generator:
+					load(*args[0]);
+					write(opcode::close_generator_);
 					break;
 				case instruction::inst_call_indirect:
 					for (const auto &arg : args)
