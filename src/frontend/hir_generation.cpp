@@ -243,7 +243,15 @@ namespace
 		{
 			std::string template_name;
 			if (const auto *applied = template_application(node, template_name))
+			{
+				if (template_name == "task")
+				{
+					if (applied->type_arguments.size() != 1)
+						fail(node, "task expects one result type");
+					return task_type_for(type(*applied->type_arguments.front(), true));
+				}
 				return specialize_type(node, template_name, applied->type_arguments);
+			}
 			if (const auto *function = dynamic_cast<const function_type *>(&node))
 			{
 				std::vector<std::shared_ptr<hir_type>> parameters;
@@ -297,6 +305,18 @@ namespace
 				fail(node, std::format("unknown type '{}'", name));
 			}
 			fail(node, "unsupported type");
+		}
+
+		std::shared_ptr<hir_type> task_type_for(const std::shared_ptr<hir_type> &result)
+		{
+			const auto identity = std::format("task<{}>", result->fullname);
+			if (auto existing = _module->find_type(identity))
+				return existing;
+			auto task = std::make_shared<hir_type>(std::format("task<{}>", result->name), type_kind_t::task_);
+			task->fullname = identity;
+			task->return_type = result;
+			_module->add_type(task);
+			return task;
 		}
 
 		std::shared_ptr<hir_type> function_type_for(const std::shared_ptr<hir_type> &result,
@@ -771,17 +791,26 @@ namespace
 
 			auto call = std::make_shared<hir_call_expr>();
 			call->resolved_function = main;
-			call->result_type = main->return_type;
+			call->result_type = main->is_async ? task_type_for(main->return_type) : main->return_type;
+			std::shared_ptr<hir_expression> result = call;
+			if (main->is_async)
+			{
+				auto await = std::make_shared<hir_unary_expr>();
+				await->op = operator_t::await_;
+				await->operand = std::move(call);
+				await->result_type = main->return_type;
+				result = std::move(await);
+			}
 			if (main->return_type->is_void())
 			{
 				auto invoke = std::make_shared<hir_expr_stmt>();
-				invoke->expression = std::move(call);
+				invoke->expression = std::move(result);
 				body->statements.push_back(std::move(invoke));
 			}
 			else
 			{
 				auto finish = std::make_shared<hir_return_stmt>();
-				finish->value = std::move(call);
+				finish->value = std::move(result);
 				body->statements.push_back(std::move(finish));
 			}
 			entry->body = std::move(body);
@@ -808,10 +837,11 @@ namespace
 			const bool overrides = source.qualifiers & qualified_t::override_;
 			const bool virtual_method = source.qualifiers & qualified_t::virtual_;
 			const bool static_method = source.qualifiers & qualified_t::static_;
+			const bool async_function = source.qualifiers & qualified_t::async_;
 			const auto method_modifiers = qualified_t::virtual_ | qualified_t::override_ | qualified_t::final_ |
 				qualified_t::static_ | qualified_t::abstract_;
-			if ((static_cast<std::uint32_t>(source.qualifiers) & ~static_cast<std::uint32_t>(method_modifiers))
-				|| (source.qualifiers != qualified_t::none_ && (!owner || source.is_constructor))
+			const auto allowed_modifiers = source.is_constructor ? qualified_t::none_ : (owner ? method_modifiers : qualified_t::async_);
+			if ((static_cast<std::uint32_t>(source.qualifiers) & ~static_cast<std::uint32_t>(allowed_modifiers))
 				|| (overrides && virtual_method) || ((source.qualifiers & qualified_t::final_) && !overrides))
 				fail(source, "this function modifier is not supported");
 			if (static_method && (virtual_method || overrides))
@@ -826,6 +856,7 @@ namespace
 			function->is_virtual = virtual_method || overrides || abstract_method;
 			function->is_override = overrides;
 			function->is_static = static_method;
+			function->is_async = async_function;
 			if (owner)
 			{
 				function->parent = owner;
@@ -1596,6 +1627,10 @@ namespace
 			}
 			case astnode_t::tuple_statement:
 				return lower_tuple_assignment(static_cast<const tuple_statement &>(source));
+			case astnode_t::yield_statement:
+				if (static_cast<const yield_statement &>(source).expression)
+					fail(source, "task yield uses 'yield;' without a value");
+				return at<hir_yield_stmt>(source);
 			case astnode_t::defer_statement:
 			{
 				const auto &input = static_cast<const defer_statement &>(source);
@@ -1990,10 +2025,11 @@ namespace
 			fail(source, std::format("ambiguous overload for '{}'", name));
 		}
 
-		static void set_call_target(hir_call_expr &call, resolved_overload selected)
+		void set_call_target(hir_call_expr &call, resolved_overload selected)
 		{
 			call.resolved_function = selected.function;
-			call.result_type = selected.function->return_type;
+			call.result_type = selected.function->is_async
+				? task_type_for(selected.function->return_type) : selected.function->return_type;
 			call.arguments = std::move(selected.arguments);
 		}
 
@@ -2090,6 +2126,8 @@ namespace
 			}
 			if (!selected)
 				fail(source, std::format("no overload of '{}' matches the function type", name));
+			if (selected->is_async)
+				fail(source, "use a closure to pass an async function as a value");
 			auto node = at<hir_closure_expr>(source);
 			node->target = selected;
 			node->result_type = std::move(signature);
@@ -2265,6 +2303,11 @@ namespace
 			std::string name;
 			if (const auto *applied = template_application(pattern, name))
 			{
+				if (name == "task" && actual->kind == type_kind_t::task_ && applied->type_arguments.size() == 1)
+				{
+					infer_type_arguments(*applied->type_arguments.front(), actual->return_type, bindings, conflict);
+					return;
+				}
 				const auto *generic = find_name(name, _type_templates).first;
 				const auto infer_nominal = [&](const std::shared_ptr<hir_type> &candidate) {
 					const auto specialization = _type_specializations.find(candidate.get());
@@ -2287,6 +2330,8 @@ namespace
 			const std::shared_ptr<hir_type> &expected)
 		{
 			const auto &source = *generic.source->function;
+			const auto expected_result = source.qualifiers & qualified_t::async_
+				? (expected && expected->kind == type_kind_t::task_ ? expected->return_type : nullptr) : expected;
 			check_argument_count(input, name, input.arguments.size(), source.parameters.size());
 			type_bindings types;
 			for (const auto &name : generic.parameters)
@@ -2297,13 +2342,13 @@ namespace
 				for (std::size_t i = 0; i < arguments.size(); ++i)
 					if (arguments[i])
 						infer_type_arguments(*source.parameters[i]->type, arguments[i]->result_type, types, conflict);
-				if (conflict.empty() && expected &&
+				if (conflict.empty() && expected_result &&
 					std::any_of(types.begin(), types.end(), [](const auto &entry) { return !entry.second; }))
 				{
 					auto from_result = types;
 					for (auto &[name, binding] : from_result)
 						binding.reset();
-					infer_type_arguments(*source.return_type, expected, from_result, conflict);
+					infer_type_arguments(*source.return_type, expected_result, from_result, conflict);
 					for (auto &[name, binding] : types)
 						if (!binding)
 							binding = from_result.at(name);
@@ -2728,7 +2773,16 @@ namespace
 				if (const auto magnitude = integer_magnitude(*input.operand))
 					return integer(input, *magnitude, input.op == operator_t::sub_, expected);
 			auto node = at<hir_unary_expr>(input);
-			node->operand = expression(*input.operand, expected);
+			node->operand = expression(*input.operand,
+				input.op == operator_t::await_ && expected ? task_type_for(expected) : expected);
+			if (input.op == operator_t::await_)
+			{
+				if (node->operand->result_type->kind != type_kind_t::task_)
+					fail(input, "'await' requires a task");
+				node->op = input.op;
+				node->result_type = node->operand->result_type->return_type;
+				return node;
+			}
 			const std::array arguments{std::static_pointer_cast<x::expression>(input.operand)};
 			std::array inferred{node->operand};
 			if (auto custom = lower_custom_operator(input, input.op, arguments, inferred))

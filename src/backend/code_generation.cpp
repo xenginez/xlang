@@ -90,6 +90,9 @@ namespace
 			}
 			else if (type.kind == type_kind_t::function_)
 				item = {types::type_t::function_, signature_type(type.param_types, *type.return_type)};
+			else if (type.kind == type_kind_t::task_)
+				item = {types::type_t::task_, types::task_type{
+					type.return_type->is_void() ? no_module_index : type_index(*type.return_type)}};
 			else if (type.kind == type_kind_t::enum_)
 				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
 			else if (type.kind == type_kind_t::interface_)
@@ -201,7 +204,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::st_dynamic_field_) < 256);
+				static_assert(static_cast<unsigned>(opcode::yield_task_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -511,6 +514,22 @@ namespace
 					module::write_u32(_code, _owner.type_index(*inst.result_type));
 					break;
 				}
+				case instruction::inst_spawn_task:
+				{
+					const auto &target = static_cast<const mir_function_operand &>(*args[0]);
+					for (std::size_t i = 1; i < args.size(); ++i)
+						load(*args[i]);
+					write(opcode::spawn_task_, _owner._functions.at(target.function));
+					module::write_u32(_code, _owner.type_index(*inst.result_type));
+					break;
+				}
+				case instruction::inst_await_task:
+					load(*args[0]);
+					write(opcode::await_task_);
+					break;
+				case instruction::inst_yield_task:
+					write(opcode::yield_task_);
+					break;
 				case instruction::inst_call_indirect:
 					for (const auto &arg : args)
 						load(*arg);

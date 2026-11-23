@@ -258,6 +258,7 @@ namespace x
 		rightbracket_, // right bracket ']'
 		leftbrace_,	   // left brace '{'
 		rightbrace_,   // right brace '}'
+		await_,        // prefix await
 	};
 
 	enum class platform_t
@@ -481,6 +482,9 @@ namespace x
 		dynamic_as_,
 		ld_dynamic_field_,
 		st_dynamic_field_,
+		spawn_task_,
+		await_task_,
+		yield_task_,
 	};
 
 	enum class cast_mode
@@ -538,6 +542,7 @@ namespace x
 		namespace_,
 		placeholder_,
 		specialization_,
+		task_,
 	};
 
 	enum class symbol_kind_t
@@ -680,6 +685,9 @@ namespace x
 		inst_typeof,
 		inst_ld_dynamic_field,
 		inst_st_dynamic_field,
+		inst_spawn_task,
+		inst_await_task,
+		inst_yield_task,
 
 		inst_newarr,
 		inst_ldelem,

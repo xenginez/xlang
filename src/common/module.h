@@ -34,6 +34,7 @@ namespace x
 				function_,
 				interface_,
 				namespace_,
+				task_,
 			};
 			struct base_type
 			{
@@ -81,6 +82,10 @@ namespace x
 			{
 				std::uint32_t name; // string section index
 			};
+			struct task_type
+			{
+				std::uint32_t result;
+			};
 
 			struct entry
 			{
@@ -95,7 +100,8 @@ namespace x
 					tuple_type,
 					function_type,
 					interface_type,
-					namespace_type>
+					namespace_type,
+					task_type>
 					info;
 			};
 

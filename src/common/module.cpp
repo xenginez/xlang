@@ -174,6 +174,10 @@ namespace
 		{
 			return x::module::write_u32(bytes, type.name);
 		}
+		int operator()(const x::module::type_section::task_type &type)
+		{
+			return x::module::write_u32(bytes, type.result);
+		}
 		int operator()(std::monostate)
 		{
 			throw invalid_module{};
@@ -299,6 +303,10 @@ namespace
 		int operator()(x::module::type_section::namespace_type &type)
 		{
 			return x::module::read_u32(bytes, offset, type.name);
+		}
+		int operator()(x::module::type_section::task_type &type)
+		{
+			return x::module::read_u32(bytes, offset, type.result);
 		}
 		int operator()(std::monostate)
 		{
@@ -534,6 +542,9 @@ try
 						break;
 					case type_section::type_t::namespace_:
 						entry.info = type_section::namespace_type{};
+						break;
+					case type_section::type_t::task_:
+						entry.info = type_section::task_type{};
 						break;
 					}
 					offset += std::visit(type_entry_reader(decompressed, offset), entry.info);

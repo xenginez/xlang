@@ -173,6 +173,9 @@ namespace
 			case hirnode_t::stmt_expr:
 				expression(*static_cast<const hir_expr_stmt &>(node).expression);
 				return;
+			case hirnode_t::stmt_yield:
+				_builder.create_yield();
+				return;
 			default:
 				throw std::logic_error("unsupported HIR statement in MIR generation");
 			}
@@ -655,6 +658,7 @@ namespace
 				auto value = expression(*input.operand);
 				switch (input.op)
 				{
+				case operator_t::await_: return _builder.create_await(value);
 				case operator_t::add_: return value;
 				case operator_t::sub_: return _builder.create_neg(value)->result;
 				case operator_t::bitnot_: return _builder.create_not(value)->result;
@@ -698,6 +702,9 @@ namespace
 					return _builder.create_callvirt(receiver, _functions.at(call.resolved_function), arguments)->result;
 				if (receiver)
 					arguments.insert(arguments.begin(), receiver);
+				if (call.resolved_function && call.resolved_function->is_async)
+					return _builder.create_spawn(_functions.at(call.resolved_function),
+						_target.parent()->find_type(call.result_type->fullname), arguments);
 				if (call.resolved_function)
 					return _builder.create_call(_functions.at(call.resolved_function), arguments)->result;
 				const auto &native = static_cast<const hir_identifier_expr &>(*call.callee);
@@ -754,7 +761,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		result->add_type(std::move(type));
 	}
 	for (const auto &[name, type] : hir.types)
-		if (type->kind == type_kind_t::array_ || type->kind == type_kind_t::tuple_ || type->kind == type_kind_t::function_)
+		if (type->kind == type_kind_t::array_ || type->kind == type_kind_t::tuple_ ||
+			type->kind == type_kind_t::function_ || type->kind == type_kind_t::task_)
 			result->add_type(std::make_shared<mir_type>(name, type->kind));
 	for (const auto &[name, type] : hir.types)
 		if (type->kind == type_kind_t::array_)
@@ -776,6 +784,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 			for (const auto &parameter : type->param_types)
 				signature->param_types.push_back(result->find_type(parameter->fullname));
 		}
+		else if (type->kind == type_kind_t::task_)
+			result->find_type(name)->return_type = result->find_type(type->return_type->fullname);
 	for (const auto &object : hir.classes)
 	{
 		auto type = result->find_type(object->type->fullname);

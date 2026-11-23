@@ -73,7 +73,6 @@ namespace x
 		std::shared_ptr<x::statement> parse_break_statement();
 		std::shared_ptr<x::statement> parse_continue_statement();
 		std::shared_ptr<x::statement> parse_return_statement();
-		std::shared_ptr<x::statement> parse_await_statement();
 		std::shared_ptr<x::statement> parse_yield_statement();
 		std::shared_ptr<x::statement> parse_defer_statement();
 		std::shared_ptr<x::statement> parse_tuple_statement();

@@ -1274,10 +1274,6 @@ std::shared_ptr<x::statement> x::parser::parse_statement()
 	{
 		statement = parse_return_statement();
 	}
-	else if (check(x::keyword_t::await_))
-	{
-		statement = parse_await_statement();
-	}
 	else if (check(x::keyword_t::yield_))
 	{
 		statement = parse_yield_statement();
@@ -1963,33 +1959,6 @@ std::shared_ptr<x::statement> x::parser::parse_return_statement()
 	return return_node;
 }
 
-std::shared_ptr<x::statement> x::parser::parse_await_statement()
-{
-	if (!match(x::keyword_t::await_))
-	{
-		return nullptr;
-	}
-
-	auto await_node = std::make_shared<x::await_statement>(prev().line(), prev().column());
-
-	auto expression = parse_expression();
-	if (!expression)
-	{
-		error("expected expression after 'await'");
-		return await_node;
-	}
-
-	await_node->expression = expression;
-
-	if (!match(x::operator_t::semicolon_))
-	{
-		error("expected ';' after await statement");
-		return await_node;
-	}
-
-	return await_node;
-}
-
 std::shared_ptr<x::statement> x::parser::parse_yield_statement()
 {
 	if (!match(x::keyword_t::yield_))
@@ -1998,6 +1967,8 @@ std::shared_ptr<x::statement> x::parser::parse_yield_statement()
 	}
 
 	auto yield_node = std::make_shared<x::yield_statement>(prev().line(), prev().column());
+	if (match(x::operator_t::semicolon_))
+		return yield_node;
 
 	auto expression = parse_expression();
 	if (!expression)
@@ -2432,7 +2403,8 @@ std::shared_ptr<x::expression> x::parser::parse_multiplicative()
 std::shared_ptr<x::expression> x::parser::parse_unary()
 {
 	const nesting_guard nesting(*this);
-	if (match(x::operator_t::not_) ||
+	const bool awaiting = match(x::keyword_t::await_);
+	if (awaiting || match(x::operator_t::not_) ||
 		match(x::operator_t::bitnot_) ||
 		match(x::operator_t::add_) ||
 		match(x::operator_t::sub_) ||
@@ -2440,10 +2412,10 @@ std::shared_ptr<x::expression> x::parser::parse_unary()
 		match(x::operator_t::dec_))
 	{
 		auto unary = std::make_shared<x::unary_expression>(prev().line(), prev().column());
-		unary->op = prev().get_operator();
+		unary->op = awaiting ? x::operator_t::await_ : prev().get_operator();
 		unary->operand = parse_unary();
 		if (!unary->operand)
-			error("expected an operand after unary operator");
+			error(awaiting ? "expected a task after 'await'" : "expected an operand after unary operator");
 		return unary;
 	}
 

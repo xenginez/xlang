@@ -1884,3 +1884,92 @@ expect_command(42 "" "^$" "${X}" run garbage_collection.xmod)
 file(WRITE "${work}/live_heap_limit.x" "func main() { var a = new int32[](600000); var b = new int32[](600000); }")
 expect_command(0 "" "^$" "${XC}" live_heap_limit.x)
 expect_command(1 "" "array allocation limit exceeded" "${X}" run live_heap_limit.xmod)
+
+file(WRITE "${work}/cooperative_tasks.x" [=[
+import "std.io" as io;
+var order = "";
+
+func async work(name: string, n: int32) -> int32 {
+	order += name + "1";
+	yield;
+	order += name + "2";
+	return n;
+}
+
+func async reject() -> int32 {
+	defer { yield; }
+	throw "failed";
+}
+
+func async observe(task: task<int32>) -> int32 {
+	try { return await task; }
+	catch (error: string) { if (error == "failed") { return 1; } }
+	return 0;
+}
+
+func async finish_work() {
+	yield;
+	io.println("drained");
+}
+
+func async main() -> int32 {
+	var a: task<int32> = work("a", 20);
+	var b = work("b", 21);
+	if (order != "" || typeof(a) != "task<int32>") { return 0; }
+	var n = await a;
+	n += await b;
+	if (order != "a1b1a2b2" || await a != 20) { return 0; }
+	var failed = reject();
+	var first = observe(failed);
+	var second = observe(failed);
+	if (await second != 1) { return 0; }
+	finish_work();
+	return n + await first;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" cooperative_tasks.x)
+expect_command(42 "drained\n" "^$" "${X}" run cooperative_tasks.xmod)
+
+file(WRITE "${work}/task_gc.x" [=[
+func async child() -> string {
+	var name = "xl" + "ang";
+	yield;
+	return name + "!";
+}
+func async churn() {
+	for (var i = 0; i < 28; i++) {
+		var scratch = new object[](40000);
+		scratch[0] = scratch;
+	}
+}
+func async outer(task: task<string>) -> int32 {
+	var name = "v" + "m";
+	var scratch = churn();
+	await scratch;
+	if (name == "vm" && await task == "xlang!") { return 42; }
+	return 0;
+}
+func main() -> int32 { return await outer(child()); }
+]=])
+expect_command(0 "" "^$" "${XC}" task_gc.x)
+expect_command(42 "" "^$" "${X}" run task_gc.xmod)
+
+file(WRITE "${work}/task_deadlock.x" [=[
+var a: object = null;
+var b: object = null;
+func async wait_a() { await cast<task<void>>(a); }
+func async wait_b() { await cast<task<void>>(b); }
+func main() { a = wait_b(); b = wait_a(); }
+]=])
+expect_command(0 "" "^$" "${XC}" task_deadlock.x)
+expect_command(1 "" "task deadlock" "${X}" run task_deadlock.xmod)
+
+file(WRITE "${work}/unobserved_task.x" [=[
+func async fail() { throw "unobserved"; }
+func main() { fail(); }
+]=])
+expect_command(0 "" "^$" "${XC}" unobserved_task.x)
+expect_command(1 "" "uncaught task exception: unobserved" "${X}" run unobserved_task.xmod)
+
+file(WRITE "${work}/await_non_task.x" "func main() { await 42; }")
+expect_command(1 "" "'await' requires a task" "${XC}" await_non_task.x)

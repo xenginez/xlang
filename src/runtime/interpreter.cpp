@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <ostream>
@@ -10,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 #include "common/bytecode.h"
 #include "common/numeric.h"
@@ -23,10 +25,12 @@ namespace
 	struct object_storage;
 	struct tuple_storage;
 	struct closure_storage;
+	struct task_storage;
 	using array_ref = array_storage *;
 	using object_ref = object_storage *;
 	using tuple_ref = tuple_storage *;
 	using closure_ref = closure_storage *;
+	using task_ref = task_storage *;
 	struct string_storage : gc_node
 	{
 		std::string text;
@@ -66,7 +70,7 @@ namespace
 		bool operator==(const floating_value &) const = default;
 	};
 	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value,
-		object_ref, tuple_ref, closure_ref, wide_integer, floating_value>;
+		object_ref, tuple_ref, closure_ref, wide_integer, floating_value, task_ref>;
 
 	void trace_values(std::span<const value> values, const gc_visitor &visit);
 
@@ -108,11 +112,13 @@ namespace
 		std::optional<std::uint32_t> object_index;
 		std::optional<std::uint32_t> tuple_index;
 		std::optional<std::uint32_t> function_index;
+		std::optional<std::uint32_t> task_index;
 		bool operator==(const value_type &) const = default;
 
 		bool is_dynamic() const
 		{
-			return base == basetype_t::object_ && !array_index && !object_index && !tuple_index && !function_index;
+			return base == basetype_t::object_ && !array_index && !object_index &&
+				!tuple_index && !function_index && !task_index;
 		}
 	};
 
@@ -127,18 +133,7 @@ namespace
 		void trace(const gc_visitor &visit) const override { trace_values(elements, visit); }
 	};
 
-	gc_node *heap_reference(const value &input)
-	{
-		return std::visit([](const auto &item) -> gc_node * {
-			using type = std::decay_t<decltype(item)>;
-			if constexpr (std::is_pointer_v<type>)
-				return item;
-			else if constexpr (std::is_same_v<type, string_value>)
-				return item.storage;
-			else
-				return nullptr;
-		}, input);
-	}
+	gc_node *heap_reference(const value &input);
 
 	void trace_values(std::span<const value> values, const gc_visitor &visit)
 	{
@@ -222,6 +217,80 @@ namespace
 		value_type result;
 	};
 
+	struct exception_handler
+	{
+		int pc;
+		std::size_t stack_size;
+		std::size_t cleanup_depth;
+		bool is_cleanup;
+	};
+
+	struct cleanup_return
+	{
+		int pc;
+		std::size_t stack_size;
+		std::size_t handler_count;
+		std::optional<value> exception;
+	};
+
+	struct frame
+	{
+		const function *target;
+		std::size_t stack_base;
+		std::vector<value> arguments;
+		std::vector<value> locals;
+		int pc = code_start;
+		std::vector<exception_handler> handlers;
+		std::vector<cleanup_return> cleanups;
+	};
+
+	enum class task_status { pending, finished, failed };
+
+	struct task_storage : gc_node
+	{
+		std::uint32_t type_index;
+		task_status status = task_status::pending;
+		bool observed = false;
+		std::vector<frame> frames;
+		std::vector<value> stack;
+		std::optional<value> result;
+		task_ref awaiting = nullptr;
+		std::vector<task_ref> waiters;
+
+		task_storage(std::uint32_t type, std::size_t &used) : gc_node(used, 1), type_index(type) {}
+
+		void trace(const gc_visitor &visit) const override
+		{
+			trace_values(stack, visit);
+			for (const auto &frame : frames)
+			{
+				trace_values(frame.arguments, visit);
+				trace_values(frame.locals, visit);
+				for (const auto &cleanup : frame.cleanups)
+					if (cleanup.exception)
+						visit(heap_reference(*cleanup.exception));
+			}
+			if (result)
+				visit(heap_reference(*result));
+			visit(awaiting);
+			for (auto *waiter : waiters)
+				visit(waiter);
+		}
+	};
+
+	gc_node *heap_reference(const value &input)
+	{
+		return std::visit([](const auto &item) -> gc_node * {
+			using type = std::decay_t<decltype(item)>;
+			if constexpr (std::is_pointer_v<type>)
+				return item;
+			else if constexpr (std::is_same_v<type, string_value>)
+				return item.storage;
+			else
+				return nullptr;
+		}, input);
+	}
+
 	std::uint32_t read_u32(const std::vector<std::byte> &code, int &offset)
 	{
 		std::uint32_t word;
@@ -251,7 +320,7 @@ namespace
 			offset += module::read_u64(code, offset, bits);
 			return {op, type, 0, bits};
 		}
-		case opcode::newclosure_:
+		case opcode::newclosure_: case opcode::spawn_task_:
 			return {op, read_u32(code, offset), read_u32(code, offset)};
 		case opcode::ldc_i32_: case opcode::ldc_str_:
 		case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
@@ -277,6 +346,7 @@ namespace
 		case opcode::throw_: case opcode::leave_handler_: case opcode::ret_cleanup_:
 		case opcode::floating_negate_:
 		case opcode::typeof_:
+		case opcode::await_task_: case opcode::yield_task_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
 		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_: case opcode::conv_i32_:
 			return {op};
@@ -321,6 +391,8 @@ namespace
 			return {.base = basetype_t::object_, .tuple_index = index};
 		if (std::holds_alternative<module::type_section::function_type>(entry.info))
 			return {.base = basetype_t::object_, .function_index = index};
+		if (std::holds_alternative<module::type_section::task_type>(entry.info))
+			return {.base = basetype_t::object_, .task_index = index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
 			if (array->dimensions != 1)
@@ -337,6 +409,20 @@ namespace
 				type && type->results.size() <= 1 && type->params.size() <= max_values)
 				return *type;
 		invalid("invalid function signature");
+	}
+
+	const module::type_section::task_type &task_layout(const module &mod, std::uint32_t index)
+	{
+		if (index < mod._type.entries.size())
+			if (const auto *type = std::get_if<module::type_section::task_type>(&mod._type.entries[index].info))
+				return *type;
+		invalid("invalid task type");
+	}
+
+	value_type task_result(const module &mod, std::uint32_t index)
+	{
+		const auto result = task_layout(mod, index).result;
+		return result == no_module_index ? value_type{} : read_type(mod, result);
 	}
 
 	const module::type_section::class_type &class_type(const module &mod, std::uint32_t index)
@@ -454,6 +540,11 @@ namespace
 				if (arg >= mod._function.entries.size())
 					invalid("invalid closure target");
 				function_signature(mod, extra);
+				break;
+			case opcode::spawn_task_:
+				if (arg >= mod._function.entries.size())
+					invalid("invalid task function");
+				task_result(mod, extra);
 				break;
 			case opcode::call_indirect_:
 				function_signature(mod, arg);
@@ -591,6 +682,8 @@ namespace
 			return {.base = basetype_t::object_, .tuple_index = (*tuple)->type_index};
 		if (const auto *closure = std::get_if<closure_ref>(&input))
 			return {.base = basetype_t::object_, .function_index = (*closure)->type_index};
+		if (const auto *task = std::get_if<task_ref>(&input))
+			return {.base = basetype_t::object_, .task_index = (*task)->type_index};
 		invalid("unexpected uninitialized value");
 	}
 
@@ -647,7 +740,7 @@ namespace
 	{
 		if (type.object_index || type.is_dynamic())
 			return static_cast<object_ref>(nullptr);
-		if (type.array_index || type.enum_index || type.tuple_index || type.function_index)
+		if (type.array_index || type.enum_index || type.tuple_index || type.function_index || type.task_index)
 			return std::monostate{};
 		switch (type.base)
 		{
@@ -737,6 +830,9 @@ namespace
 			if (!entry.parameters.empty() || entry.result.array_index || entry.result.enum_index || entry.result.object_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
+			_root = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
+			_active = _root;
+			_pending_tasks.insert(_root);
 			call(entry);
 		}
 
@@ -744,7 +840,18 @@ namespace
 		{
 			for (;;)
 			{
-				auto &frame = _frames.back();
+				if (!_active)
+				{
+					if (_ready_tasks.empty())
+						return finish_run();
+					_active = _ready_tasks.front();
+					_ready_tasks.pop_front();
+					if (auto *awaited = std::exchange(_active->awaiting, nullptr))
+						deliver_task(*awaited);
+					if (!_active)
+						continue;
+				}
+				auto &frame = _active->frames.back();
 				const auto [op, arg, extra, literal] = decode(*frame.target->code, frame.pc);
 				switch (op)
 				{
@@ -795,9 +902,9 @@ namespace
 				{
 					const auto &target = _functions[arg];
 					const auto count = target.parameters.size();
-					if (count == 0 || !target.parameters[0].object_index || count > _stack.size() - frame.stack_base)
+					if (count == 0 || !target.parameters[0].object_index || count > _active->stack.size() - frame.stack_base)
 						invalid("invalid instance call");
-					const auto *object = std::get_if<object_ref>(&_stack[_stack.size() - count]);
+					const auto *object = std::get_if<object_ref>(&_active->stack[_active->stack.size() - count]);
 					if (!object || !*object)
 						invalid("method call requires a non-null object");
 					call(op == opcode::callvirt_ ? dispatch_method(arg, **object) : dispatch_interface(arg, **object));
@@ -933,6 +1040,12 @@ namespace
 				}
 				case opcode::newtuple_: allocate_tuple(arg); break;
 				case opcode::newclosure_: allocate_closure(arg, extra); break;
+				case opcode::spawn_task_: spawn_task(arg, extra); break;
+				case opcode::await_task_: await_task(); break;
+				case opcode::yield_task_:
+					_ready_tasks.push_back(_active);
+					_active = nullptr;
+					break;
 				case opcode::call_indirect_: call_indirect(arg); break;
 				case opcode::ldtuple_:
 				{
@@ -948,7 +1061,7 @@ namespace
 						invalid("return with active exception handlers");
 					const auto result = frame.target->result;
 					const auto expects_value = result.base != basetype_t::void_;
-					if (_stack.size() - frame.stack_base != static_cast<std::size_t>(expects_value))
+					if (_active->stack.size() - frame.stack_base != static_cast<std::size_t>(expects_value))
 						invalid("invalid operand stack at return");
 					value returned;
 					if (expects_value)
@@ -957,17 +1070,18 @@ namespace
 						expect_type(_module, returned, result);
 					}
 					_slot_count -= frame.locals.size() + frame.arguments.size();
-					_frames.pop_back();
-					if (_frames.empty())
-						return expects_value ? std::get<std::int32_t>(returned) : 0;
-					if (expects_value)
+					_active->frames.pop_back();
+					if (_active->frames.empty())
+						complete_task(expects_value ? std::optional<value>(std::move(returned)) : std::nullopt,
+							task_status::finished);
+					else if (expects_value)
 						push(returned);
 					break;
 				}
 				case opcode::enter_catch_: case opcode::enter_cleanup_:
 					if (frame.handlers.size() >= max_frames)
 						invalid("exception handler limit exceeded");
-					frame.handlers.push_back({static_cast<int>(arg), _stack.size(), frame.cleanups.size(),
+					frame.handlers.push_back({static_cast<int>(arg), _active->stack.size(), frame.cleanups.size(),
 						op == opcode::enter_cleanup_});
 					break;
 				case opcode::leave_handler_:
@@ -983,7 +1097,7 @@ namespace
 					break;
 				case opcode::ret_cleanup_:
 				{
-					if (frame.cleanups.empty() || frame.cleanups.back().stack_size != _stack.size() ||
+					if (frame.cleanups.empty() || frame.cleanups.back().stack_size != _active->stack.size() ||
 						frame.cleanups.back().handler_count != frame.handlers.size())
 						invalid("invalid cleanup return");
 					auto resume = std::move(frame.cleanups.back());
@@ -1024,22 +1138,21 @@ namespace
 			const bool near_limit = cost > limit - used;
 			if (near_limit || _allocation_debt >= _collection_threshold)
 			{
-				// Allocation is the only safepoint. Slots and pending exception values
-				// remain rooted until the allocating instruction has finished.
+				// Running and suspended task contexts own their slots and pending exceptions.
 				_heap.collect([&](const gc_visitor &visit) {
 					trace_values(_globals, visit);
-					trace_values(_stack, visit);
 					trace_values(extra_roots, visit);
-					for (const auto &frame : _frames)
+					visit(_root);
+					for (auto *task : _pending_tasks)
 					{
-						trace_values(frame.arguments, visit);
-						trace_values(frame.locals, visit);
-						for (const auto &cleanup : frame.cleanups)
-							if (cleanup.exception)
-								visit(heap_reference(*cleanup.exception));
+						visit(task);
+						// Contexts are mutable on every instruction, so scan them even after promotion.
+						task->trace(visit);
 					}
+					for (auto *task : _failed_tasks)
+						visit(task);
 				}, near_limit);
-				const auto live = _object_slots + _array_slots + _tuple_slots + _closure_slots + _string_bytes;
+				const auto live = _object_slots + _array_slots + _tuple_slots + _closure_slots + _string_bytes + _task_slots;
 				_collection_threshold = std::max(std::size_t{1024}, live / 2);
 				_allocation_debt = 0;
 			}
@@ -1181,6 +1294,16 @@ namespace
 					append("void");
 				else
 					append_type_name(text, read_type(_module, signature.results.front()), depth + 1);
+			}
+			else if (type.task_index)
+			{
+				const auto result = task_layout(_module, *type.task_index).result;
+				append("task<");
+				if (result == no_module_index)
+					append("void");
+				else
+					append_type_name(text, read_type(_module, result), depth + 1);
+				append(">");
 			}
 			else if (const auto *integer = integer_format_of(type.base))
 				append(integer->name);
@@ -1402,53 +1525,26 @@ namespace
 			return object->fields[offset];
 		}
 
-		struct exception_handler
-		{
-			int pc;
-			std::size_t stack_size;
-			std::size_t cleanup_depth;
-			bool is_cleanup;
-		};
-
-		struct cleanup_return
-		{
-			int pc;
-			std::size_t stack_size;
-			std::size_t handler_count;
-			std::optional<value> exception;
-		};
-
-		struct frame
-		{
-			const function *target;
-			std::size_t stack_base;
-			std::vector<value> arguments;
-			std::vector<value> locals;
-			int pc = code_start;
-			std::vector<exception_handler> handlers;
-			std::vector<cleanup_return> cleanups;
-		};
-
 		void enter_cleanup(frame &target, int address, std::optional<value> exception)
 		{
 			if (target.cleanups.size() >= max_frames)
 				invalid("cleanup stack limit exceeded");
-			target.cleanups.push_back({target.pc, _stack.size(), target.handlers.size(), std::move(exception)});
+			target.cleanups.push_back({target.pc, _active->stack.size(), target.handlers.size(), std::move(exception)});
 			target.pc = address;
 		}
 
 		void throw_exception(value exception)
 		{
-			while (!_frames.empty())
+			while (!_active->frames.empty())
 			{
-				auto &current = _frames.back();
+				auto &current = _active->frames.back();
 				if (!current.handlers.empty())
 				{
 					const auto handler = current.handlers.back();
 					current.handlers.pop_back();
-					if (_stack.size() < handler.stack_size || current.cleanups.size() < handler.cleanup_depth)
+					if (_active->stack.size() < handler.stack_size || current.cleanups.size() < handler.cleanup_depth)
 						invalid("invalid exception handler state");
-					_stack.resize(handler.stack_size);
+					_active->stack.resize(handler.stack_size);
 					current.cleanups.resize(handler.cleanup_depth);
 					if (handler.is_cleanup)
 						enter_cleanup(current, handler.pc, std::move(exception));
@@ -1459,13 +1555,97 @@ namespace
 					}
 					return;
 				}
-				_stack.resize(current.stack_base);
+				_active->stack.resize(current.stack_base);
 				_slot_count -= current.locals.size() + current.arguments.size();
-				_frames.pop_back();
+				_active->frames.pop_back();
 			}
+			if (_active == _root)
+				report_uncaught("uncaught exception", exception);
+			complete_task(std::move(exception), task_status::failed);
+		}
+
+		[[noreturn]] static void report_uncaught(std::string_view prefix, const value &exception)
+		{
 			if (const auto *text = std::get_if<string_value>(&exception))
-				throw std::runtime_error("uncaught exception: " + std::string(text->text));
-			invalid("uncaught exception");
+				throw std::runtime_error(std::string(prefix) + ": " + std::string(text->text));
+			throw std::runtime_error(std::string(prefix));
+		}
+
+		std::int32_t finish_run()
+		{
+			if (!_pending_tasks.empty())
+				invalid("task deadlock: no task can make progress");
+			if (!_failed_tasks.empty())
+				report_uncaught("uncaught task exception", *(*_failed_tasks.begin())->result);
+			return _root->result ? std::get<std::int32_t>(*_root->result) : 0;
+		}
+
+		void complete_task(std::optional<value> result, task_status status)
+		{
+			auto *task = _active;
+			if (result)
+				_heap.write_barrier(*task, heap_reference(*result));
+			task->result = std::move(result);
+			task->status = status;
+			if (status == task_status::failed && !task->observed)
+				_failed_tasks.insert(task);
+			for (auto *waiter : task->waiters)
+				_ready_tasks.push_back(waiter);
+			task->waiters.clear();
+			_pending_tasks.erase(task);
+			_active = nullptr;
+		}
+
+		void deliver_task(const task_storage &task)
+		{
+			if (task.status == task_status::failed)
+				throw_exception(*task.result);
+			else if (task.result)
+				push(*task.result);
+		}
+
+		void await_task()
+		{
+			auto *task = pop_as<task_ref>();
+			if (task == _active)
+				invalid("task cannot await itself");
+			task->observed = true;
+			if (task->status == task_status::pending)
+			{
+				_active->awaiting = task;
+				task->waiters.push_back(_active);
+				_active = nullptr;
+			}
+			else
+			{
+				_failed_tasks.erase(task);
+				deliver_task(*task);
+			}
+		}
+
+		void spawn_task(std::uint32_t function_index, std::uint32_t type_index)
+		{
+			const auto &target = _functions[function_index];
+			if (target.result != task_result(_module, type_index))
+				invalid("task type does not match function result");
+			const auto count = target.parameters.size();
+			const auto slots = count + target.local_count;
+			if (count > _active->stack.size() - _active->frames.back().stack_base)
+				invalid("not enough task arguments on the operand stack");
+			if (slots > max_values - _slot_count)
+				invalid("call stack limit exceeded");
+			const auto base = _active->stack.size() - count;
+			for (std::size_t i = 0; i < count; ++i)
+				expect_type(_module, _active->stack[base + i], target.parameters[i]);
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			task->frames.push_back({&target, 0,
+				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
+			_slot_count += slots;
+			_active->stack.resize(base);
+			_pending_tasks.insert(task);
+			_ready_tasks.push_back(task);
+			push(task);
 		}
 
 		void allocate_array(std::uint32_t index)
@@ -1484,15 +1664,15 @@ namespace
 		{
 			const auto &layout = std::get<module::type_section::tuple_type>(_module._type.entries[index].info);
 			const auto count = layout.element_types.size();
-			if (count > _stack.size() - _frames.back().stack_base)
+			if (count > _active->stack.size() - _active->frames.back().stack_base)
 				invalid("not enough operands to construct tuple");
 			prepare_allocation(count, _tuple_slots, max_values, "tuple allocation limit exceeded");
-			const auto base = _stack.size() - count;
-			const auto elements = std::span<const value>(_stack).subspan(base);
+			const auto base = _active->stack.size() - count;
+			const auto elements = std::span<const value>(_active->stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, elements[i], read_type(_module, layout.element_types[i]));
 			auto *tuple = keep(std::make_unique<tuple_storage>(index, elements, _tuple_slots));
-			_stack.resize(base);
+			_active->stack.resize(base);
 			push(tuple);
 		}
 
@@ -1507,66 +1687,66 @@ namespace
 			for (std::size_t i = 0; i < exposed.params.size(); ++i)
 				if (target.parameters[count + i] != read_type(_module, exposed.params[i]))
 					invalid("closure target does not match the function signature");
-			if (count > _stack.size() - _frames.back().stack_base)
+			if (count > _active->stack.size() - _active->frames.back().stack_base)
 				invalid("not enough operands to capture");
 			prepare_allocation(count + 1, _closure_slots, max_values, "closure allocation limit exceeded");
-			const auto base = _stack.size() - count;
-			const auto captures = std::span<const value>(_stack).subspan(base);
+			const auto base = _active->stack.size() - count;
+			const auto captures = std::span<const value>(_active->stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, captures[i], target.parameters[i]);
 			auto *closure = keep(std::make_unique<closure_storage>(type_index, target_index, captures, _closure_slots));
-			_stack.resize(base);
+			_active->stack.resize(base);
 			push(closure);
 		}
 
 		void call_indirect(std::uint32_t type_index)
 		{
 			const auto count = function_signature(_module, type_index).params.size();
-			if (count >= _stack.size() - _frames.back().stack_base)
+			if (count >= _active->stack.size() - _active->frames.back().stack_base)
 				invalid("not enough operands for an indirect call");
-			const auto base = _stack.size() - count - 1;
-			const auto *callee = std::get_if<closure_ref>(&_stack[base]);
+			const auto base = _active->stack.size() - count - 1;
+			const auto *callee = std::get_if<closure_ref>(&_active->stack[base]);
 			if (!callee || (*callee)->type_index != type_index)
 				invalid("indirect call requires a matching function value");
 			const auto closure = *callee;
-			if (closure->captures.size() > max_values - (_stack.size() - 1))
+			if (closure->captures.size() > max_values - (_active->stack.size() - 1))
 				invalid("operand stack limit exceeded");
-			_stack.erase(_stack.begin() + base);
-			_stack.insert(_stack.begin() + base, closure->captures.begin(), closure->captures.end());
+			_active->stack.erase(_active->stack.begin() + base);
+			_active->stack.insert(_active->stack.begin() + base, closure->captures.begin(), closure->captures.end());
 			call(_functions[closure->target_index]);
 		}
 
 		void call(const function &target)
 		{
 			const auto count = target.parameters.size();
-			const auto stack_base = _frames.empty() ? 0 : _frames.back().stack_base;
-			if (count > _stack.size() - stack_base)
+			const auto stack_base = _active->frames.empty() ? 0 : _active->frames.back().stack_base;
+			if (count > _active->stack.size() - stack_base)
 				invalid("not enough arguments on the operand stack");
 			const auto slots = count + target.local_count;
-			if (_frames.size() >= max_frames || slots > max_values - _slot_count)
+			if (_active->frames.size() >= max_frames || slots > max_values - _slot_count)
 				invalid("call stack limit exceeded");
-			const auto base = _stack.size() - count;
+			const auto base = _active->stack.size() - count;
 			for (std::size_t i = 0; i < count; ++i)
-				expect_type(_module, _stack[base + i], target.parameters[i]);
-			_frames.push_back({&target, base,
-				{_stack.begin() + base, _stack.end()}, std::vector<value>(target.local_count)});
-			_stack.resize(base);
+				expect_type(_module, _active->stack[base + i], target.parameters[i]);
+			_active->frames.push_back({&target, base,
+				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
+			_active->stack.resize(base);
 			_slot_count += slots;
 		}
 
 		void push(value input)
 		{
-			if (_stack.size() == max_values)
+			if (_active->stack.size() == max_values)
 				invalid("operand stack limit exceeded");
-			_stack.push_back(input);
+			_active->stack.push_back(input);
 		}
 
 		value pop()
 		{
-			if (_stack.size() == _frames.back().stack_base)
+			if (_active->stack.size() == _active->frames.back().stack_base)
 				invalid("operand stack underflow");
-			const auto input = _stack.back();
-			_stack.pop_back();
+			const auto input = _active->stack.back();
+			_active->stack.pop_back();
 			return input;
 		}
 
@@ -1790,13 +1970,17 @@ namespace
 		std::size_t _string_bytes = 0;
 		std::size_t _tuple_slots = 0;
 		std::size_t _closure_slots = 0;
+		std::size_t _task_slots = 0;
 		gc_heap _heap;
 		std::size_t _allocation_debt = 0;
 		std::size_t _collection_threshold = 1024;
 		std::vector<value_type> _global_types;
 		std::vector<value> _globals;
-		std::vector<frame> _frames;
-		std::vector<value> _stack;
+		task_ref _root = nullptr;
+		task_ref _active = nullptr;
+		std::set<task_ref> _pending_tasks;
+		std::set<task_ref> _failed_tasks;
+		std::deque<task_ref> _ready_tasks;
 		std::size_t _slot_count = 0;
 	};
 }

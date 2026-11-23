@@ -926,6 +926,31 @@ std::shared_ptr<x::mir_operand> x::mir_builder::create_typeof(std::shared_ptr<mi
 	return insert_instruction(inst)->result;
 }
 
+std::shared_ptr<x::mir_operand> x::mir_builder::create_spawn(mir_function *target, std::shared_ptr<mir_type> task_type,
+	const std::vector<std::shared_ptr<mir_operand>> &arguments)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_spawn_task);
+	inst->operands.push_back(create_function_ref(target));
+	inst->operands.insert(inst->operands.end(), arguments.begin(), arguments.end());
+	create_result(inst, std::move(task_type));
+	return insert_instruction(inst)->result;
+}
+
+std::shared_ptr<x::mir_operand> x::mir_builder::create_await(std::shared_ptr<mir_operand> task)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_await_task);
+	const auto &result = task->type()->return_type;
+	if (!result->is_void())
+		create_result(inst, result);
+	inst->operands.push_back(std::move(task));
+	return insert_instruction(inst)->result;
+}
+
+void x::mir_builder::create_yield()
+{
+	insert_instruction(std::make_shared<mir_instruction>(mirnode_t::inst_yield_task));
+}
+
 std::shared_ptr<x::mir_operand> x::mir_builder::create_dynamic_field_load(
 	std::shared_ptr<mir_operand> object, std::string_view name)
 {
