@@ -311,6 +311,7 @@ namespace
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
 		case opcode::isinst_: case opcode::trycast_:
 		case opcode::dynamic_cast_: case opcode::dynamic_is_: case opcode::dynamic_as_:
+		case opcode::ld_dynamic_field_: case opcode::st_dynamic_field_:
 		case opcode::newtuple_: case opcode::ldtuple_:
 		case opcode::call_indirect_:
 		case opcode::wide_integer_binary_: case opcode::wide_integer_unary_: case opcode::convert_integer_:
@@ -491,7 +492,7 @@ namespace
 				if (arg >= mod._global.entries.size())
 					invalid("invalid global index");
 				break;
-			case opcode::ldc_str_:
+			case opcode::ldc_str_: case opcode::ld_dynamic_field_: case opcode::st_dynamic_field_:
 				if (arg >= mod._string.strings.size())
 					invalid("invalid string index");
 				break;
@@ -747,6 +748,7 @@ namespace
 			}
 			_globals.resize(_global_types.size());
 			read_abstract_classes();
+			read_public_fields();
 			std::vector<std::uint16_t> aggregate_depths(mod._type.entries.size());
 			for (std::uint32_t index = 0; index < mod._type.entries.size(); ++index)
 			{
@@ -892,6 +894,32 @@ namespace
 					if (!declaration.is_mutable && !std::holds_alternative<std::monostate>(field))
 						invalid("cannot overwrite a const field");
 					field = input;
+					break;
+				}
+				case opcode::ld_dynamic_field_:
+				{
+					auto *object = pop_dynamic_object();
+					const auto index = dynamic_field(*object, arg);
+					const auto &field = field_at(object, index);
+					if (std::holds_alternative<std::monostate>(field))
+						invalid("read of uninitialized field");
+					push(field);
+					break;
+				}
+				case opcode::st_dynamic_field_:
+				{
+					auto input = pop();
+					auto *object = pop_dynamic_object();
+					const auto index = dynamic_field(*object, arg);
+					const auto &declaration = _module._member.entries[index];
+					if (!declaration.is_mutable)
+						invalid("cannot overwrite a const field");
+					const auto type = read_type(_module, declaration.type_index);
+					const auto *reference = std::get_if<object_ref>(&input);
+					const bool accepts_null = (type.object_index || type.is_dynamic()) && reference && !*reference;
+					if (!accepts_null && !matches_type(input, type))
+						invalid("value does not match the dynamic field type");
+					field_at(object, index) = std::move(input);
 					break;
 				}
 				case opcode::cast_:
@@ -1050,6 +1078,23 @@ namespace
 		}
 
 	private:
+		object_ref pop_dynamic_object()
+		{
+			const auto input = pop();
+			if (const auto *reference = std::get_if<object_ref>(&input); reference && *reference)
+				return *reference;
+			invalid("dynamic field access requires a non-null class instance");
+		}
+
+		std::uint32_t dynamic_field(const object_storage &object, std::uint32_t name) const
+		{
+			const auto &text = _module._string.strings[name];
+			for (auto index : class_type(_module, object.type_index).member_indices)
+				if (_public_fields[index] && _module._string.strings[_module._member.entries[index].name] == text)
+					return index;
+			throw std::runtime_error("no public instance field named '" + text + "'");
+		}
+
 		bool matches_type(const value &input, const value_type &type) const
 		{
 			const auto *object = std::get_if<object_ref>(&input);
@@ -1227,6 +1272,28 @@ namespace
 					if (_abstract_classes[index])
 						invalid("duplicate abstract class index");
 					_abstract_classes[index] = true;
+				}
+			}
+		}
+
+		void read_public_fields()
+		{
+			_public_fields.resize(_module._member.entries.size());
+			bool found = false;
+			for (const auto &metadata : _module._custom.entries)
+			{
+				if (metadata.name != public_fields_section_name)
+					continue;
+				if (found || metadata.data.size() % sizeof(std::uint32_t) != 0)
+					invalid("invalid public field metadata");
+				found = true;
+				int offset = 0;
+				while (static_cast<std::size_t>(offset) < metadata.data.size())
+				{
+					const auto index = read_u32(metadata.data, offset);
+					if (index >= _public_fields.size() || _public_fields[index])
+						invalid("invalid public field index");
+					_public_fields[index] = true;
 				}
 			}
 		}
@@ -1738,6 +1805,7 @@ namespace
 		std::ostream &_output;
 		std::vector<function> _functions;
 		std::vector<bool> _abstract_classes;
+		std::vector<bool> _public_fields;
 		std::size_t _object_slots = 0;
 		// Shared storage updates these counters when its last reference is released.
 		std::size_t _array_slots = 0;

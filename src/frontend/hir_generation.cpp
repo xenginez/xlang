@@ -2571,6 +2571,16 @@ namespace
 					return node;
 				}
 				auto object = expression(*input.object);
+				if (dynamic_object(object->result_type))
+				{
+					auto field = at<hir_member_expr>(input);
+					field->object = std::move(object);
+					field->member_name = input.member;
+					field->result_type = _module->type_object;
+					field->is_dynamic = true;
+					field->is_lvalue = true;
+					return field;
+				}
 				const auto *owner = object_class(*input.object, object->result_type);
 				for (std::size_t i = 0; i < owner->fields.size(); ++i)
 					if (owner->fields[i]->name == input.member)

@@ -38,6 +38,13 @@ namespace
 				}
 			if (!abstract_classes.data.empty())
 				_module._custom.entries.push_back(std::move(abstract_classes));
+			if (!_public_fields.empty())
+			{
+				auto &metadata = _module._custom.entries.emplace_back();
+				metadata.name = public_fields_section_name;
+				for (auto index : _public_fields)
+					module::write_u32(metadata.data, index);
+			}
 			for (const auto &global : mir.globals)
 				_module._global.entries.push_back({false, global->is_mutable, type_index(*global->type()), no_module_index});
 			for (const auto &function : mir.functions)
@@ -134,8 +141,11 @@ namespace
 			{
 				const auto &field = type.fields[offset];
 				const auto field_type = type_index(*field.type.lock());
-				fields.push_back(static_cast<std::uint32_t>(_module._member.entries.size()));
+				const auto field_index = static_cast<std::uint32_t>(_module._member.entries.size());
+				fields.push_back(field_index);
 				_module._member.entries.push_back({false, field.is_mutable, string_index(field.name), field_type, offset});
+				if (field.is_public)
+					_public_fields.push_back(field_index);
 			}
 			std::get<module::type_section::class_type>(_module._type.entries[index].info).member_indices = std::move(fields);
 		}
@@ -191,7 +201,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::dynamic_as_) < 256);
+				static_assert(static_cast<unsigned>(opcode::st_dynamic_field_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -443,6 +453,19 @@ namespace
 					load(*args[0]);
 					write(opcode::typeof_);
 					break;
+				case instruction::inst_ld_dynamic_field: case instruction::inst_st_dynamic_field:
+				{
+					load(*args[0]);
+					const auto &name = std::get<std::string>(static_cast<const mir_const_operand &>(*args[1]).value);
+					if (inst.opcode() == instruction::inst_ld_dynamic_field)
+						write(opcode::ld_dynamic_field_, _owner.string_index(name));
+					else
+					{
+						load(*args[2]);
+						write(opcode::st_dynamic_field_, _owner.string_index(name));
+					}
+					break;
+				}
 				case instruction::inst_enter_catch:
 					jump(opcode::enter_catch_, *args[0]);
 					return;
@@ -560,6 +583,7 @@ namespace
 		std::unordered_map<std::string, std::uint32_t> _types;
 		std::unordered_map<const mir_function *, std::uint32_t> _functions;
 		std::unordered_set<const mir_type *> _class_layouts;
+		std::vector<std::uint32_t> _public_fields;
 	};
 }
 

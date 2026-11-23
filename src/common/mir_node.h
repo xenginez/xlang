@@ -33,6 +33,7 @@ namespace x
 		std::string name;
 		std::weak_ptr<mir_type> type;
 		bool is_mutable;
+		bool is_public = false;
 	};
 
 	struct mir_interface_binding
@@ -467,6 +468,9 @@ namespace x
 		std::shared_ptr<mir_instruction> create_cast(std::shared_ptr<mir_operand> value,
 			std::shared_ptr<mir_type> target_type, cast_mode mode = cast_mode::checked_, bool dynamic = false);
 		std::shared_ptr<mir_operand> create_typeof(std::shared_ptr<mir_operand> value);
+		std::shared_ptr<mir_operand> create_dynamic_field_load(std::shared_ptr<mir_operand> object, std::string_view name);
+		void create_dynamic_field_store(std::shared_ptr<mir_operand> object, std::string_view name,
+			std::shared_ptr<mir_operand> value);
 
 		// Function calls
 		std::shared_ptr<mir_instruction> create_call(mir_function *callee, const std::vector<std::shared_ptr<mir_operand>> &args);

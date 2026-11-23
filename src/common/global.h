@@ -479,6 +479,8 @@ namespace x
 		dynamic_cast_,
 		dynamic_is_,
 		dynamic_as_,
+		ld_dynamic_field_,
+		st_dynamic_field_,
 	};
 
 	enum class cast_mode
@@ -676,6 +678,8 @@ namespace x
 		inst_dynamic_is,
 		inst_dynamic_as,
 		inst_typeof,
+		inst_ld_dynamic_field,
+		inst_st_dynamic_field,
 
 		inst_newarr,
 		inst_ldelem,

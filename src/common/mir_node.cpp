@@ -926,6 +926,23 @@ std::shared_ptr<x::mir_operand> x::mir_builder::create_typeof(std::shared_ptr<mi
 	return insert_instruction(inst)->result;
 }
 
+std::shared_ptr<x::mir_operand> x::mir_builder::create_dynamic_field_load(
+	std::shared_ptr<mir_operand> object, std::string_view name)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_ld_dynamic_field);
+	inst->operands = {std::move(object), create_const_string(name)};
+	create_result(inst, _function->parent()->type_object);
+	return insert_instruction(inst)->result;
+}
+
+void x::mir_builder::create_dynamic_field_store(std::shared_ptr<mir_operand> object,
+	std::string_view name, std::shared_ptr<mir_operand> value)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_st_dynamic_field);
+	inst->operands = {std::move(object), create_const_string(name), std::move(value)};
+	insert_instruction(inst);
+}
+
 // Function calls
 std::shared_ptr<x::mir_instruction> x::mir_builder::create_call(x::mir_function *callee, const std::vector<std::shared_ptr<x::mir_operand>> &args)
 {

@@ -1795,3 +1795,41 @@ template<T> func count(items: T[]) -> int32 { return len(items); }
 func main() { var x = count([]); }
 ]=])
 expect_command(1 "" "cannot infer type argument 'T' for 'count'" "${XC}" missing_template_inference.x)
+
+file(WRITE "${work}/dynamic_fields.x" [=[
+interface Item { func n() -> int32; }
+class Value : Item { public func n() -> int32 { return 1; } }
+class Parent { public var count: int32 = 1; protected var hidden: int32 = 42; }
+class Record : Parent {
+	public var value: Item;
+	public var child: Record;
+}
+
+func main() -> int32 {
+	var record = Record();
+	var erased: object = record;
+	if (erased.value != null || typeof(erased.count) != "int32") { return 0; }
+	erased.count = 41;
+	erased.value = Value();
+	erased.child = Record();
+	erased.child.count = 2;
+	if (record.child.count != 2) { return 0; }
+	erased.child = null;
+	if (record.child != null) { return 0; }
+	return cast<int32>(erased.count) + cast<Item>(erased.value).n();
+}
+]=])
+expect_command(0 "" "^$" "${XC}" dynamic_fields.x)
+expect_command(42 "" "^$" "${X}" run dynamic_fields.xmod)
+
+file(WRITE "${work}/private_dynamic_field.x" "class C { var hidden: int32 = 42; } func main() { var c: object = C(); var x = c.hidden; }")
+expect_command(0 "" "^$" "${XC}" private_dynamic_field.x)
+expect_command(1 "" "no public instance field named 'hidden'" "${X}" run private_dynamic_field.xmod)
+
+file(WRITE "${work}/const_dynamic_field.x" "class C { public var const v: int32 = 1; } func main() { var c: object = C(); c.v = 2; }")
+expect_command(0 "" "^$" "${XC}" const_dynamic_field.x)
+expect_command(1 "" "cannot overwrite a const field" "${X}" run const_dynamic_field.xmod)
+
+file(WRITE "${work}/dynamic_field_type.x" "class C { public var v: int32 = 1; } func main() { var c: object = C(); c.v = true; }")
+expect_command(0 "" "^$" "${XC}" dynamic_field_type.x)
+expect_command(1 "" "value does not match the dynamic field type" "${X}" run dynamic_field_type.xmod)

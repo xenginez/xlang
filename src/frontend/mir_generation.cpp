@@ -485,6 +485,7 @@ namespace
 			operand base;
 			operand index;
 			std::optional<std::uint32_t> field;
+			std::string_view dynamic_field;
 		};
 
 		address location(const hir_expression &value)
@@ -497,6 +498,8 @@ namespace
 			if (value.kind() == hirnode_t::expr_member)
 			{
 				const auto &member = static_cast<const hir_member_expr &>(value);
+				if (member.is_dynamic)
+					return {expression(*member.object), {}, {}, member.member_name};
 				return {expression(*member.object), {}, member.field_index};
 			}
 			const auto *declaration = static_cast<const hir_identifier_expr &>(value).resolved;
@@ -509,6 +512,8 @@ namespace
 		{
 			if (target.index)
 				return _builder.create_ldelem(target.base, target.index)->result;
+			if (!target.dynamic_field.empty())
+				return _builder.create_dynamic_field_load(target.base, target.dynamic_field);
 			if (target.field)
 				return _builder.create_ldfield(target.base, *target.field)->result;
 			return _builder.create_load(target.base)->result;
@@ -518,6 +523,8 @@ namespace
 		{
 			if (target.index)
 				_builder.create_stelem(target.base, target.index, value);
+			else if (!target.dynamic_field.empty())
+				_builder.create_dynamic_field_store(target.base, target.dynamic_field, value);
 			else if (target.field)
 				_builder.create_stfield(target.base, *target.field, value);
 			else
@@ -775,7 +782,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		if (object->base_class)
 			type->base_class = result->find_type(object->base_class->fullname);
 		for (const auto &field : object->fields)
-			type->fields.push_back({field->name, result->find_type(field->type->fullname), !(field->qualified & qualified_t::const_)});
+			type->fields.push_back({field->name, result->find_type(field->type->fullname),
+				!(field->qualified & qualified_t::const_), field->access == access_modifier_t::public_});
 	}
 	std::unordered_map<const hir_function *, mir_function *> functions;
 	for (const auto &source : hir.functions)

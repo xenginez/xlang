@@ -838,6 +838,7 @@ namespace x
 		std::string member_name;
 		hir_node *resolved_member = nullptr;
 		std::uint32_t field_index = 0;
+		bool is_dynamic = false;
 	};
 
 	// HIR index expression
