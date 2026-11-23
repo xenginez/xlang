@@ -1,5 +1,6 @@
 #include "code_generation.h"
 
+#include <bit>
 #include <stdexcept>
 #include <optional>
 #include <unordered_map>
@@ -190,7 +191,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::convert_integer_) < 256);
+				static_assert(static_cast<unsigned>(opcode::convert_floating_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -240,6 +241,11 @@ namespace
 						write(opcode::ldc_null_);
 					else if (const auto *boolean = std::get_if<bool>(&constant))
 						write(*boolean ? opcode::ldc_true_ : opcode::ldc_false_);
+					else if (const auto *floating = std::get_if<double>(&constant))
+					{
+						write(opcode::ldc_floating_, static_cast<std::uint32_t>(type->base_type));
+						module::write_u64(_code, std::bit_cast<std::uint64_t>(*floating));
+					}
 					else if (type->is_integer() && type->base_type != basetype_t::int32_)
 					{
 						const auto *number = std::get_if<std::uint64_t>(&constant);
@@ -335,26 +341,26 @@ namespace
 				}
 			}
 
-			static std::optional<integer_operation> wide_integer_operation(instruction op)
+			static std::optional<numeric_operation> numeric_operation_for(instruction op)
 			{
 				switch (op)
 				{
-				case instruction::inst_add: return integer_operation::add;
-				case instruction::inst_sub: return integer_operation::subtract;
-				case instruction::inst_mul: return integer_operation::multiply;
-				case instruction::inst_div: return integer_operation::divide;
-				case instruction::inst_mod: return integer_operation::remainder;
-				case instruction::inst_and: return integer_operation::and_bits;
-				case instruction::inst_or: return integer_operation::or_bits;
-				case instruction::inst_xor: return integer_operation::xor_bits;
-				case instruction::inst_shl: return integer_operation::shift_left;
-				case instruction::inst_shr: return integer_operation::shift_right;
-				case instruction::inst_lt: return integer_operation::less;
-				case instruction::inst_le: return integer_operation::less_equal;
-				case instruction::inst_gt: return integer_operation::greater;
-				case instruction::inst_ge: return integer_operation::greater_equal;
-				case instruction::inst_neg: return integer_operation::negate;
-				case instruction::inst_not: return integer_operation::complement;
+				case instruction::inst_add: return numeric_operation::add;
+				case instruction::inst_sub: return numeric_operation::subtract;
+				case instruction::inst_mul: return numeric_operation::multiply;
+				case instruction::inst_div: return numeric_operation::divide;
+				case instruction::inst_mod: return numeric_operation::remainder;
+				case instruction::inst_and: return numeric_operation::and_bits;
+				case instruction::inst_or: return numeric_operation::or_bits;
+				case instruction::inst_xor: return numeric_operation::xor_bits;
+				case instruction::inst_shl: return numeric_operation::shift_left;
+				case instruction::inst_shr: return numeric_operation::shift_right;
+				case instruction::inst_lt: return numeric_operation::less;
+				case instruction::inst_le: return numeric_operation::less_equal;
+				case instruction::inst_gt: return numeric_operation::greater;
+				case instruction::inst_ge: return numeric_operation::greater_equal;
+				case instruction::inst_neg: return numeric_operation::negate;
+				case instruction::inst_not: return numeric_operation::complement;
 				default: return {};
 				}
 			}
@@ -477,17 +483,31 @@ namespace
 					if (args[0]->type()->kind == type_kind_t::enum_)
 						write(opcode::conv_i32_);
 					else
-						write(opcode::convert_integer_, static_cast<std::uint32_t>(inst.result_type->base_type));
+						write(inst.result_type->is_floating() ? opcode::convert_floating_ : opcode::convert_integer_,
+							static_cast<std::uint32_t>(inst.result_type->base_type));
 					break;
 				default:
 					for (const auto &arg : args)
 						load(*arg);
-					if (const auto op = wide_integer_operation(inst.opcode());
-						op && args[0]->type()->is_integer() && args[0]->type()->base_type != basetype_t::int32_)
-						write(args.size() == 1 ? opcode::wide_integer_unary_ : opcode::wide_integer_binary_,
-							static_cast<std::uint32_t>(*op));
-					else
-						write(stack_opcode(inst));
+					if (const auto op = numeric_operation_for(inst.opcode()))
+					{
+						const auto type = args[0]->type();
+						if (type->is_floating())
+						{
+							if (*op == numeric_operation::negate)
+								write(opcode::floating_negate_);
+							else
+								write(opcode::floating_binary_, static_cast<std::uint32_t>(*op));
+							break;
+						}
+						if (type->is_integer() && type->base_type != basetype_t::int32_)
+						{
+							write(args.size() == 1 ? opcode::wide_integer_unary_ : opcode::wide_integer_binary_,
+								static_cast<std::uint32_t>(*op));
+							break;
+						}
+					}
+					write(stack_opcode(inst));
 					break;
 				}
 				if (inst.result)

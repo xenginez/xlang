@@ -472,6 +472,10 @@ namespace x
 		wide_integer_binary_,
 		wide_integer_unary_,
 		convert_integer_,
+		ldc_floating_,
+		floating_binary_,
+		floating_negate_,
+		convert_floating_,
 	};
 
 	enum class cast_mode

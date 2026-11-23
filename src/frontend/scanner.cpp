@@ -224,6 +224,17 @@ x::token x::scanner::scan_number()
 		}
 	}
 
+	if (peek() == U'e' || peek() == U'E')
+	{
+		push(value, get());
+		if (peek() == U'+' || peek() == U'-')
+			push(value, get());
+		if (!is_digit(peek()))
+			return {x::token_t::unknown, "expected digits in floating-point exponent", _path, start_line, start_column};
+		while (is_digit(peek()))
+			push(value, get());
+	}
+
 	return {x::token_t::number, value, _path, start_line, start_column};
 }
 

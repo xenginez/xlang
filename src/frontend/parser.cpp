@@ -2499,7 +2499,13 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 	{
 		auto tk = get();
 		auto literal = std::make_shared<x::floating_literal>(tk.line(), tk.column());
-		literal->value = std::stod(tk.value());
+		const auto value = tk.value();
+		const auto result = std::from_chars(value.data(), value.data() + value.size(), literal->value);
+		if (result.ec != std::errc{} || result.ptr != value.data() + value.size())
+		{
+			error("floating-point literal is out of range");
+			return nullptr;
+		}
 		return literal;
 	}
 	else if (peek().is_string())

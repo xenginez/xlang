@@ -1,7 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 #include "global.h"
@@ -48,7 +52,68 @@ namespace x
 		return nullptr;
 	}
 
-	enum class integer_operation : std::uint32_t
+	struct floating_format
+	{
+		basetype_t type;
+		std::string_view name;
+		unsigned precision;
+		int subnormal_exponent;
+		double max_value;
+	};
+
+	inline constexpr floating_format floating_formats[] = {
+		{basetype_t::float16_, "float16", 11, -24, 65504.0},
+		{basetype_t::float32_, "float32", 24, -149, 0x1.fffffep127},
+		{basetype_t::float64_, "float64", 53, -1074, std::numeric_limits<double>::max()},
+	};
+
+	constexpr const floating_format *floating_format_of(basetype_t type)
+	{
+		for (const auto &format : floating_formats)
+			if (format.type == type)
+				return &format;
+		return nullptr;
+	}
+
+	inline std::optional<double> round_floating(const floating_format &format, double value)
+	{
+		if (!std::isfinite(value))
+			return {};
+		if (format.type == basetype_t::float64_ || value == 0.0)
+			return value;
+
+		// Round on the destination's binary grid, including subnormals.
+		int exponent;
+		std::frexp(value, &exponent);
+		const auto step = std::ldexp(1.0, std::max(format.subnormal_exponent,
+			exponent - static_cast<int>(format.precision)));
+		const auto scaled = std::abs(value) / step;
+		auto mantissa = std::floor(scaled);
+		const auto fraction = scaled - mantissa;
+		if (fraction > 0.5 || (fraction == 0.5 && std::fmod(mantissa, 2.0) != 0.0))
+			++mantissa;
+		const auto rounded = mantissa * step;
+		if (rounded > format.max_value)
+			return {};
+		return std::copysign(rounded, value);
+	}
+
+	inline double integer_to_floating(const floating_format &format, std::uint64_t magnitude, bool negative)
+	{
+		const auto width = static_cast<unsigned>(std::bit_width(magnitude));
+		if (width <= format.precision)
+			return negative ? -static_cast<double>(magnitude) : static_cast<double>(magnitude);
+		const auto shift = width - format.precision;
+		const auto midpoint = std::uint64_t{1} << (shift - 1);
+		auto mantissa = magnitude >> shift;
+		const auto remainder = magnitude & ((midpoint << 1) - 1);
+		if (remainder > midpoint || (remainder == midpoint && (mantissa & 1)))
+			++mantissa;
+		const auto rounded = std::ldexp(static_cast<double>(mantissa), shift);
+		return negative ? -rounded : rounded;
+	}
+
+	enum class numeric_operation : std::uint32_t
 	{
 		add, subtract, multiply, divide, remainder,
 		and_bits, or_bits, xor_bits, shift_left, shift_right,

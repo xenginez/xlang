@@ -174,7 +174,7 @@ bool x::token::is_boolean() const
 
 bool x::token::is_integer() const
 {
-	return _type == x::token_t::number && _value.find('.') == std::string_view::npos;
+	return _type == x::token_t::number && _value.find_first_of(".eE") == std::string_view::npos;
 }
 
 bool x::token::is_unsigned() const
@@ -184,7 +184,7 @@ bool x::token::is_unsigned() const
 
 bool x::token::is_floating() const
 {
-	return _type == x::token_t::number && _value.find('.') != std::string_view::npos;
+	return _type == x::token_t::number && _value.find_first_of(".eE") != std::string_view::npos;
 }
 
 bool x::token::is_literal() const

@@ -190,6 +190,8 @@ namespace
 			{
 				if (const auto *integer = integer_format_of(base->type_kind))
 					return _module->find_type(integer->name);
+				if (const auto *floating = floating_format_of(base->type_kind))
+					return _module->find_type(floating->name);
 				switch (base->type_kind)
 				{
 				case basetype_t::bool_: return _module->type_bool;
@@ -1594,9 +1596,40 @@ namespace
 				integer_magnitude(*unary->operand).has_value();
 		}
 
+		static bool is_floating_literal(const ast_node &node)
+		{
+			if (node.ast_type() == astnode_t::floating_literal)
+				return true;
+			const auto *unary = dynamic_cast<const unary_expression *>(&node);
+			return unary && (unary->op == operator_t::add_ || unary->op == operator_t::sub_) &&
+				unary->operand->ast_type() == astnode_t::floating_literal;
+		}
+
+		static bool is_numeric(const std::shared_ptr<hir_type> &type)
+		{
+			return type && (type->is_integer() || type->is_floating());
+		}
+
+		std::shared_ptr<hir_literal_expr> floating(const ast_node &node, double value,
+			const std::shared_ptr<hir_type> &expected)
+		{
+			auto type = expected && expected->is_floating() ? expected : _module->type_float64;
+			const auto &format = *floating_format_of(type->base_type);
+			const auto rounded = round_floating(format, value);
+			if (!rounded)
+				fail(node, std::format("floating-point literal is out of range for {}", format.name));
+			auto result = at<hir_literal_expr>(node);
+			result->value = *rounded;
+			result->literal_type = format.type;
+			result->result_type = std::move(type);
+			return result;
+		}
+
 		std::shared_ptr<hir_literal_expr> integer(const ast_node &node, std::uint64_t magnitude, bool negative,
 			const std::shared_ptr<hir_type> &expected)
 		{
+			if (expected && expected->is_floating())
+				return floating(node, integer_to_floating(*floating_format_of(expected->base_type), magnitude, negative), expected);
 			auto type = expected && expected->is_integer() ? expected : _module->type_int32;
 			const auto &format = *integer_format_of(type->base_type);
 			if (magnitude > format.max_magnitude(negative) || (negative && !format.is_signed))
@@ -1690,8 +1723,9 @@ namespace
 				{
 					const auto &expected = function->parameters[i]->type;
 					auto argument = inferred[i];
-					const bool contextual_integer = expected->is_integer() && is_integer_literal(*arguments[i]);
-					if (!argument || (contextual_integer && !assignable(argument->result_type, expected)))
+					const bool contextual_number = (is_numeric(expected) && is_integer_literal(*arguments[i])) ||
+						(expected->is_floating() && is_floating_literal(*arguments[i]));
+					if (!argument || (contextual_number && !assignable(argument->result_type, expected)))
 					{
 						auto [entry, inserted] = contextual[i].try_emplace(expected.get());
 						if (inserted)
@@ -1700,7 +1734,7 @@ namespace
 							catch (const diagnostic_error &) {}
 						}
 						argument = entry->second;
-						if (contextual_integer)
+						if (contextual_number)
 							++possible.contextual_literals;
 					}
 					if (!argument || !assignable(argument->result_type, expected))
@@ -2069,6 +2103,8 @@ namespace
 			{
 			case astnode_t::integer_literal: case astnode_t::unsigned_literal:
 				return integer(source, *integer_magnitude(source), false, expected);
+			case astnode_t::floating_literal:
+				return floating(source, static_cast<const floating_literal &>(source).value, expected);
 			case astnode_t::true_expression:
 			case astnode_t::false_expression:
 			{
@@ -2163,12 +2199,12 @@ namespace
 				const auto from = node->operand->result_type;
 				const auto to = node->target_type;
 				const bool reference_types = object_reference(from) && object_reference(to);
-				const bool integer_types = from->is_integer() && to->is_integer();
+				const bool numeric_types = is_numeric(from) && is_numeric(to);
 				if (input.mode != cast_mode::checked_ && !reference_types)
 					fail(input, "'is' and 'as' require class or interface types");
-				if (!reference_types && !integer_types && !((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
+				if (!reference_types && !numeric_types && !((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
 					(from->kind == type_kind_t::enum_ && to == _module->type_int32)))
-					fail(input, "casts require integer types, object references or a conversion between int32 and an enum");
+					fail(input, "casts require numeric types, object references or a conversion between int32 and an enum");
 				node->result_type = input.mode == cast_mode::test_ ? _module->type_bool : to;
 				return node;
 			}
@@ -2225,7 +2261,11 @@ namespace
 						break;
 					[[fallthrough]];
 				case operator_t::subassign_: case operator_t::mulassign_:
-				case operator_t::divassign_: case operator_t::modassign_:
+				case operator_t::divassign_:
+					if (!is_numeric(node->result_type))
+						require_type(source, node->result_type, _module->type_int32);
+					break;
+				case operator_t::modassign_:
 				case operator_t::andassign_: case operator_t::orassign_: case operator_t::xorassign_:
 				case operator_t::sleftassign_: case operator_t::srightassign_:
 					if (!node->result_type->is_integer())
@@ -2281,7 +2321,7 @@ namespace
 				[[fallthrough]];
 			case operator_t::add_: case operator_t::sub_: case operator_t::bitnot_:
 				node->result_type = node->operand->result_type;
-				if (!node->result_type->is_integer())
+				if (!is_numeric(node->result_type) || (input.op == operator_t::bitnot_ && !node->result_type->is_integer()))
 					require_type(input, node->result_type, _module->type_int32);
 				if (input.op == operator_t::sub_ && node->result_type->is_unsigned())
 					fail(input, "unary '-' requires a signed integer");
@@ -2303,12 +2343,15 @@ namespace
 			}
 			else
 			{
-				auto context = expected && expected->is_integer() ? expected : nullptr;
-				if (!context && is_integer_literal(*input.left) && !is_integer_literal(*input.right))
+				auto context = is_numeric(expected) ? expected : nullptr;
+				if (!context && is_integer_literal(*input.left) && is_floating_literal(*input.right))
+					context = _module->type_float64;
+				if (!context && (is_integer_literal(*input.left) || is_floating_literal(*input.left)) &&
+					!is_integer_literal(*input.right) && !is_floating_literal(*input.right))
 				{
 					try { node->right = expression(*input.right); }
 					catch (const diagnostic_error &) {}
-					if (node->right && node->right->result_type->is_integer())
+					if (node->right && is_numeric(node->right->result_type))
 						context = node->right->result_type;
 				}
 				node->left = expression(*input.left, context);
@@ -2317,7 +2360,7 @@ namespace
 				std::array inferred{node->left, node->right};
 				if (auto custom = lower_custom_operator(input, input.op, arguments, inferred))
 					return custom;
-				node->right = inferred[1] && !is_integer_literal(*input.right) ? inferred[1]
+				node->right = inferred[1] && !is_integer_literal(*input.right) && !is_floating_literal(*input.right) ? inferred[1]
 					: expression(*input.right, node->left->result_type);
 			}
 			node->op = input.op;
@@ -2335,7 +2378,12 @@ namespace
 				}
 				[[fallthrough]];
 			case operator_t::sub_: case operator_t::mul_:
-			case operator_t::div_: case operator_t::mod_:
+			case operator_t::div_:
+				if (!is_numeric(type))
+					require_type(input, type, _module->type_int32);
+				node->result_type = type;
+				break;
+			case operator_t::mod_:
 			case operator_t::bitand_: case operator_t::bitor_: case operator_t::bitxor_:
 			case operator_t::sleft_: case operator_t::sright_:
 				if (!type->is_integer())
@@ -2343,7 +2391,7 @@ namespace
 				node->result_type = type;
 				break;
 			case operator_t::less_: case operator_t::lessequal_: case operator_t::gre_: case operator_t::greequal_:
-				if (!type->is_integer())
+				if (!is_numeric(type))
 					require_type(input, type, _module->type_int32);
 				node->result_type = _module->type_bool;
 				break;

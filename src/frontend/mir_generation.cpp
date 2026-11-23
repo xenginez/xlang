@@ -536,6 +536,8 @@ namespace
 					return _builder.create_const_int(*number, type);
 				if (const auto *number = std::get_if<std::uint64_t>(&literal.value))
 					return _builder.create_const_uint(*number, type);
+				if (const auto *number = std::get_if<double>(&literal.value))
+					return _builder.create_const_float(*number, type);
 				switch (literal.literal_type)
 				{
 				case basetype_t::bool_:
@@ -608,7 +610,7 @@ namespace
 				const auto &cast = static_cast<const hir_cast_expr &>(node);
 				auto type = _target.parent()->find_type(cast.target_type->fullname);
 				auto value = expression(*cast.operand);
-				if (type->is_integer())
+				if (type->is_integer() || type->is_floating())
 					return _builder.create_conv(value, type)->result;
 				return _builder.create_cast(value, type, cast.mode)->result;
 			}
@@ -632,7 +634,8 @@ namespace
 				{
 					const auto target = location(*input.operand);
 					auto old = load(target);
-					auto one = _builder.create_const_int(1, old->type());
+					operand one = old->type()->is_floating()
+						? _builder.create_const_float(1.0, old->type()) : _builder.create_const_int(1, old->type());
 					auto result = binary(input.op == operator_t::inc_ ? operator_t::add_ : operator_t::sub_, old, one);
 					store(target, result);
 					return input.is_prefix ? result : old;

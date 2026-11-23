@@ -1533,3 +1533,47 @@ expect_command(1 "" "uint16 arithmetic overflow" "${X}" run integer_cast_overflo
 file(WRITE "${work}/integer_shift_width.x" "func main() { var x: uint8 = 1; x <<= 8; }")
 expect_command(0 "" "^$" "${XC}" integer_shift_width.x)
 expect_command(1 "" "shift count is out of range for integer width" "${X}" run integer_shift_width.xmod)
+
+file(WRITE "${work}/floating_widths.x" [=[
+var const exact: float16 = 1.00048828125;
+func size(n: float32) -> int32 { return cast<int32>(n); }
+func which(n: float32) -> int32 { return 0; }
+func which(n: float64) -> int32 { return cast<int32>(n); }
+class Grid { public var cell: float16; }
+
+func main() -> int32 {
+	var grid = Grid();
+	if (grid.cell != 0 || exact != 1.0 || -exact != -1.0) { return 0; }
+	grid.cell += 0.000000059604644775390625;
+	if (grid.cell == 0.0) { return 0; }
+	var f: float32 = 16777217;
+	var g: float32 = (2.0 + 2) / 2;
+	if (f != 16777216 || g != 2 || 0.5 >= g) { return 0; }
+	g++;
+	var values: float64[] = [1e-3, 2E+1];
+	var negative = cast<int64>(-3.9);
+	var wide: uint64 = 16777219;
+	if (negative != -3 || cast<float32>(wide) != 16777220 || values[0] + 1 != 1.001) { return 0; }
+	return size(g) + which(values[1] + 19);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" floating_widths.x)
+expect_command(42 "" "^$" "${X}" run floating_widths.xmod)
+
+file(WRITE "${work}/float_literal_range.x" "func main() { var x: float16 = 65520.0; }")
+expect_command(1 "" "floating-point literal is out of range for float16" "${XC}" float_literal_range.x)
+
+file(WRITE "${work}/float_overflow.x" "func main() { var x: float32 = 3e38; x *= 2; }")
+expect_command(0 "" "^$" "${XC}" float_overflow.x)
+expect_command(1 "" "float32 arithmetic overflow" "${X}" run float_overflow.xmod)
+
+file(WRITE "${work}/float_zero.x" "func main() { var x: float64 = 1.0; x /= -0.0; }")
+expect_command(0 "" "^$" "${XC}" float_zero.x)
+expect_command(1 "" "division by zero" "${X}" run float_zero.xmod)
+
+file(WRITE "${work}/float_unsigned_range.x" "func main() { var n = cast<uint64>(18446744073709551616.0); }")
+expect_command(0 "" "^$" "${XC}" float_unsigned_range.x)
+expect_command(1 "" "uint64 arithmetic overflow" "${X}" run float_unsigned_range.xmod)
+
+file(WRITE "${work}/float_exponent.x" "func main() { var n = 1e+; }")
+expect_command(1 "" "expected digits in floating-point exponent" "${XC}" float_exponent.x)
