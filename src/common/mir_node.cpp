@@ -328,6 +328,7 @@ bool x::mir_instruction::is_terminator() const
 	case x::mirnode_t::inst_jnz:
 	case x::mirnode_t::inst_throw:
 	case x::mirnode_t::inst_rethrow:
+	case x::mirnode_t::inst_ret_cleanup:
 		return true;
 	default:
 		return false;
@@ -1079,6 +1080,31 @@ std::shared_ptr<x::mir_instruction> x::mir_builder::create_rethrow()
 {
 	auto inst = std::make_shared<mir_instruction>(x::mirnode_t::inst_rethrow);
 	return insert_instruction(inst);
+}
+
+void x::mir_builder::create_exception_control(mirnode_t opcode, mir_basic_block *target)
+{
+	auto inst = std::make_shared<mir_instruction>(opcode);
+	if (target)
+		inst->operands.push_back(create_label(target));
+	insert_instruction(inst);
+}
+
+std::shared_ptr<x::mir_operand> x::mir_builder::create_caught_exception()
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_caught_exception);
+	create_result(inst, _function->parent()->type_object);
+	return insert_instruction(inst)->result;
+}
+
+std::shared_ptr<x::mir_operand> x::mir_builder::create_exception_matches(
+	std::shared_ptr<x::mir_operand> value, std::shared_ptr<x::mir_type> type)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_exception_matches);
+	inst->operands.push_back(std::move(value));
+	inst->type_operand = std::move(type);
+	create_result(inst, _function->parent()->type_bool);
+	return insert_instruction(inst)->result;
 }
 
 // Operand creation helpers

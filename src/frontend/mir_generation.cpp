@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <format>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -43,18 +44,30 @@ namespace
 				_builder.create_jmp(target);
 		}
 
-		void emit_defers(std::size_t remaining_scopes)
+		void leave_scopes(std::size_t remaining_scopes)
 		{
-			for (auto scope = _defer_scopes.size(); scope > remaining_scopes; --scope)
+			for (auto scope = _scope_handlers.size(); scope > remaining_scopes; --scope)
 			{
-				for (auto index = _defer_scopes[scope - 1].size(); index > 0; --index)
+				for (auto *cleanup : _scope_handlers[scope - 1] | std::views::reverse)
 				{
-					const auto *cleanup = _defer_scopes[scope - 1][index - 1];
-					statement(*cleanup);
-					if (!_builder.current_block())
-						return;
+					_builder.create_exception_control(mirnode_t::inst_leave_handler);
+					if (cleanup)
+						_builder.create_exception_control(mirnode_t::inst_call_cleanup, cleanup);
 				}
 			}
+		}
+
+		void register_cleanup(const hir_statement &body)
+		{
+			auto *origin = _builder.current_block();
+			auto *cleanup = _target.create_basic_block("cleanup");
+			_builder.set_insert_point(cleanup);
+			statement(body);
+			if (_builder.current_block())
+				_builder.create_exception_control(mirnode_t::inst_ret_cleanup);
+			_builder.set_insert_point(origin);
+			_builder.create_exception_control(mirnode_t::inst_enter_cleanup, cleanup);
+			_scope_handlers.back().push_back(cleanup);
 		}
 
 		operand local_slot(const hir_local_stmt &local, const std::shared_ptr<mir_type> &type)
@@ -72,7 +85,7 @@ namespace
 			switch (node.kind())
 			{
 			case hirnode_t::stmt_block:
-				_defer_scopes.emplace_back();
+				_scope_handlers.emplace_back();
 				for (const auto &child : static_cast<const hir_block_stmt &>(node).statements)
 				{
 					if (!_builder.current_block())
@@ -80,12 +93,21 @@ namespace
 					statement(*child);
 				}
 				if (_builder.current_block())
-					emit_defers(_defer_scopes.size() - 1);
-				_defer_scopes.pop_back();
+					leave_scopes(_scope_handlers.size() - 1);
+				_scope_handlers.pop_back();
 				return;
 			case hirnode_t::stmt_defer:
-				_defer_scopes.back().push_back(static_cast<const hir_defer_stmt &>(node).body.get());
+				register_cleanup(*static_cast<const hir_defer_stmt &>(node).body);
 				return;
+			case hirnode_t::stmt_try:
+				lower_try(static_cast<const hir_try_stmt &>(node));
+				return;
+			case hirnode_t::stmt_throw:
+			{
+				const auto &input = static_cast<const hir_throw_stmt &>(node);
+				_builder.create_throw(input.exception ? expression(*input.exception) : _caught_exceptions.back());
+				break;
+			}
 			case hirnode_t::stmt_local:
 			{
 				const auto &local = static_cast<const hir_local_stmt &>(node);
@@ -114,7 +136,7 @@ namespace
 			case hirnode_t::stmt_break:
 			{
 				const auto target = _control_targets.back();
-				emit_defers(target.scope_count);
+				leave_scopes(target.scope_count);
 				jump_if_reachable(target.exit);
 				break;
 			}
@@ -122,7 +144,7 @@ namespace
 			{
 				const auto target = *std::find_if(_control_targets.rbegin(), _control_targets.rend(),
 					[](const control_target &scope) { return scope.continue_target != nullptr; });
-				emit_defers(target.scope_count);
+				leave_scopes(target.scope_count);
 				jump_if_reachable(target.continue_target);
 				break;
 			}
@@ -130,9 +152,7 @@ namespace
 			{
 				const auto &value = static_cast<const hir_return_stmt &>(node).value;
 				auto result = value ? expression(*value) : operand{};
-				emit_defers(0);
-				if (!_builder.current_block())
-					break;
+				leave_scopes(0);
 				if (result)
 					_builder.create_ret(result);
 				else
@@ -146,6 +166,69 @@ namespace
 				throw std::logic_error("unsupported HIR statement in MIR generation");
 			}
 			_builder.set_insert_point(nullptr);
+		}
+
+		void lower_try(const hir_try_stmt &node)
+		{
+			if (node.finally_block)
+			{
+				_scope_handlers.emplace_back();
+				register_cleanup(*node.finally_block->body);
+			}
+			if (node.catch_blocks.empty())
+				statement(*node.try_block);
+			else
+				lower_catch(node);
+			if (node.finally_block)
+			{
+				if (_builder.current_block())
+					leave_scopes(_scope_handlers.size() - 1);
+				_scope_handlers.pop_back();
+			}
+		}
+
+		void lower_catch(const hir_try_stmt &node)
+		{
+			auto *handler = _target.create_basic_block("catch");
+			auto *exit = _target.create_basic_block("try.end");
+			_builder.create_exception_control(mirnode_t::inst_enter_catch, handler);
+			_scope_handlers.push_back({nullptr});
+			statement(*node.try_block);
+			if (_builder.current_block())
+			{
+				leave_scopes(_scope_handlers.size() - 1);
+				_builder.create_jmp(exit);
+			}
+			_scope_handlers.pop_back();
+			_builder.set_insert_point(handler);
+			auto exception = _builder.create_caught_exception();
+			_caught_exceptions.push_back(exception);
+			for (const auto &clause : node.catch_blocks)
+			{
+				mir_basic_block *next = nullptr;
+				if (clause->exception_type)
+				{
+					auto type = _target.parent()->find_type(clause->exception_type->fullname);
+					auto matches = _builder.create_exception_matches(exception, type);
+					auto *match = _target.create_basic_block("catch.match");
+					next = _target.create_basic_block("catch.next");
+					_builder.create_jz(matches, match, next);
+					_builder.set_insert_point(match);
+					if (!clause->exception_name.empty())
+					{
+						auto slot = _target.create_local(clause->exception_name, type);
+						_builder.create_store(slot, exception);
+						_variables.emplace(clause.get(), std::move(slot));
+					}
+				}
+				statement(*clause->body);
+				jump_if_reachable(exit);
+				_builder.set_insert_point(next);
+			}
+			_caught_exceptions.pop_back();
+			if (_builder.current_block())
+				_builder.create_throw(exception);
+			finish_branch(exit);
 		}
 
 		void lower_if(const hir_if_stmt &node)
@@ -190,7 +273,7 @@ namespace
 			_builder.create_jz(value, body, exit);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({condition_block, exit, _defer_scopes.size()});
+			_control_targets.push_back({condition_block, exit, _scope_handlers.size()});
 			statement(*node.body);
 			_control_targets.pop_back();
 			jump_if_reachable(condition_block);
@@ -215,7 +298,7 @@ namespace
 			_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({test, exit, _defer_scopes.size()});
+			_control_targets.push_back({test, exit, _scope_handlers.size()});
 			statement(*node.body);
 			_control_targets.pop_back();
 			jump_if_reachable(test);
@@ -280,7 +363,7 @@ namespace
 				_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({increment, exit, _defer_scopes.size()});
+			_control_targets.push_back({increment, exit, _scope_handlers.size()});
 			execute_body();
 			_control_targets.pop_back();
 			jump_if_reachable(increment);
@@ -302,7 +385,7 @@ namespace
 		{
 			auto selector = expression(*node.condition);
 			auto *exit = _target.create_basic_block("switch.end");
-			_control_targets.push_back({nullptr, exit, _defer_scopes.size()});
+			_control_targets.push_back({nullptr, exit, _scope_handlers.size()});
 
 			for (const auto &branch : node.cases)
 			{
@@ -591,7 +674,8 @@ namespace
 		const global_slots &_globals;
 		std::unordered_map<const hir_node *, operand> _variables;
 		std::vector<control_target> _control_targets;
-		std::vector<std::vector<const hir_statement *>> _defer_scopes;
+		std::vector<std::vector<mir_basic_block *>> _scope_handlers;
+		std::vector<operand> _caught_exceptions;
 	};
 }
 

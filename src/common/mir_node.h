@@ -489,6 +489,9 @@ namespace x
 		// Exception operations
 		std::shared_ptr<mir_instruction> create_throw(std::shared_ptr<mir_operand> exception);
 		std::shared_ptr<mir_instruction> create_rethrow();
+		void create_exception_control(mirnode_t opcode, mir_basic_block *target = nullptr);
+		std::shared_ptr<mir_operand> create_caught_exception();
+		std::shared_ptr<mir_operand> create_exception_matches(std::shared_ptr<mir_operand> value, std::shared_ptr<mir_type> type);
 
 	public:
 		// Operand creation helpers

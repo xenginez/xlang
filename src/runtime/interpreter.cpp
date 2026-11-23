@@ -128,6 +128,7 @@ namespace
 		case opcode::callinterface_:
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
 		case opcode::isinst_: case opcode::trycast_:
+		case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::exception_matches_:
 			return {op, read_u32(code, offset)};
 		case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
 		case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
@@ -135,6 +136,7 @@ namespace
 		case opcode::and_: case opcode::or_: case opcode::xor_: case opcode::not_:
 		case opcode::shl_: case opcode::shr_:
 		case opcode::concat_str_:
+		case opcode::throw_: case opcode::leave_handler_: case opcode::ret_cleanup_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
 		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_: case opcode::conv_i32_:
 			return {op};
@@ -316,7 +318,11 @@ namespace
 					invalid("invalid field index");
 				break;
 			case opcode::jmp_: case opcode::jz_:
+			case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_:
 				jumps.push_back(arg);
+				break;
+			case opcode::exception_matches_:
+				read_type(mod, arg);
 				break;
 			default: break;
 			}
@@ -601,6 +607,8 @@ namespace
 				}
 				case opcode::ret_:
 				{
+					if (!frame.handlers.empty() || !frame.cleanups.empty())
+						invalid("return with active exception handlers");
 					const auto result = frame.target->result;
 					const auto expects_value = result.base != basetype_t::void_;
 					if (_stack.size() - frame.stack_base != static_cast<std::size_t>(expects_value))
@@ -617,6 +625,45 @@ namespace
 						return expects_value ? std::get<std::int32_t>(returned) : 0;
 					if (expects_value)
 						push(returned);
+					break;
+				}
+				case opcode::enter_catch_: case opcode::enter_cleanup_:
+					if (frame.handlers.size() >= max_frames)
+						invalid("exception handler limit exceeded");
+					frame.handlers.push_back({static_cast<int>(arg), _stack.size(), frame.cleanups.size(),
+						op == opcode::enter_cleanup_});
+					break;
+				case opcode::leave_handler_:
+					if (frame.handlers.empty() || frame.handlers.back().cleanup_depth != frame.cleanups.size())
+						invalid("no active handler to leave");
+					frame.handlers.pop_back();
+					break;
+				case opcode::throw_:
+					throw_exception(pop());
+					break;
+				case opcode::call_cleanup_:
+					enter_cleanup(frame, static_cast<int>(arg), std::nullopt);
+					break;
+				case opcode::ret_cleanup_:
+				{
+					if (frame.cleanups.empty() || frame.cleanups.back().stack_size != _stack.size() ||
+						frame.cleanups.back().handler_count != frame.handlers.size())
+						invalid("invalid cleanup return");
+					auto resume = std::move(frame.cleanups.back());
+					frame.cleanups.pop_back();
+					frame.pc = resume.pc;
+					if (resume.exception)
+						throw_exception(std::move(*resume.exception));
+					break;
+				}
+				case opcode::exception_matches_:
+				{
+					const auto input = pop();
+					const auto type = read_type(_module, arg);
+					if (const auto *object = std::get_if<object_ref>(&input); object && type.object_index)
+						push(*object && class_is_a(_module, (*object)->type_index, *type.object_index));
+					else
+						push(type_of(input) == type);
 					break;
 				}
 				case opcode::eq_: case opcode::ne_:
@@ -780,6 +827,22 @@ namespace
 			return object->fields[offset];
 		}
 
+		struct exception_handler
+		{
+			int pc;
+			std::size_t stack_size;
+			std::size_t cleanup_depth;
+			bool is_cleanup;
+		};
+
+		struct cleanup_return
+		{
+			int pc;
+			std::size_t stack_size;
+			std::size_t handler_count;
+			std::optional<value> exception;
+		};
+
 		struct frame
 		{
 			const function *target;
@@ -787,7 +850,48 @@ namespace
 			std::vector<value> arguments;
 			std::vector<value> locals;
 			int pc = code_start;
+			std::vector<exception_handler> handlers;
+			std::vector<cleanup_return> cleanups;
 		};
+
+		void enter_cleanup(frame &target, int address, std::optional<value> exception)
+		{
+			if (target.cleanups.size() >= max_frames)
+				invalid("cleanup stack limit exceeded");
+			target.cleanups.push_back({target.pc, _stack.size(), target.handlers.size(), std::move(exception)});
+			target.pc = address;
+		}
+
+		void throw_exception(value exception)
+		{
+			while (!_frames.empty())
+			{
+				auto &current = _frames.back();
+				if (!current.handlers.empty())
+				{
+					const auto handler = current.handlers.back();
+					current.handlers.pop_back();
+					if (_stack.size() < handler.stack_size || current.cleanups.size() < handler.cleanup_depth)
+						invalid("invalid exception handler state");
+					_stack.resize(handler.stack_size);
+					current.cleanups.resize(handler.cleanup_depth);
+					if (handler.is_cleanup)
+						enter_cleanup(current, handler.pc, std::move(exception));
+					else
+					{
+						current.pc = handler.pc;
+						push(std::move(exception));
+					}
+					return;
+				}
+				_stack.resize(current.stack_base);
+				_slot_count -= current.locals.size() + current.arguments.size();
+				_frames.pop_back();
+			}
+			if (const auto *text = std::get_if<string_value>(&exception))
+				throw std::runtime_error("uncaught exception: " + std::string(text->text));
+			invalid("uncaught exception");
+		}
 
 		void allocate_array(basetype_t element_type)
 		{

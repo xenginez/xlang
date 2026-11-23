@@ -1638,6 +1638,8 @@ std::shared_ptr<x::statement> x::parser::parse_throw_statement()
 	}
 
 	auto throw_node = std::make_shared<x::throw_statement>(prev().line(), prev().column());
+	if (match(x::operator_t::semicolon_))
+		return throw_node;
 
 	auto expression = parse_expression();
 	if (!expression)

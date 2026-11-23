@@ -169,7 +169,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::trycast_) < 256);
+				static_assert(static_cast<unsigned>(opcode::exception_matches_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -370,6 +370,32 @@ namespace
 				case instruction::inst_trycast:
 					load(*args[0]);
 					write(opcode::trycast_, _owner.type_index(*inst.type_operand));
+					break;
+				case instruction::inst_enter_catch:
+					jump(opcode::enter_catch_, *args[0]);
+					return;
+				case instruction::inst_enter_cleanup:
+					jump(opcode::enter_cleanup_, *args[0]);
+					return;
+				case instruction::inst_call_cleanup:
+					jump(opcode::call_cleanup_, *args[0]);
+					return;
+				case instruction::inst_leave_handler:
+					write(opcode::leave_handler_);
+					return;
+				case instruction::inst_ret_cleanup:
+					write(opcode::ret_cleanup_);
+					return;
+				case instruction::inst_throw:
+					load(*args[0]);
+					write(opcode::throw_);
+					return;
+				case instruction::inst_caught_exception:
+					// Unwinding puts the thrown value on the handler's operand stack.
+					break;
+				case instruction::inst_exception_matches:
+					load(*args[0]);
+					write(opcode::exception_matches_, _owner.type_index(*inst.type_operand));
 					break;
 				default:
 					for (const auto &arg : args)

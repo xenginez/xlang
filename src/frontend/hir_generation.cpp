@@ -1222,6 +1222,8 @@ namespace
 			{
 				if (_in_defer)
 					fail(source, "'return' cannot leave a defer block");
+				if (_in_finally)
+					fail(source, "'return' cannot leave a finally block");
 				const auto &input = static_cast<const return_statement &>(source);
 				auto node = at<hir_return_stmt>(source);
 				if (input.expressions.size() > 1)
@@ -1246,6 +1248,25 @@ namespace
 				_loop_depth = loops;
 				return node;
 			}
+			case astnode_t::throw_statement:
+			{
+				auto node = at<hir_throw_stmt>(source);
+				const auto &input = static_cast<const throw_statement &>(source);
+				if (!input.expression)
+				{
+					if (_catch_depth == 0)
+						fail(source, "'throw;' requires a catch block");
+				}
+				else
+				{
+					node->exception = expression(*input.expression);
+					if (node->exception->result_type->is_void())
+						fail(source, "cannot throw a void expression");
+				}
+				return node;
+			}
+			case astnode_t::try_statement:
+				return lower_try(static_cast<const try_statement &>(source));
 			default:
 				if (dynamic_cast<const x::expression *>(&source))
 				{
@@ -1255,6 +1276,57 @@ namespace
 				}
 				fail(source, "unsupported statement");
 			}
+		}
+
+		std::shared_ptr<hir_statement> lower_try(const try_statement &input)
+		{
+			if (input.catch_clauses.empty() && !input.finally_clause)
+				fail(input, "'try' requires a catch or finally block");
+			auto node = at<hir_try_stmt>(input);
+			node->try_block = std::static_pointer_cast<hir_block_stmt>(statement(*input.body));
+			bool exhaustive = false;
+			std::set<const hir_type *> handled;
+			for (const auto &clause : input.catch_clauses)
+			{
+				const auto &source = static_cast<const catch_statement &>(*clause);
+				auto handler = at<hir_catch_stmt>(source);
+				if (exhaustive)
+					fail(source, "a catch-all must be the last catch block");
+				_scopes.emplace_back();
+				if (source.exception_type)
+				{
+					handler->exception_type = type(*source.exception_type, false);
+					if (!handled.insert(handler->exception_type.get()).second)
+						fail(source, "duplicate catch type");
+				}
+				else
+				{
+					if (!source.exception_var.empty())
+						fail(source, "a catch variable requires a type");
+					exhaustive = true;
+				}
+				handler->exception_name = source.exception_var;
+				if (!handler->exception_name.empty())
+					_scopes.back().emplace(handler->exception_name, binding{handler.get(), handler->exception_type});
+				++_catch_depth;
+				handler->body = block(static_cast<const block_statement &>(*source.body));
+				--_catch_depth;
+				_scopes.pop_back();
+				node->catch_blocks.push_back(std::move(handler));
+			}
+			if (input.finally_clause)
+			{
+				const auto &source = static_cast<const finally_statement &>(*input.finally_clause);
+				node->finally_block = at<hir_finally_stmt>(source);
+				const auto loops = std::exchange(_loop_depth, 0);
+				const auto switches = std::exchange(_switch_depth, 0);
+				const auto inside_finally = std::exchange(_in_finally, true);
+				node->finally_block->body = std::static_pointer_cast<hir_block_stmt>(statement(*source.body));
+				_in_finally = inside_finally;
+				_switch_depth = switches;
+				_loop_depth = loops;
+			}
+			return node;
 		}
 
 		std::shared_ptr<hir_foreach_stmt> lower_foreach(const foreach_statement &input)
@@ -1865,8 +1937,10 @@ namespace
 		std::size_t _source_index = 0;
 		std::size_t _alias_depth = 0;
 		bool _in_defer = false;
+		bool _in_finally = false;
 		std::string _namespace;
 		std::size_t _loop_depth = 0;
+		std::size_t _catch_depth = 0;
 		std::size_t _switch_depth = 0;
 	};
 }

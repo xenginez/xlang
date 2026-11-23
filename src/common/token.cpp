@@ -38,6 +38,7 @@ bool x::token::is(x::keyword_t keyword) const
 			CASE(this);
 			CASE(base);
 			CASE(cast);
+			CASE(throw);
 			CASE(try);
 			CASE(catch);
 			CASE(finally);

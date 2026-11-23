@@ -40,6 +40,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `defer { ... }` 在当前作用域退出时执行。作用域内已到达的多个 `defer` 按逆序执行，包括通过 `return`、`break` 或 `continue` 退出的情况。返回值在执行清理前求值，清理代码读取局部变量当时的值。
 
+`throw value;` 可抛出有类型的值。异常跨作用域和函数传播时会执行已注册的 `defer`。用 `try { ... } catch (error: Error) { ... } finally { ... }` 处理异常，`catch` 按声明顺序匹配，类和接口按实际对象类型匹配。`catch { ... }` 捕获任意抛出的值，必须放在最后。`throw;` 在 `catch` 内重新抛出原来的值。`finally` 在正常离开和异常传播时都执行。
+
 `enum Mode { Idle, Run = 1 << 3, Stop }` 声明独立的枚举类型，使用 `Mode.Run` 访问成员。成员值为 `int32`，从零开始递增，也可用整数常量表达式和先前的成员显式指定。值相同的成员可作别名。枚举可以作参数和返回值，跨文件使用时需要 `public enum`。
 
 枚举与 `int32` 之间使用 `cast<int32>(Mode.Run)` 或 `cast<Mode>(n)` 显式转换。转入枚举时，整数必须对应声明中的一个成员值。

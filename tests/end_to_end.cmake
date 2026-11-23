@@ -1168,3 +1168,77 @@ expect_command(1 "" "assignment target must be a mutable variable" "${XC}" const
 file(WRITE "${work}/forward_global.x" "var first = second; var second: int32 = 2; func main() {}")
 expect_command(0 "" "^$" "${XC}" forward_global.x)
 expect_command(1 "" "read of uninitialized global variable" "${X}" run forward_global.xmod)
+
+file(WRITE "${work}/exceptions.x" [=[
+import "std.io" as io;
+
+interface Problem { func code() -> int32; }
+class Error : Problem { public func code() -> int32 { return 42; } }
+
+func crash() -> int32 {
+	defer { io.println("function defer"); }
+	throw Error();
+}
+
+func test() -> int32 {
+	try {
+		try {
+			defer { io.println("try defer"); }
+			return crash();
+		} catch (n: int32) {
+			return n;
+		} catch (p: Problem) {
+			if (p.code() != 42) { return 0; }
+			defer { io.println("catch defer"); }
+			throw;
+		} finally {
+			io.println("inner finally");
+		}
+	} catch (err: Error) {
+		return err.code();
+	} finally {
+		io.println("outer finally");
+	}
+}
+
+func main() -> int32 {
+	var result = 0;
+	for (var i = 0; i < 3; i++) {
+		try {
+			if (i == 0) continue;
+			if (i == 1) {
+				try { throw "original"; }
+				finally {
+					try { throw 1; }
+					catch (: int32) { io.println("cleanup caught"); }
+					throw "replacement";
+				}
+			}
+			break;
+		} catch (text: string) {
+			if (text == "replacement") { result = test(); }
+		} finally {
+			io.println("loop finally");
+		}
+	}
+	try { throw [1]; } catch { return result; }
+}
+]=])
+expect_command(0 "" "^$" "${XC}" exceptions.x)
+expect_command(42 "loop finally\ncleanup caught\nfunction defer\ntry defer\ncatch defer\ninner finally\nouter finally\nloop finally\nloop finally\n" "^$" "${X}" run exceptions.xmod)
+
+file(WRITE "${work}/uncaught.x" [=[
+import "std.io" as io;
+func main() { defer { io.println("cleanup"); } throw "failed"; }
+]=])
+expect_command(0 "" "^$" "${XC}" uncaught.x)
+expect_command(1 "cleanup\n" "uncaught exception: failed" "${X}" run uncaught.xmod)
+
+file(WRITE "${work}/unhandled_try.x" "func main() { try {} }")
+expect_command(1 "" "requires a catch or finally block" "${XC}" unhandled_try.x)
+
+file(WRITE "${work}/misplaced_rethrow.x" "func main() { throw; }")
+expect_command(1 "" "requires a catch block" "${XC}" misplaced_rethrow.x)
+
+file(WRITE "${work}/catch_order.x" "func main() { try {} catch {} catch (n: int32) {} }")
+expect_command(1 "" "catch-all must be the last" "${XC}" catch_order.x)

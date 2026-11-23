@@ -457,6 +457,12 @@ namespace x
 		isinst_,
 		trycast_,
 		concat_str_,
+		enter_catch_,
+		enter_cleanup_,
+		leave_handler_,
+		call_cleanup_,
+		ret_cleanup_,
+		exception_matches_,
 	};
 
 	enum class cast_mode
@@ -664,6 +670,13 @@ namespace x
 
 		inst_throw,
 		inst_rethrow,
+		inst_enter_catch,
+		inst_enter_cleanup,
+		inst_leave_handler,
+		inst_call_cleanup,
+		inst_ret_cleanup,
+		inst_caught_exception,
+		inst_exception_matches,
 
 		// operands
 		operand_const,
