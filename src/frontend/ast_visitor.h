@@ -89,6 +89,7 @@ namespace x
 		virtual void visit(member_expression &node);
 		virtual void visit(index_expression &node);
 		virtual void visit(array_expression &node);
+		virtual void visit(tuple_expression &node);
 		virtual void visit(object_expression &node);
 		virtual void visit(identifier_expression &node);
 		virtual void visit(cast_expression &node);
@@ -207,6 +208,7 @@ namespace x
 		void visit(member_expression &node) override;
 		void visit(index_expression &node) override;
 		void visit(array_expression &node) override;
+		void visit(tuple_expression &node) override;
 		void visit(object_expression &node) override;
 		void visit(closure_expression &node) override;
 		void visit(identifier_expression &node) override;

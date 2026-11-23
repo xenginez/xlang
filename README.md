@@ -22,6 +22,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 字符串支持用 `+` 拼接、用 `+=` 更新可变变量或成员。两个操作数都必须是字符串，`==` 比较其内容。
 
+`(42, true)` 创建一个元组，类型为 `(int32, bool)`。函数可以声明 `-> int32, bool` 并用 `return 42, true;` 返回多个值，或直接返回同类型元组。`tuple(number, flag) = pair;` 将元组按顺序赋给已有的可变目标，右侧只求值一次。相同类型的元组可逐元素比较。
+
 使用 `import "./helper.x" as helper;` 导入相对路径下的源码，然后用 `helper.funcName()` 调用其中声明为 `public` 的函数。依赖随入口文件一起编译，运行时只需要生成的模块。
 
 在模块或命名空间中可用 `using Count = int32;` 为已有类型声明别名。别名与原类型可互换，`public using` 可通过导入访问，循环别名会报编译错误。

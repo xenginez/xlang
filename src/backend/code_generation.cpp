@@ -71,6 +71,13 @@ namespace
 			types::entry item;
 			if (type.kind == type_kind_t::array_)
 				item = {types::type_t::array_, types::array_type{type_index(*type.element_type), 1}};
+			else if (type.kind == type_kind_t::tuple_)
+			{
+				types::tuple_type tuple;
+				for (const auto &element : type.element_types)
+					tuple.element_types.push_back(type_index(*element));
+				item = {types::type_t::tuple_, std::move(tuple)};
+			}
 			else if (type.kind == type_kind_t::enum_)
 				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
 			else if (type.kind == type_kind_t::interface_)
@@ -169,7 +176,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::exception_matches_) < 256);
+				static_assert(static_cast<unsigned>(opcode::ldtuple_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -396,6 +403,16 @@ namespace
 				case instruction::inst_exception_matches:
 					load(*args[0]);
 					write(opcode::exception_matches_, _owner.type_index(*inst.type_operand));
+					break;
+				case instruction::inst_newtuple:
+					for (const auto &element : args)
+						load(*element);
+					write(opcode::newtuple_, _owner.type_index(*inst.result_type));
+					break;
+				case instruction::inst_ldtuple:
+					load(*args[0]);
+					write(opcode::ldtuple_, static_cast<std::uint32_t>(
+						std::get<std::int64_t>(static_cast<const mir_const_operand &>(*args[1]).value)));
 					break;
 				default:
 					for (const auto &arg : args)

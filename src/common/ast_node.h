@@ -75,6 +75,7 @@ namespace x
 	class member_expression;
 	class index_expression;
 	class array_expression;
+	class tuple_expression;
 	class object_expression;
 	class identifier_expression;
 	class literal_expression;
@@ -618,6 +619,14 @@ namespace x
 	{
 	public:
 		array_expression(size_t line, size_t column) : expression(x::astnode_t::array_expression, line, column) {}
+		std::vector<std::shared_ptr<expression>> elements;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class tuple_expression : public expression
+	{
+	public:
+		tuple_expression(size_t line, size_t column) : expression(x::astnode_t::tuple_expression, line, column) {}
 		std::vector<std::shared_ptr<expression>> elements;
 		void accept(ast_visitor &visitor) override;
 	};

@@ -589,6 +589,12 @@ void x::ast_visitor::visit(array_expression &node)
 		element->accept(*this);
 }
 
+void x::ast_visitor::visit(tuple_expression &node)
+{
+	for (const auto &element : node.elements)
+		element->accept(*this);
+}
+
 void x::ast_visitor::visit(object_expression &node)
 {
 	for (auto &member : node.members)
@@ -1591,6 +1597,17 @@ void x::copy_visitor::visit(array_expression &node)
 		_node->elements.push_back(std::dynamic_pointer_cast<x::expression>(pop()));
 	}
 	push(_node);
+}
+
+void x::copy_visitor::visit(tuple_expression &node)
+{
+	auto result = std::make_shared<tuple_expression>(node.line(), node.column());
+	for (const auto &element : node.elements)
+	{
+		element->accept(*this);
+		result->elements.push_back(std::dynamic_pointer_cast<expression>(pop()));
+	}
+	push(result);
 }
 
 void x::copy_visitor::visit(object_expression &node)

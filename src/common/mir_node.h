@@ -492,6 +492,9 @@ namespace x
 		void create_exception_control(mirnode_t opcode, mir_basic_block *target = nullptr);
 		std::shared_ptr<mir_operand> create_caught_exception();
 		std::shared_ptr<mir_operand> create_exception_matches(std::shared_ptr<mir_operand> value, std::shared_ptr<mir_type> type);
+		std::shared_ptr<mir_operand> create_tuple(std::shared_ptr<mir_type> type,
+			std::vector<std::shared_ptr<mir_operand>> elements);
+		std::shared_ptr<mir_operand> create_tuple_element(std::shared_ptr<mir_operand> tuple, std::size_t index);
 
 	public:
 		// Operand creation helpers

@@ -1242,3 +1242,48 @@ expect_command(1 "" "requires a catch block" "${XC}" misplaced_rethrow.x)
 
 file(WRITE "${work}/catch_order.x" "func main() { try {} catch {} catch (n: int32) {} }")
 expect_command(1 "" "catch-all must be the last" "${XC}" catch_order.x)
+
+file(WRITE "${work}/tuples.x" [=[
+using Pair = (int32, bool);
+var calls = 0;
+
+class Holder { public var pair: Pair = (0, false); }
+
+func pair() -> int32, bool {
+	calls++;
+	return 42, true;
+}
+
+func identity(value: (Pair, string), unused: int32) -> (Pair, string) { return value; }
+
+func main() -> int32 {
+	var holder = Holder();
+	holder.pair = pair();
+	var inner: Pair = (0, false);
+	var text = "";
+	tuple(inner, text) = identity((holder.pair, "yes"), 0);
+	var values = [0, 0];
+	var i = 0;
+	var okay = false;
+	tuple(values[i++], okay) = inner;
+	try {
+		throw (inner, text);
+	} catch (nested: (Pair, string)) {
+		if (nested != ((42, true), "yes") || calls != 1 || i != 1 || !okay) { return 0; }
+	}
+	values[1] = 40;
+	tuple(values[0], values[1]) = (values[1], values[0]);
+	return values[1];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" tuples.x)
+expect_command(42 "" "^$" "${X}" run tuples.xmod)
+
+file(WRITE "${work}/tuple_arity.x" "func pair() -> int32, bool { return 1, false, 3; } func main() {}")
+expect_command(1 "" "tuple has the wrong number of elements" "${XC}" tuple_arity.x)
+
+file(WRITE "${work}/tuple_const.x" "func main() { var const a = 1; var b = false; tuple(a, b) = (2, true); }")
+expect_command(1 "" "tuple assignment requires a mutable target" "${XC}" tuple_const.x)
+
+file(WRITE "${work}/tuple_mismatch.x" "func main() { var a = 1; var b = false; tuple(a, b) = (true, 2); }")
+expect_command(1 "" "expected int32, got bool" "${XC}" tuple_mismatch.x)

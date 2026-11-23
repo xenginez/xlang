@@ -162,6 +162,13 @@ namespace
 
 		std::shared_ptr<hir_type> type(const type_node &node, bool allow_void)
 		{
+			if (const auto *tuple = dynamic_cast<const tuple_type *>(&node))
+			{
+				std::vector<std::shared_ptr<hir_type>> elements;
+				for (const auto &element : tuple->element_types)
+					elements.push_back(type(*element, false));
+				return tuple_type_for(node, elements);
+			}
 			if (const auto *array = dynamic_cast<const x::array_type *>(&node))
 			{
 				if (array->has_fixed_length)
@@ -195,6 +202,34 @@ namespace
 				fail(node, std::format("unknown type '{}'", name));
 			}
 			fail(node, "unsupported type");
+		}
+
+		std::shared_ptr<hir_type> tuple_type_for(const ast_node &source,
+			const std::vector<std::shared_ptr<hir_type>> &elements)
+		{
+			if (elements.size() < 2)
+				fail(source, "a tuple requires at least two elements");
+			std::vector<const hir_type *> key;
+			std::size_t depth = 1;
+			for (const auto &element : elements)
+			{
+				key.push_back(element.get());
+				if (element->kind == type_kind_t::tuple_)
+					depth = std::max(depth, _tuple_depths.at(element.get()) + 1);
+			}
+			if (depth > max_inheritance_depth)
+				fail(source, "tuple nesting limit exceeded");
+			const auto [entry, inserted] = _tuple_types.try_emplace(std::move(key));
+			if (inserted)
+			{
+				auto result = std::make_shared<hir_type>("tuple", type_kind_t::tuple_);
+				result->fullname = std::format("<tuple {}>", _tuple_types.size());
+				result->element_types = elements;
+				_tuple_depths.emplace(result.get(), depth);
+				_module->add_type(result);
+				entry->second = std::move(result);
+			}
+			return entry->second;
 		}
 
 		std::shared_ptr<hir_type> array_type_for(const ast_node &source, const std::shared_ptr<hir_type> &element)
@@ -1227,14 +1262,16 @@ namespace
 				const auto &input = static_cast<const return_statement &>(source);
 				auto node = at<hir_return_stmt>(source);
 				if (input.expressions.size() > 1)
-					fail(source, "multiple return values are not supported");
-				if (!input.expressions.empty())
+					node->value = tuple_value(input, input.expressions, _function->return_type);
+				else if (!input.expressions.empty())
 					node->value = expression(*input.expressions.front(), _function->return_type);
 				if (node->value && node->value->result_type->is_void())
 					fail(source, "cannot return a void expression");
 				require_type(source, node->value ? node->value->result_type : _module->type_void, _function->return_type);
 				return node;
 			}
+			case astnode_t::tuple_statement:
+				return lower_tuple_assignment(static_cast<const tuple_statement &>(source));
 			case astnode_t::defer_statement:
 			{
 				const auto &input = static_cast<const defer_statement &>(source);
@@ -1326,6 +1363,50 @@ namespace
 				_switch_depth = switches;
 				_loop_depth = loops;
 			}
+			return node;
+		}
+
+		std::shared_ptr<hir_statement> lower_tuple_assignment(const tuple_statement &input)
+		{
+			auto node = at<hir_tuple_stmt>(input);
+			std::vector<std::shared_ptr<hir_type>> types;
+			for (const auto &target : input.elements)
+			{
+				auto value = expression(*target);
+				if (!value->is_lvalue)
+					fail(*target, "tuple assignment requires a mutable target");
+				types.push_back(value->result_type);
+				node->targets.push_back(std::move(value));
+			}
+			node->value = expression(*input.initializer, tuple_type_for(input, types));
+			const auto &actual = node->value->result_type;
+			if (actual->kind != type_kind_t::tuple_ || actual->element_types.size() != types.size())
+				fail(input, "tuple assignment requires a value with the same number of elements");
+			for (std::size_t i = 0; i < types.size(); ++i)
+				require_type(*input.elements[i], actual->element_types[i], types[i]);
+			return node;
+		}
+
+		template<typename T>
+		std::shared_ptr<hir_expression> tuple_value(const ast_node &source,
+			const std::vector<std::shared_ptr<T>> &elements, const std::shared_ptr<hir_type> &expected)
+		{
+			const bool contextual = expected && expected->kind == type_kind_t::tuple_;
+			if (contextual && expected->element_types.size() != elements.size())
+				fail(source, "tuple has the wrong number of elements");
+			auto node = at<hir_tuple_expr>(source);
+			std::vector<std::shared_ptr<hir_type>> types;
+			for (std::size_t i = 0; i < elements.size(); ++i)
+			{
+				auto element = expression(*elements[i], contextual ? expected->element_types[i] : nullptr);
+				if (element->result_type->is_void())
+					fail(*elements[i], "a tuple element cannot be void");
+				if (contextual)
+					require_type(*elements[i], element->result_type, expected->element_types[i]);
+				types.push_back(element->result_type);
+				node->elements.push_back(std::move(element));
+			}
+			node->result_type = contextual ? expected : tuple_type_for(source, types);
 			return node;
 		}
 
@@ -1690,6 +1771,8 @@ namespace
 			}
 			case astnode_t::array_expression:
 				return array_literal(static_cast<const array_expression &>(source), expected);
+			case astnode_t::tuple_expression:
+				return tuple_value(source, static_cast<const tuple_expression &>(source).elements, expected);
 			case astnode_t::member_expression:
 			{
 				const auto &input = static_cast<const member_expression &>(source);
@@ -1922,6 +2005,8 @@ namespace
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, named_type>> _named_types;
+		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _tuple_types;
+		std::map<const hir_type *, std::size_t> _tuple_depths;
 		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
 		std::vector<std::vector<global_definition>> _global_definitions;
 		std::vector<class_definition> _class_definitions;

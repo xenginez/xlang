@@ -107,6 +107,7 @@ namespace x
 		member_expression,
 		index_expression,
 		array_expression,
+		tuple_expression,
 		object_expression,
 		closure_expression,
 		identifier_expression,
@@ -463,6 +464,8 @@ namespace x
 		call_cleanup_,
 		ret_cleanup_,
 		exception_matches_,
+		newtuple_,
+		ldtuple_,
 	};
 
 	enum class cast_mode
@@ -575,6 +578,7 @@ namespace x
 		stmt_break,
 		stmt_continue,
 		stmt_return,
+		stmt_tuple,
 		stmt_throw,
 		stmt_try,
 		stmt_catch,
@@ -677,6 +681,8 @@ namespace x
 		inst_ret_cleanup,
 		inst_caught_exception,
 		inst_exception_matches,
+		inst_newtuple,
+		inst_ldtuple,
 
 		// operands
 		operand_const,

@@ -159,6 +159,17 @@ namespace
 					_builder.create_ret();
 				break;
 			}
+			case hirnode_t::stmt_tuple:
+			{
+				const auto &assignment = static_cast<const hir_tuple_stmt &>(node);
+				auto tuple = expression(*assignment.value);
+				for (std::size_t i = 0; i < assignment.targets.size(); ++i)
+				{
+					const auto target = location(*assignment.targets[i]);
+					store(target, _builder.create_tuple_element(tuple, i));
+				}
+				return;
+			}
 			case hirnode_t::stmt_expr:
 				expression(*static_cast<const hir_expr_stmt &>(node).expression);
 				return;
@@ -572,6 +583,15 @@ namespace
 				_builder.create_call(_functions.at(allocation.constructor), arguments);
 				return object;
 			}
+			case hirnode_t::expr_tuple:
+			{
+				const auto &tuple = static_cast<const hir_tuple_expr &>(node);
+				std::vector<operand> elements;
+				for (const auto &element : tuple.elements)
+					elements.push_back(expression(*element));
+				auto type = _target.parent()->find_type(node.result_type->fullname);
+				return _builder.create_tuple(type, std::move(elements));
+			}
 			case hirnode_t::expr_cast:
 			{
 				const auto &cast = static_cast<const hir_cast_expr &>(node);
@@ -708,6 +728,16 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	}
 	for (const auto &contract : hir.interfaces)
 		result->add_type(std::make_shared<mir_type>(contract->type->fullname, type_kind_t::interface_));
+	for (const auto &[name, type] : hir.types)
+		if (type->kind == type_kind_t::tuple_)
+			result->add_type(std::make_shared<mir_type>(name, type_kind_t::tuple_));
+	for (const auto &[name, type] : hir.types)
+		if (type->kind == type_kind_t::tuple_)
+		{
+			auto tuple = result->find_type(name);
+			for (const auto &element : type->element_types)
+				tuple->element_types.push_back(result->find_type(element->fullname));
+		}
 	for (const auto &object : hir.classes)
 	{
 		auto type = result->find_type(object->type->fullname);

@@ -1107,6 +1107,24 @@ std::shared_ptr<x::mir_operand> x::mir_builder::create_exception_matches(
 	return insert_instruction(inst)->result;
 }
 
+std::shared_ptr<x::mir_operand> x::mir_builder::create_tuple(std::shared_ptr<mir_type> type,
+	std::vector<std::shared_ptr<mir_operand>> elements)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_newtuple);
+	inst->operands = std::move(elements);
+	create_result(inst, std::move(type));
+	return insert_instruction(inst)->result;
+}
+
+std::shared_ptr<x::mir_operand> x::mir_builder::create_tuple_element(std::shared_ptr<mir_operand> tuple, std::size_t index)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_ldtuple);
+	create_result(inst, tuple->type()->element_types.at(index));
+	inst->operands.push_back(std::move(tuple));
+	inst->operands.push_back(create_const_int(index, _function->parent()->type_int32));
+	return insert_instruction(inst)->result;
+}
+
 // Operand creation helpers
 std::shared_ptr<x::mir_const_operand> x::mir_builder::create_const_bool(bool value)
 {

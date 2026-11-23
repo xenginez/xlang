@@ -46,6 +46,7 @@ namespace x
 	class hir_break_stmt;
 	class hir_continue_stmt;
 	class hir_return_stmt;
+	class hir_tuple_stmt;
 	class hir_throw_stmt;
 	class hir_try_stmt;
 	class hir_catch_stmt;
@@ -614,6 +615,16 @@ namespace x
 	};
 
 	// HIR throw statement
+	class hir_tuple_stmt : public hir_statement
+	{
+	public:
+		hir_tuple_stmt() : hir_statement(hirnode_t::stmt_tuple) {}
+		void accept(hir_visitor &visitor) override;
+
+		std::vector<std::shared_ptr<hir_expression>> targets;
+		std::shared_ptr<hir_expression> value;
+	};
+
 	class hir_throw_stmt : public hir_statement
 	{
 	public:
@@ -1005,6 +1016,7 @@ namespace x
 		virtual void visit(hir_break_stmt &node) = 0;
 		virtual void visit(hir_continue_stmt &node) = 0;
 		virtual void visit(hir_return_stmt &node) = 0;
+		virtual void visit(hir_tuple_stmt &node) = 0;
 		virtual void visit(hir_throw_stmt &node) = 0;
 		virtual void visit(hir_try_stmt &node) = 0;
 		virtual void visit(hir_catch_stmt &node) = 0;

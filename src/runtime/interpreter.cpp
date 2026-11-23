@@ -5,6 +5,7 @@
 #include <limits>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <span>
 #include <stdexcept>
 
@@ -16,8 +17,10 @@ namespace
 	using opcode = bytecode_t;
 	struct array_storage;
 	struct object_storage;
+	struct tuple_storage;
 	using array_ref = std::shared_ptr<array_storage>;
 	using object_ref = object_storage *;
+	using tuple_ref = std::shared_ptr<const tuple_storage>;
 	struct string_storage
 	{
 		std::string text;
@@ -50,12 +53,29 @@ namespace
 		std::int32_t number;
 		bool operator==(const enum_value &) const = default;
 	};
-	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value, object_ref>;
+	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value, object_ref, tuple_ref>;
 
 	struct object_storage
 	{
 		std::uint32_t type_index;
 		std::vector<value> fields;
+	};
+
+	struct tuple_storage
+	{
+		std::uint32_t type_index;
+		std::vector<value> elements;
+		std::size_t &live_elements;
+
+		tuple_storage(std::uint32_t type, std::span<const value> values, std::size_t &used)
+			: type_index(type), elements(values.begin(), values.end()), live_elements(used)
+		{
+			live_elements += elements.size();
+		}
+
+		tuple_storage(const tuple_storage &) = delete;
+		tuple_storage &operator=(const tuple_storage &) = delete;
+		~tuple_storage() { live_elements -= elements.size(); }
 	};
 
 	struct value_type
@@ -64,6 +84,7 @@ namespace
 		bool is_array = false;
 		std::optional<std::uint32_t> enum_index;
 		std::optional<std::uint32_t> object_index;
+		std::optional<std::uint32_t> tuple_index;
 		bool operator==(const value_type &) const = default;
 	};
 
@@ -128,6 +149,7 @@ namespace
 		case opcode::callinterface_:
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
 		case opcode::isinst_: case opcode::trycast_:
+		case opcode::newtuple_: case opcode::ldtuple_:
 		case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::exception_matches_:
 			return {op, read_u32(code, offset)};
 		case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
@@ -171,6 +193,8 @@ namespace
 		if (std::holds_alternative<module::type_section::class_type>(entry.info) ||
 			std::holds_alternative<module::type_section::interface_type>(entry.info))
 			return {basetype_t::object_, false, {}, index};
+		if (std::holds_alternative<module::type_section::tuple_type>(entry.info))
+			return {basetype_t::object_, false, {}, {}, index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
 			if (array->dimensions != 1)
@@ -299,6 +323,10 @@ namespace
 				if (!read_type(mod, arg).is_array)
 					invalid("array allocation requires an array type");
 				break;
+			case opcode::newtuple_:
+				if (!read_type(mod, arg).tuple_index)
+					invalid("tuple allocation requires a tuple type");
+				break;
 			case opcode::cast_:
 			{
 				const auto type = read_type(mod, arg);
@@ -367,7 +395,45 @@ namespace
 		if (const auto *object = std::get_if<object_ref>(&input))
 			return *object ? value_type{basetype_t::object_, false, {}, (*object)->type_index}
 				: value_type{basetype_t::object_};
+		if (const auto *tuple = std::get_if<tuple_ref>(&input))
+			return {basetype_t::object_, false, {}, {}, (*tuple)->type_index};
 		invalid("unexpected uninitialized value");
+	}
+
+	bool equal_values(const value &left, const value &right)
+	{
+		if (left == right)
+			return true;
+		const auto *first = std::get_if<tuple_ref>(&left);
+		const auto *second = std::get_if<tuple_ref>(&right);
+		if (!first || !second)
+			return false;
+
+		using pair = std::pair<const tuple_storage *, const tuple_storage *>;
+		std::set<pair> visited;
+		std::vector<pair> pending{{first->get(), second->get()}};
+		while (!pending.empty())
+		{
+			const auto [a, b] = pending.back();
+			pending.pop_back();
+			if (a->type_index != b->type_index)
+				return false;
+			if (a == b || !visited.emplace(a, b).second)
+				continue;
+			for (std::size_t i = 0; i < a->elements.size(); ++i)
+			{
+				const auto &x = a->elements[i];
+				const auto &y = b->elements[i];
+				if (x == y)
+					continue;
+				const auto *x_tuple = std::get_if<tuple_ref>(&x);
+				const auto *y_tuple = std::get_if<tuple_ref>(&y);
+				if (!x_tuple || !y_tuple)
+					return false;
+				pending.emplace_back(x_tuple->get(), y_tuple->get());
+			}
+		}
+		return true;
 	}
 
 	void expect_type(const module &mod, const value &input, value_type type)
@@ -427,6 +493,7 @@ namespace
 			}
 			_globals.resize(_global_types.size());
 			read_abstract_classes();
+			std::vector<std::uint16_t> tuple_depths(mod._type.entries.size());
 			for (std::uint32_t index = 0; index < mod._type.entries.size(); ++index)
 			{
 				const auto &entry = mod._type.entries[index];
@@ -436,6 +503,8 @@ namespace
 					invalid("invalid enum type in module");
 				if (const auto *object = std::get_if<module::type_section::class_type>(&entry.info))
 					validate_class(index, *object);
+				if (std::holds_alternative<module::type_section::tuple_type>(entry.info))
+					validate_tuple(index, tuple_depths, 0);
 				if (const auto *contract = std::get_if<module::type_section::interface_type>(&entry.info))
 				{
 					if (contract->name >= mod._string.strings.size() ||
@@ -605,6 +674,15 @@ namespace
 					element_at(array, index) = input;
 					break;
 				}
+				case opcode::newtuple_: allocate_tuple(arg); break;
+				case opcode::ldtuple_:
+				{
+					const auto tuple = pop_as<tuple_ref>();
+					if (arg >= tuple->elements.size())
+						invalid("invalid tuple element index");
+					push(tuple->elements[arg]);
+					break;
+				}
 				case opcode::ret_:
 				{
 					if (!frame.handlers.empty() || !frame.cleanups.empty())
@@ -673,7 +751,7 @@ namespace
 					if (!(std::holds_alternative<object_ref>(left) && std::holds_alternative<object_ref>(right))
 						&& type_of(left) != type_of(right))
 						invalid("cannot compare different types");
-					push(op == opcode::eq_ ? left == right : left != right);
+					push(equal_values(left, right) == (op == opcode::eq_));
 					break;
 				}
 				case opcode::neg_i32_: push(checked_int(-static_cast<std::int64_t>(pop_as<std::int32_t>()))); break;
@@ -685,6 +763,27 @@ namespace
 		}
 
 	private:
+		std::uint16_t validate_tuple(std::uint32_t index, std::vector<std::uint16_t> &depths, std::size_t level)
+		{
+			constexpr auto visiting = std::numeric_limits<std::uint16_t>::max();
+			auto &depth = depths[index];
+			if (depth == visiting || level >= max_inheritance_depth)
+				invalid("invalid or excessively nested tuple type");
+			if (depth != 0)
+				return depth;
+			depth = visiting;
+			const auto &layout = std::get<module::type_section::tuple_type>(_module._type.entries[index].info);
+			if (layout.element_types.size() < 2 || layout.element_types.size() > max_values)
+				invalid("invalid tuple size");
+			std::uint16_t height = 1;
+			for (auto element : layout.element_types)
+				if (read_type(_module, element).tuple_index)
+					height = std::max(height, static_cast<std::uint16_t>(1 + validate_tuple(element, depths, level + 1)));
+			if (height > max_inheritance_depth)
+				invalid("tuple nesting limit exceeded");
+			return depth = height;
+		}
+
 		void read_abstract_classes()
 		{
 			_abstract_classes.resize(_module._type.entries.size());
@@ -803,7 +902,7 @@ namespace
 			{
 				const auto &field = _module._member.entries[member];
 				const auto type = read_type(_module, field.type_index);
-				if (!field.is_mutable || type.is_array || type.enum_index)
+				if (!field.is_mutable || type.is_array || type.enum_index || type.tuple_index)
 					object->fields.emplace_back(std::monostate{});
 				else if (type.object_index)
 					object->fields.emplace_back(static_cast<object_ref>(nullptr));
@@ -902,6 +1001,23 @@ namespace
 			if (count > max_values - _array_slots)
 				invalid("array allocation limit exceeded");
 			push(std::make_shared<array_storage>(element_type, count, default_value(element_type), _array_slots));
+		}
+
+		void allocate_tuple(std::uint32_t index)
+		{
+			const auto &layout = std::get<module::type_section::tuple_type>(_module._type.entries[index].info);
+			const auto count = layout.element_types.size();
+			if (count > _stack.size() - _frames.back().stack_base)
+				invalid("not enough operands to construct tuple");
+			if (count > max_values - _tuple_slots)
+				invalid("tuple allocation limit exceeded");
+			const auto base = _stack.size() - count;
+			const auto elements = std::span<const value>(_stack).subspan(base);
+			for (std::size_t i = 0; i < count; ++i)
+				expect_type(_module, elements[i], read_type(_module, layout.element_types[i]));
+			auto tuple = std::make_shared<tuple_storage>(index, elements, _tuple_slots);
+			_stack.resize(base);
+			push(tuple_ref(std::move(tuple)));
 		}
 
 		void call(const function &target)
@@ -1007,6 +1123,7 @@ namespace
 		// Shared storage updates these counters when its last reference is released.
 		std::size_t _array_slots = 0;
 		std::size_t _string_bytes = 0;
+		std::size_t _tuple_slots = 0;
 		std::vector<std::unique_ptr<object_storage>> _objects;
 		std::vector<value_type> _global_types;
 		std::vector<value> _globals;

@@ -453,6 +453,15 @@ std::shared_ptr<x::type_node> x::parser::parse_function_type()
 
 std::shared_ptr<x::type_node> x::parser::parse_primary_type()
 {
+	if (match(x::operator_t::leftparent_))
+	{
+		auto grouped = parse_tuple_type();
+		if (!grouped)
+			error("expected type after '('");
+		if (!match(x::operator_t::rightparent_))
+			error("expected ')' after type");
+		return grouped;
+	}
 	if (match(x::keyword_t::void_))
 	{
 		return std::make_shared<x::base_type>(x::basetype_t::void_, prev().line(), prev().column());
@@ -862,7 +871,7 @@ std::shared_ptr<x::declaration> x::parser::parse_function_declaration(bool const
 	{
 		if (constructor)
 			error("constructors do not declare a return type");
-		auto return_type = parse_type_node();
+		auto return_type = parse_tuple_type();
 		if (!return_type)
 		{
 			error("expected return type after '->' in function declaration");
@@ -2531,7 +2540,24 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 	}
 	else if (match(x::operator_t::leftparent_))
 	{
+		const auto start = prev();
 		auto expr = parse_expression();
+		if (expr && match(x::operator_t::comma_))
+		{
+			auto tuple = std::make_shared<x::tuple_expression>(start.line(), start.column());
+			tuple->elements.push_back(std::move(expr));
+			do
+			{
+				auto element = parse_expression();
+				if (!element)
+				{
+					error("expected expression in tuple");
+					break;
+				}
+				tuple->elements.push_back(std::move(element));
+			} while (match(x::operator_t::comma_));
+			expr = std::move(tuple);
+		}
 
 		if (!match(x::operator_t::rightparent_))
 		{

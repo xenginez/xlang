@@ -541,6 +541,11 @@ void x::hir_return_stmt::accept(hir_visitor &visitor)
 	visitor.visit(*this);
 }
 
+void x::hir_tuple_stmt::accept(hir_visitor &visitor)
+{
+	visitor.visit(*this);
+}
+
 // hir_throw_stmt implementation
 x::hir_throw_stmt::hir_throw_stmt()
 	: hir_statement(x::hirnode_t::stmt_throw)

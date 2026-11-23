@@ -262,6 +262,11 @@ void x::array_expression::accept(ast_visitor &visitor)
 	visitor.visit(*this);
 }
 
+void x::tuple_expression::accept(ast_visitor &visitor)
+{
+	visitor.visit(*this);
+}
+
 void x::object_expression::accept(ast_visitor &visitor)
 {
 	visitor.visit(*this);
