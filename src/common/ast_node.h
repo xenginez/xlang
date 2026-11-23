@@ -313,17 +313,16 @@ namespace x
 		std::vector<std::shared_ptr<x::parameter_node>> parameters;
 		std::shared_ptr<x::ast_node> body;
 		void accept(ast_visitor &visitor) override;
+
+	protected:
+		function_declaration(astnode_t kind, size_t line, size_t column) : declaration(kind, line, column) {}
 	};
 
-	class operator_declaration : public declaration
+	class operator_declaration : public function_declaration
 	{
 	public:
-		operator_declaration(size_t line, size_t column) : declaration(x::astnode_t::operator_declaration, line, column) {}
-		std::string name;
+		operator_declaration(size_t line, size_t column) : function_declaration(x::astnode_t::operator_declaration, line, column) {}
 		x::operator_t operator_kind;
-		std::shared_ptr<x::type_node> return_type;
-		std::vector<std::shared_ptr<x::parameter_node>> parameters;
-		std::shared_ptr<x::ast_node> body;
 		void accept(ast_visitor &visitor) override;
 	};
 

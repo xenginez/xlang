@@ -1,6 +1,7 @@
 #include "hir_generation.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <limits>
 #include <map>
@@ -600,6 +601,8 @@ namespace
 				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (function->receiver ? 1 : 0);
 				function->parameters.push_back(std::move(parameter));
 			}
+			if (const auto *operation = dynamic_cast<const operator_declaration *>(&source))
+				validate_operator(*operation, *function);
 			auto qualified = (_source_index == 0 ? fullname : function->source_path + ":" + fullname) + "(";
 			for (std::size_t i = 0; i < function->parameters.size(); ++i)
 			{
@@ -612,6 +615,60 @@ namespace
 				_definitions.push_back({&source, function.get(), _source_index, scope, class_source});
 			_module->add_function(function);
 			return function;
+		}
+
+		static std::string_view operator_name(operator_t op, std::size_t arity)
+		{
+			if (arity == 1 || arity == 2)
+			{
+				if (op == operator_t::add_) return "operator +";
+				if (op == operator_t::sub_) return "operator -";
+			}
+			if (arity == 1)
+			{
+				if (op == operator_t::not_) return "operator !";
+				if (op == operator_t::bitnot_) return "operator ~";
+			}
+			if (arity != 2)
+				return {};
+			switch (op)
+			{
+			case operator_t::mul_: return "operator *";
+			case operator_t::div_: return "operator /";
+			case operator_t::mod_: return "operator %";
+			case operator_t::bitand_: return "operator &";
+			case operator_t::bitor_: return "operator |";
+			case operator_t::bitxor_: return "operator ^";
+			case operator_t::sleft_: return "operator <<";
+			case operator_t::sright_: return "operator >>";
+			case operator_t::equal_: return "operator ==";
+			case operator_t::notequal_: return "operator !=";
+			case operator_t::less_: return "operator <";
+			case operator_t::lessequal_: return "operator <=";
+			case operator_t::gre_: return "operator >";
+			case operator_t::greequal_: return "operator >=";
+			default: return {};
+			}
+		}
+
+		void validate_operator(const operator_declaration &source, const hir_function &function)
+		{
+			if (operator_name(source.operator_kind, function.parameters.size() + (function.receiver ? 1 : 0)).empty())
+				fail(source, "operator cannot be overloaded with this parameter count");
+			if (function.return_type->is_void())
+				fail(source, "an operator must return a value");
+			switch (source.operator_kind)
+			{
+			case operator_t::equal_: case operator_t::notequal_:
+			case operator_t::less_: case operator_t::lessequal_:
+			case operator_t::gre_: case operator_t::greequal_: case operator_t::not_:
+				require_type(source, function.return_type, _module->type_bool);
+				break;
+			default: break;
+			}
+			if (!function.receiver && std::none_of(function.parameters.begin(), function.parameters.end(), [](const auto &argument)
+				{ return object_reference(argument->type) || argument->type->kind == type_kind_t::enum_; }))
+				fail(source, "a module operator requires a class, interface or enum parameter");
 		}
 
 		static void include_interface(std::vector<std::shared_ptr<hir_type>> &interfaces,
@@ -1520,17 +1577,22 @@ namespace
 		}
 
 		resolved_overload resolve_overload(const ast_node &source, std::string_view name, const overload_set &functions,
-			std::span<const std::shared_ptr<x::expression>> arguments)
+			std::span<const std::shared_ptr<x::expression>> arguments,
+			std::span<const std::shared_ptr<hir_expression>> inferred_arguments = {}, bool optional_match = false)
 		{
 			overload_set candidates;
 			for (auto *function : functions)
 				if (function->parameters.size() == arguments.size())
 					candidates.push_back(function);
-			if (functions.size() == 1)
+			if (!optional_match && functions.size() == 1)
 				check_argument_count(source, name, arguments.size(), functions.front()->parameters.size());
 			if (candidates.empty())
+			{
+				if (optional_match)
+					return {};
 				fail(source, std::format("no overload of '{}' takes {} argument(s)", name, arguments.size()));
-			if (candidates.size() == 1)
+			}
+			if (!optional_match && candidates.size() == 1)
 			{
 				resolved_overload result{candidates.front(), {}};
 				for (std::size_t i = 0; i < arguments.size(); ++i)
@@ -1549,8 +1611,13 @@ namespace
 			std::vector<std::map<const hir_type *, std::shared_ptr<hir_expression>>> contextual(arguments.size());
 			for (std::size_t i = 0; i < arguments.size(); ++i)
 			{
-				try { inferred[i] = expression(*arguments[i]); }
-				catch (const diagnostic_error &) {}
+				if (optional_match)
+					inferred[i] = inferred_arguments[i];
+				else
+				{
+					try { inferred[i] = expression(*arguments[i]); }
+					catch (const diagnostic_error &) {}
+				}
 			}
 
 			std::vector<resolved_overload> matches;
@@ -1579,7 +1646,11 @@ namespace
 					matches.push_back(std::move(possible));
 			}
 			if (matches.empty())
+			{
+				if (optional_match)
+					return {};
 				fail(source, std::format("no matching overload for '{}'", name));
+			}
 			for (auto &match : matches)
 			{
 				if (std::all_of(matches.begin(), matches.end(), [&](const auto &other)
@@ -1594,6 +1665,59 @@ namespace
 			call.resolved_function = selected.function;
 			call.result_type = selected.function->return_type;
 			call.arguments = std::move(selected.arguments);
+		}
+
+		std::shared_ptr<hir_expression> lower_custom_operator(const ast_node &source, operator_t operation,
+			std::span<const std::shared_ptr<x::expression>> arguments, std::span<std::shared_ptr<hir_expression>> inferred)
+		{
+			const auto symbol = operator_name(operation, arguments.size());
+			if (symbol.empty())
+				return {};
+			const std::string name(symbol);
+			overload_set methods;
+			if (const auto object = _class_types.find(inferred.front()->result_type.get()); object != _class_types.end())
+				for (const auto &method : object->second->methods)
+					if (method->name() == name && method->parameters.size() == arguments.size() - 1)
+						methods.push_back(method.get());
+
+			auto functions = find_functions(source, name);
+			std::set<std::size_t> searched;
+			for (const auto &[alias, index] : _sources[_source_index].dependencies)
+			{
+				if (!searched.insert(index).second)
+					continue;
+				if (const auto imported = _functions[index].find(name); imported != _functions[index].end())
+					for (auto *function : imported->second)
+						if (function->access == access_modifier_t::public_)
+							functions.push_back(function);
+			}
+			std::erase_if(functions, [&](auto *function) {
+				return function->parameters.size() != arguments.size() ||
+					!assignable(inferred.front()->result_type, function->parameters.front()->type);
+			});
+			if (methods.empty() && functions.empty())
+				return {};
+			for (std::size_t i = 1; i < arguments.size(); ++i)
+			{
+				try { inferred[i] = expression(*arguments[i]); }
+				catch (const diagnostic_error &) {}
+			}
+			auto match = resolve_overload(source, name, methods, arguments.subspan(1), inferred.subspan(1), true);
+			if (match.function)
+			{
+				const auto *owner = static_cast<const hir_class_decl *>(match.function->parent);
+				check_member_access(source, *owner, match.function->access, name);
+				auto call = at<hir_call_expr>(source);
+				call->receiver = inferred.front();
+				set_call_target(*call, std::move(match));
+				return call;
+			}
+			match = resolve_overload(source, name, functions, arguments, inferred, true);
+			if (!match.function)
+				return {};
+			auto call = at<hir_call_expr>(source);
+			set_call_target(*call, std::move(match));
+			return call;
 		}
 
 		std::shared_ptr<hir_new_expr> construct(const ast_node &source, hir_class_decl &owner,
@@ -1929,6 +2053,10 @@ namespace
 				return integer(input, -static_cast<const integer_literal &>(*input.operand).value);
 			auto node = at<hir_unary_expr>(input);
 			node->operand = expression(*input.operand);
+			const std::array arguments{std::static_pointer_cast<x::expression>(input.operand)};
+			std::array inferred{node->operand};
+			if (auto custom = lower_custom_operator(input, input.op, arguments, inferred))
+				return custom;
 			node->op = input.op;
 			node->is_prefix = input.is_prefix;
 			switch (input.op)
@@ -1959,7 +2087,12 @@ namespace
 			else
 			{
 				node->left = expression(*input.left);
-				node->right = expression(*input.right, node->left->result_type);
+				const std::array arguments{std::static_pointer_cast<x::expression>(input.left),
+					std::static_pointer_cast<x::expression>(input.right)};
+				std::array<std::shared_ptr<hir_expression>, 2> inferred{node->left, {}};
+				if (auto custom = lower_custom_operator(input, input.op, arguments, inferred))
+					return custom;
+				node->right = inferred[1] ? inferred[1] : expression(*input.right, node->left->result_type);
 			}
 			node->op = input.op;
 			auto type = node->left->result_type;

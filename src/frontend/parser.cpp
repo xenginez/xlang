@@ -918,8 +918,15 @@ std::shared_ptr<x::declaration> x::parser::parse_operator_declaration()
 		return operator_node;
 	}
 
-	operator_node->name = prev().value();
-	operator_node->operator_kind = prev().get_operator();
+	const auto symbol = prev();
+	operator_node->name = "operator " + symbol.value();
+	operator_node->operator_kind = symbol.get_operator();
+	if ((symbol.is(x::operator_t::less_) || symbol.is(x::operator_t::gre_)) &&
+		peek().is(symbol.get_operator()) && peek().line() == symbol.line() && peek().column() == symbol.column() + 1)
+	{
+		operator_node->operator_kind = symbol.is(x::operator_t::less_) ? x::operator_t::sleft_ : x::operator_t::sright_;
+		operator_node->name += get().value();
+	}
 
 	if (!match(x::operator_t::leftparent_))
 	{
@@ -931,7 +938,7 @@ std::shared_ptr<x::declaration> x::parser::parse_operator_declaration()
 
 	if (match(x::operator_t::sub_) && match(x::operator_t::gre_))
 	{
-		auto return_type = parse_type_node();
+		auto return_type = parse_tuple_type();
 		if (!return_type)
 		{
 			error("expected return type after '->' in function declaration");

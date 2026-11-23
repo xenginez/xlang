@@ -1287,3 +1287,50 @@ expect_command(1 "" "tuple assignment requires a mutable target" "${XC}" tuple_c
 
 file(WRITE "${work}/tuple_mismatch.x" "func main() { var a = 1; var b = false; tuple(a, b) = (true, 2); }")
 expect_command(1 "" "expected int32, got bool" "${XC}" tuple_mismatch.x)
+
+file(WRITE "${work}/dependencies/operators.x" [=[
+public class Number {
+	public var value: int32;
+	construct(value: int32) { this.value = value; }
+	public operator +(other: Number) -> Number { return Number(this.value + other.value); }
+	public operator +(delta: int32) -> Number { return Number(this.value + delta); }
+	public operator -() -> Number { return Number(-this.value); }
+	public operator <<(bits: int32) -> Number { return Number(this.value << bits); }
+	public operator <(other: Number) -> bool { return this.value < other.value; }
+}
+public operator +(left: int32, right: Number) -> Number { return right + left; }
+]=])
+file(WRITE "${work}/operators.x" [=[
+import "./dependencies/operators.x" as ops;
+import "./dependencies/operators.x" as same;
+
+enum Step { Two = 2 }
+operator +(left: ops.Number, step: Step) -> ops.Number { return left + cast<int32>(step); }
+
+func main() -> int32 {
+	var first = ops.Number(9) + same.Number(10);
+	var result = (2 + first) << 1;
+	if (!(first < result) || (-result).value != -42) { return 0; }
+	return (result + Step.Two).value - 2;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" operators.x)
+expect_command(42 "" "^$" "${X}" run operators.xmod)
+
+file(WRITE "${work}/private_operator.x" [=[
+class Number { operator -() -> int32 { return 1; } }
+func main() -> int32 { return -Number(); }
+]=])
+expect_command(1 "" "member 'Number.operator -' is not accessible" "${XC}" private_operator.x)
+
+file(WRITE "${work}/operator_comparison_result.x" [=[
+class Number { public operator ==(other: Number) -> int32 { return 1; } }
+func main() {}
+]=])
+expect_command(1 "" "expected bool, got int32" "${XC}" operator_comparison_result.x)
+
+file(WRITE "${work}/operator_scalar_override.x" [=[
+operator +(a: int32, b: int32) -> int32 { return a - b; }
+func main() {}
+]=])
+expect_command(1 "" "a module operator requires a class, interface or enum parameter" "${XC}" operator_scalar_override.x)
