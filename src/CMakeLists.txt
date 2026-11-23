@@ -6,6 +6,7 @@ target_link_libraries(xlang_module PRIVATE ZLIB::ZLIBSTATIC)
 
 add_subdirectory(x)
 add_subdirectory(xc)
+add_subdirectory(xb)
 add_subdirectory(xd)
 add_subdirectory(xf)
 add_subdirectory(xl)
@@ -22,6 +23,10 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/module_linking.cmake)
+	add_test(NAME xlang.project_build
+		COMMAND ${CMAKE_COMMAND}
+		-DXC=$<TARGET_FILE:xc> -DXB=$<TARGET_FILE:xb> -DX=$<TARGET_FILE:x>
+		-P ${PROJECT_SOURCE_DIR}/tests/project_build.cmake)
 	if(XLANG_ENABLE_FFI)
 		add_library(xlang_foreign_fixture SHARED ../tests/foreign_fixture.c)
 		add_test(NAME xlang.foreign_calls

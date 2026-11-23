@@ -33,7 +33,7 @@ namespace
 	class hir_lowering
 	{
 	public:
-		hir_lowering(std::span<const source_module> sources, bool library)
+		hir_lowering(std::span<const source_module> sources, bool library, std::string_view entry)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
 			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()),
 			  _module_named_types(sources.size()), _function_templates(sources.size()),
@@ -70,7 +70,7 @@ namespace
 				_module->initializer = build_entry(nullptr);
 			else
 			{
-				_module->entry = select_entry();
+				_module->entry = select_entry(entry);
 				if (std::any_of(_global_definitions.begin(), _global_definitions.end(),
 					[](const auto &definitions) { return !definitions.empty(); }))
 					_module->entry = build_entry(_module->entry);
@@ -1601,17 +1601,18 @@ namespace
 			owner.methods.push_back(std::move(method));
 		}
 
-		hir_function *select_entry() const
+		hir_function *select_entry(std::string_view requested) const
 		{
 			const auto &root = _functions.front();
 			const definition *entry = nullptr;
 			const definition *invalid_entry = nullptr;
-			const auto top = root.find("main");
+			const auto top = root.find(requested.empty() ? "main" : std::string(requested));
 			for (const auto &candidate : _definitions)
 			{
-				if (candidate.source_index != 0 || candidate.function->parent || candidate.function->name() != "main")
+				if (candidate.source_index != 0 || candidate.function->parent)
 					continue;
-				if (top != root.end() && std::find(top->second.begin(), top->second.end(), candidate.function) == top->second.end())
+				if (top == root.end() ? !requested.empty() || candidate.function->name() != "main" :
+					std::find(top->second.begin(), top->second.end(), candidate.function) == top->second.end())
 					continue;
 				if (!candidate.function->parameters.empty() ||
 					(candidate.function->return_type != _module->type_int32 && candidate.function->return_type != _module->type_void))
@@ -1620,14 +1621,15 @@ namespace
 					continue;
 				}
 				if (entry)
-					fail(*candidate.source, "multiple namespace functions named main; add a top-level main");
+					fail(*candidate.source, requested.empty() ? "multiple namespace functions named main; add a top-level main"
+						: std::format("multiple entry functions named '{}'", requested));
 				entry = &candidate;
 			}
 			if (entry)
 				return entry->function;
 			if (invalid_entry)
 				fail(*invalid_entry->source, "entry function must take no arguments and return int32 or void");
-			throw std::runtime_error(std::format("{}: missing entry function 'main'", _module->path()));
+			throw std::runtime_error(std::format("{}: missing entry function '{}'", _module->path(), requested.empty() ? "main" : requested));
 		}
 
 		const binding *lookup(const std::string &name) const
@@ -3354,9 +3356,9 @@ namespace
 	};
 }
 
-std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources, bool library)
+std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources, bool library, std::string_view entry)
 {
 	if (sources.empty())
 		throw std::logic_error("expected at least one source module");
-	return hir_lowering(sources, library).result();
+	return hir_lowering(sources, library, entry).result();
 }

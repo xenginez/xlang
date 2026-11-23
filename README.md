@@ -6,7 +6,7 @@
 以下是在 Windows 上使用 Visual Studio 生成器的命令。
 
 ```powershell
-git submodule update --init 3rd/CLI11 3rd/zlib
+git submodule update --init 3rd/CLI11 3rd/zlib 3rd/toml11
 cmake -S . -B build
 cmake --build build --config Debug
 .\build\src\xc\Debug\xc.exe examples/hello.x -o build/hello.xmod
@@ -15,6 +15,23 @@ ctest --test-dir build -C Debug --output-on-failure
 ```
 
 示例会输出 `Hello, xlang!`。`xc --check source.x` 只检查源码，省略 `-o` 时会在源文件旁写入同名的 `.xmod`。编译器优先选入口文件顶层的 `main`，也接受其中唯一一个位于命名空间内的 `main`。入口不接收参数，可返回 `int32`（进程退出码）或 `void`（退出码为 0）。
+
+`xb build app.xproj` 读取 TOML 项目文件并编译 `.xmod`。`xb check app.xproj` 只检查，省略项目路径时读取当前目录的 `xlang.xproj`。路径相对于项目文件，`root` 相对于 `sources`。`entry` 可指定入口函数的全名，也可通过 `xc --entry app.start` 直接指定。
+
+```toml
+[project]
+name = "hello"
+version = "0.1.0"
+sources = "src"
+root = "main.x"
+entry = "app.start"
+
+[build]
+type = "executable"
+output = "build/hello.xmod"
+```
+
+`sources` 默认是 `src`，`output` 默认为 `build/<name>.xmod`。`executable` 和 `module` 都生成可由 `x run` 启动的模块，入口源码默认为 `main.x`。`library` 生成库模块，入口源码默认为 `lib.x`，库项目省略 `entry`。
 
 当前语法使用 `func` 和半角标点。已支持 `int32`（也可写为 `int`）、`bool`、字符串、局部变量及类型推断、函数调用、`if`、`while`、`break`、`continue` 和内置的 `std.io.println(string)`。局部变量需初始化，条件需为布尔值。整数溢出和除零会报运行时错误，`&&` 和 `||` 采用短路求值。
 

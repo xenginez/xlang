@@ -1,0 +1,89 @@
+#include "project.h"
+
+#include <algorithm>
+#include <initializer_list>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+
+#include <toml.hpp>
+
+#include "common/module_file.h"
+
+namespace
+{
+	using table = toml::value::table_type;
+
+	const table &read_table(const table &parent, const std::string &key, bool required = false)
+	{
+		static const table empty;
+		const auto found = parent.find(key);
+		if (found == parent.end() && !required)
+			return empty;
+		if (found == parent.end() || !found->second.is_table())
+			throw std::runtime_error("expected a [" + key + "] table");
+		return found->second.as_table();
+	}
+
+	void check_keys(const table &values, std::string_view section, std::initializer_list<std::string_view> keys)
+	{
+		for (const auto &[key, value] : values)
+			if (std::find(keys.begin(), keys.end(), key) == keys.end())
+				throw std::runtime_error("unsupported project setting '" + std::string(section) + key + "'");
+	}
+
+	std::string read_string(const table &values, const std::string &key, std::string_view setting, std::string fallback = {})
+	{
+		const auto found = values.find(key);
+		if (found == values.end())
+			return fallback;
+		if (found->second.is_string())
+		{
+			auto value = toml::get<std::string>(found->second);
+			if (!value.empty() && value.find('\0') == std::string::npos)
+				return value;
+		}
+		throw std::runtime_error("expected a nonempty string for '" + std::string(setting) + "'");
+	}
+
+	std::filesystem::path relative_path(std::string_view path, std::string_view setting)
+	{
+		auto result = x::utf8_path(path);
+		if (result.has_root_path())
+			throw std::runtime_error("expected a relative path for '" + std::string(setting) + "'");
+		return result;
+	}
+}
+
+x::project_config x::load_project(const std::filesystem::path &manifest, const std::string &display_name)
+{
+	const auto data = read_file(manifest);
+	const auto *bytes = data.empty() ? "" : reinterpret_cast<const char *>(data.data());
+	std::istringstream text(std::string(bytes, data.size()));
+	const auto document = toml::parse(text, display_name);
+	const auto &root = document.as_table();
+	check_keys(root, "", {"project", "build"});
+	const auto &project = read_table(root, "project", true);
+	const auto &build = read_table(root, "build");
+	check_keys(project, "project.", {"name", "version", "sources", "root", "entry"});
+	check_keys(build, "build.", {"type", "output"});
+	const auto name = read_string(project, "name", "project.name");
+	if (name.empty() || name.front() == '.' || name.find_first_not_of(
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos)
+		throw std::runtime_error("project.name must contain letters, digits, dots, underscores or hyphens and cannot start with a dot");
+	const auto kind = read_string(build, "type", "build.type", "executable");
+	if (kind != "library" && kind != "executable" && kind != "module")
+		throw std::runtime_error("build.type must be 'executable', 'module' or 'library'");
+	const auto library = kind == "library";
+	const auto entry = read_string(project, "entry", "project.entry");
+	if (library && !entry.empty())
+		throw std::runtime_error("library projects cannot specify project.entry");
+	const auto sources = relative_path(read_string(project, "sources", "project.sources", "src"), "project.sources");
+	const auto source = relative_path(read_string(project, "root", "project.root", library ? "lib.x" : "main.x"), "project.root");
+	const auto output = relative_path(read_string(build, "output", "build.output", "build/" + name + ".xmod"), "build.output");
+	if (source.extension() != ".x" || output.extension() != ".xmod")
+		throw std::runtime_error("project.root must name a .x file and build.output must name a .xmod file");
+	const auto directory = std::filesystem::canonical(manifest).parent_path();
+	return {name, read_string(project, "version", "project.version"), (directory / sources / source).lexically_normal(),
+		(directory / output).lexically_normal(), library, entry};
+}

@@ -1,5 +1,5 @@
-add_executable(xc
-	main.cpp
+add_library(xlang_compiler STATIC
+	../frontend/compiler.cpp
 	../common/ast_node.cpp
 	../common/hir_node.cpp
 	../common/logger.cpp
@@ -18,6 +18,9 @@ add_executable(xc
 	../frontend/type_resolution.cpp
 	../backend/code_generation.cpp
 )
-target_include_directories(xc PRIVATE .. ../common ../frontend)
-target_link_libraries(xc PRIVATE xlang_module CLI11::CLI11)
+target_include_directories(xlang_compiler PRIVATE ../common ../frontend)
+target_link_libraries(xlang_compiler PUBLIC xlang_module)
+
+add_executable(xc main.cpp)
+target_link_libraries(xc PRIVATE xlang_compiler CLI11::CLI11)
 install(TARGETS xc RUNTIME DESTINATION ${INSTALL_BIN_DIR})
