@@ -320,3 +320,67 @@ namespace types { public enum State { Ready = 20, Active, Renamed = Active } }
 ]=])
 expect_command(0 "" "^$" "${XC}" --library enums/replacement.x -o enum_run/model/types.xmod)
 expect_command(1 "" "no compatible enum export for 'types.State'" "${X}" run enum_run/type_only.xmod)
+
+file(MAKE_DIRECTORY "${work}/interfaces")
+file(WRITE "${work}/interfaces/model.x" [=[
+interface Internal { func id() -> int32; }
+public interface View : Internal {
+	func read(n: int32) -> int32;
+	func peer() -> View;
+}
+class Model : View {
+	public func id() -> int32 { return 5; }
+	public func read(n: int32) -> int32 { return n + 1; }
+	public func peer() -> View { return this; }
+}
+public func sample() -> View { return new Model(); }
+public func use(view: View) -> int32 { return view.peer().read(view.id()); }
+]=])
+file(WRITE "${work}/interfaces/bridge.x" [=[
+import "./model.xmod", type=module as model;
+public interface Extended : model.View { func bonus() -> int32; }
+public using Reading = model.View;
+public func run(view: Extended) -> int32 { return model.use(view) + view.bonus(); }
+]=])
+file(WRITE "${work}/interfaces/other.x" [=[
+interface Internal { func id() -> int32; }
+public interface View : Internal {
+	func read(n: int32) -> int32;
+	func peer() -> View;
+}
+]=])
+file(WRITE "${work}/interfaces/app.x" [=[
+import "./bridge.xmod", type=module as bridge;
+import "./model.xmod", type=module as model;
+import "./other.xmod", type=module as other;
+class Local : bridge.Extended {
+	public func id() -> int32 { return 10; }
+	public func read(n: int32) -> int32 { return n + 20; }
+	public func peer() -> bridge.Reading { return this; }
+	public func bonus() -> int32 { return 12; }
+}
+func main() -> int32 {
+	var value: bridge.Extended = new Local();
+	var boxed: object = value;
+	if (!(boxed is bridge.Reading) || boxed is other.View) { return 0; }
+	if (model.sample().peer().read(5) != 6) { return 0; }
+	return bridge.run(value);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" --library interfaces/model.x)
+expect_command(0 "" "^$" "${XC}" --library interfaces/bridge.x)
+expect_command(0 "" "^$" "${XC}" --library interfaces/other.x)
+expect_command(0 "" "^$" "${XC}" interfaces/app.x)
+expect_command(42 "" "^$" "${X}" run interfaces/app.xmod)
+
+file(WRITE "${work}/interfaces/contract.x" "public interface Contract { func get() -> int32; }")
+file(WRITE "${work}/interfaces/type_only.x" [=[
+import "./contract.xmod", type=module as api;
+func main() { var value: api.Contract = null; }
+]=])
+expect_command(0 "" "^$" "${XC}" --library interfaces/contract.x)
+expect_command(0 "" "^$" "${XC}" interfaces/type_only.x)
+expect_command(0 "" "^$" "${X}" run interfaces/type_only.xmod)
+file(WRITE "${work}/interfaces/contract.x" "public interface Contract { func get() -> bool; }")
+expect_command(0 "" "^$" "${XC}" --library interfaces/contract.x)
+expect_command(1 "" "no compatible interface export for 'Contract'" "${X}" run interfaces/type_only.xmod)

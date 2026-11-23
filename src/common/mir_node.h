@@ -89,6 +89,10 @@ namespace x
 		std::vector<mir_field> fields;
 		std::vector<mir_function *> virtual_methods;
 		std::vector<mir_function *> interface_methods;
+		std::vector<std::shared_ptr<mir_type>> interface_bases;
+		std::string imported_object_module;
+		std::string object_symbol;
+		bool object_exported = false;
 		std::vector<mir_interface_binding> interface_bindings;
 	};
 

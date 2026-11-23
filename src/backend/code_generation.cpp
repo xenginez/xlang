@@ -69,6 +69,7 @@ namespace
 			entry.name = mir.entry ? entry_section_name : module_initializer_section_name;
 			module::write_u32(entry.data, _functions.at(mir.entry ? mir.entry : mir.initializer));
 			write_enum_contracts(mir);
+			write_object_contracts(mir);
 			write_exports(mir);
 
 			for (const auto &function : mir.functions)
@@ -79,6 +80,33 @@ namespace
 		x::module result() { return std::move(_module); }
 
 	private:
+		void write_object_contracts(const mir_module &mir)
+		{
+			module::custom_section::entry section{std::string(object_contracts_section_name), {}};
+			for (const auto &[name, type] : mir.types)
+			{
+				if (type->kind != type_kind_t::interface_ || (!mir.initializer && type->imported_object_module.empty()))
+					continue;
+				module::write_u32(section.data, type_index(*type));
+				module::write_u32(section.data, type->imported_object_module.empty() ? no_module_index
+					: string_index(type->imported_object_module));
+				module::write_u32(section.data, string_index(type->object_symbol));
+				module::write_u32(section.data, type->object_exported ? public_object_contract : 0);
+				module::write_u32(section.data, static_cast<std::uint32_t>(type->interface_bases.size()));
+				for (const auto &base : type->interface_bases)
+					module::write_u32(section.data, type_index(*base));
+				module::write_u32(section.data, static_cast<std::uint32_t>(type->interface_methods.size()));
+				for (const auto *method : type->interface_methods)
+				{
+					module::write_u32(section.data, string_index(method->name()));
+					module::write_u32(section.data, _functions.at(method));
+					module::write_u32(section.data, 0);
+				}
+			}
+			if (!section.data.empty())
+				_module._custom.entries.push_back(std::move(section));
+		}
+
 		void write_enum_contracts(const mir_module &mir)
 		{
 			module::custom_section::entry contracts{std::string(enum_contracts_section_name), {}};
@@ -187,6 +215,12 @@ namespace
 				{
 					auto &library = dependency(type->imported_enum_module);
 					library.entries.push_back({kind::type_, string_index(type->display_name), type_index(*type)});
+				}
+			for (const auto &[name, type] : mir.types)
+				if (!type->imported_object_module.empty())
+				{
+					auto &library = dependency(type->imported_object_module);
+					library.entries.push_back({kind::type_, string_index(type->object_symbol), type_index(*type)});
 				}
 		}
 

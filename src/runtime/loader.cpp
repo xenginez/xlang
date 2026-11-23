@@ -35,11 +35,15 @@ namespace
 	{
 		std::uint32_t first;
 		std::size_t count;
+		const std::map<std::uint32_t, std::uint32_t> *aliases = nullptr;
 
 		std::uint32_t operator()(std::uint32_t index) const
 		{
 			if (index >= count)
 				throw std::runtime_error("invalid module section index during linking");
+			if (aliases)
+				if (const auto found = aliases->find(index); found != aliases->end())
+					return found->second;
 			return first + index;
 		}
 
@@ -189,6 +193,8 @@ namespace
 			std::map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> functions;
 			std::map<std::uint32_t, std::uint32_t> globals;
 			std::map<std::uint32_t, std::uint32_t> enums;
+			std::map<std::uint32_t, std::uint32_t> objects;
+			std::map<std::uint32_t, std::uint32_t> methods;
 		};
 
 		struct library
@@ -197,6 +203,7 @@ namespace
 			std::map<symbol_key, std::uint32_t> functions;
 			std::map<std::string, std::pair<module_global_signature, std::uint32_t>> globals;
 			std::map<std::string, std::pair<module_type_ref, std::uint32_t>> enums;
+			std::map<std::string, module_object_contract> objects;
 		};
 
 		const library &load_library(const fs_path &path, unsigned depth)
@@ -232,6 +239,15 @@ namespace
 			}
 			for (const auto &symbol : exports.enums)
 				result.enums.emplace(symbol.type->enumeration->name, std::pair{symbol.type, indices.types(symbol.index)});
+			for (auto contract : exports.objects)
+				if (!contract.imported)
+				{
+					contract.index = indices.types(contract.index);
+					for (auto &method : contract.methods)
+						method.index = indices.functions(method.index);
+					const auto symbol = contract.type->nominal->symbol;
+					result.objects.emplace(symbol, std::move(contract));
+				}
 			result.visiting = false;
 			return result;
 		}
@@ -256,6 +272,11 @@ namespace
 						const auto &symbol = input._string.strings.at(item.name);
 						if (item.type == kind::type_)
 						{
+							if (reader.is_imported_object(item.index))
+							{
+								bind_object(reader.object_contract(item.index), symbols, symbol, result);
+								continue;
+							}
 							const auto target = symbols.enums.find(symbol);
 							if (!reader.is_imported_enum(item.index) || target == symbols.enums.end() ||
 								reader.type(item.index) != target->second.first)
@@ -294,6 +315,20 @@ namespace
 			return result;
 		}
 
+		static void bind_object(const module_object_contract &contract, const library &dependency,
+			const std::string &symbol, bindings &result)
+		{
+			const auto target = dependency.objects.find(symbol);
+			if (target == dependency.objects.end() || !contract.same_layout(target->second))
+				throw std::runtime_error("no compatible interface export for '" + symbol + "'");
+			const auto &provider = target->second;
+			if (!result.objects.emplace(contract.index, provider.index).second)
+				throw std::runtime_error("duplicate module interface import");
+			for (std::size_t i = 0; i < contract.methods.size(); ++i)
+				if (!result.methods.emplace(contract.methods[i].index, provider.methods[i].index).second)
+					throw std::runtime_error("duplicate imported interface method index");
+		}
+
 		module_indices::type_indices type_indices_for(const module &input, const bindings &imports, module_interface_reader &reader)
 		{
 			const auto range = index_of(_result->_type.entries, input._type.entries);
@@ -309,6 +344,13 @@ namespace
 						throw std::runtime_error("missing module enum import");
 					linked = target->second;
 				}
+			else if (reader.is_imported_object(local))
+			{
+				const auto target = imports.objects.find(local);
+				if (target == imports.objects.end())
+					throw std::runtime_error("missing module interface import");
+				linked = target->second;
+			}
 				else if (auto shape = reader.type(local); shape && shape->kind != module_type_kind::primitive)
 					linked = _canonical_types.try_emplace(std::move(shape), linked).first->second;
 				indices.values.push_back(linked);
@@ -319,11 +361,12 @@ namespace
 		module_indices append_module(module &input, const fs_path &path, const bindings &imports, module_interface_reader &reader)
 		{
 			auto &out = *_result;
-			const module_indices indices{
+			module_indices indices{
 				index_of(out._string.strings, input._string.strings), type_indices_for(input, imports, reader),
 				index_of(out._function.entries, input._function.entries), index_of(out._code.entries, input._code.entries),
 				index_of(out._vtable.entries, input._vtable.entries), index_of(out._global.entries, input._global.entries),
 				index_of(out._member.entries, input._member.entries)};
+			indices.functions.aliases = &imports.methods;
 			for (auto &entry : input._type.entries)
 				relocate_type(entry, indices);
 			for (auto &entry : input._function.entries)

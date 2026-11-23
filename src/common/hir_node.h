@@ -356,6 +356,9 @@ namespace x
 
 	public:
 		x::access_modifier_t access = x::access_modifier_t::public_;
+		std::string imported_module;
+		std::string imported_symbol;
+		bool is_exported = false;
 		std::shared_ptr<hir_type> type;
 
 		std::vector<std::shared_ptr<hir_type>> base_interfaces;

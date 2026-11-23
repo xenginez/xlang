@@ -41,6 +41,14 @@ namespace
 			  _module_globals(sources.size()), _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
+			for (const auto &source : sources)
+				for (const auto &[alias, library] : source.binary_libraries)
+					for (const auto &contract : library.exports->objects)
+					{
+						const auto [entry, added] = _object_contracts.emplace(contract.type.get(), &contract);
+						if (!added && !entry->second->same_layout(contract))
+							throw std::runtime_error("incompatible module interface declarations for '" + contract.name + "'");
+					}
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
 			{
 				for (const auto &node : sources[_source_index].program->nodes)
@@ -174,6 +182,7 @@ namespace
 			std::size_t depth = 0;
 			bool visiting = false;
 			bool complete = false;
+			const module_object_contract *imported = nullptr;
 		};
 
 		struct binding
@@ -497,6 +506,9 @@ namespace
 					auto &types = _module_named_types[_source_index];
 					for (const auto &symbol : library.enums)
 						types.emplace(import->alias + "." + symbol.type->enumeration->name, symbol.type);
+					for (const auto &contract : library.objects)
+						if (!contract.imported && (contract.flags & public_object_contract))
+							types.emplace(import->alias + "." + contract.type->nominal->symbol, contract.type);
 					for (const auto &alias : library.type_aliases)
 						if (!types.emplace(import->alias + "." + alias.name, alias.target).second)
 							fail(node, "duplicate library type name '" + alias.name + "'");
@@ -800,23 +812,33 @@ namespace
 			case module_type_kind::enumeration:
 				result = declare_imported_enum(source, *shape->enumeration);
 				break;
+			case module_type_kind::interface_:
+				result = declare_imported_interface(source, *_object_contracts.at(shape.get()));
+				break;
 			}
 			_imported_types.emplace(shape.get(), result);
+			if (shape->kind == module_type_kind::interface_ && _layouts_ready && !_building_layouts)
+				complete_type_layouts();
 			return result;
+		}
+
+		std::string library_path(const ast_node &source, const std::filesystem::path &file)
+		{
+			if (_module_import_root.empty())
+				_module_import_root = std::filesystem::canonical(utf8_path(_module->path())).parent_path();
+			const auto relative = file.lexically_relative(_module_import_root);
+			if (relative.empty())
+				fail(source, "cannot describe the library path relative to the root source");
+			const auto path = relative.generic_u8string();
+			return {path.begin(), path.end()};
 		}
 
 		std::shared_ptr<hir_type> declare_imported_enum(const ast_node &source, const module_enum_type &contract)
 		{
-			if (_enum_import_root.empty())
-				_enum_import_root = std::filesystem::canonical(utf8_path(_module->path())).parent_path();
-			const auto relative = contract.file.lexically_relative(_enum_import_root);
-			if (relative.empty())
-				fail(source, "cannot describe the enum's module relative to the root source");
-			const auto path = relative.generic_u8string();
 			auto enumeration = std::make_shared<hir_enum_decl>(contract.name);
 			enumeration->set_location(source.line(), source.column());
 			enumeration->set_fullname(contract.name);
-			enumeration->imported_module.assign(path.begin(), path.end());
+			enumeration->imported_module = library_path(source, contract.file);
 			enumeration->values = contract.members;
 			auto type = std::make_shared<hir_type>(contract.name, type_kind_t::enum_);
 			type->fullname = std::format("<imported enum {}>", _imported_types.size());
@@ -824,6 +846,27 @@ namespace
 			_enum_types.emplace(type.get(), enumeration.get());
 			_module->add_type(type);
 			_module->enums.push_back(std::move(enumeration));
+			return type;
+		}
+
+		std::shared_ptr<hir_type> declare_imported_interface(const ast_node &source, const module_object_contract &contract)
+		{
+			const auto &nominal = *contract.type->nominal;
+			auto declaration = std::make_shared<hir_interface_decl>(contract.name);
+			declaration->set_fullname(contract.name);
+			declaration->set_location(source.line(), source.column());
+			declaration->imported_module = library_path(source, nominal.file);
+			declaration->imported_symbol = nominal.symbol;
+			declaration->is_exported = (contract.flags & public_object_contract) != 0;
+			auto type = std::make_shared<hir_type>(contract.name, type_kind_t::interface_);
+			type->fullname = std::format("<imported interface {}>", _imported_types.size());
+			declaration->type = type;
+			_interface_types.emplace(type.get(), declaration.get());
+			_interface_indices.emplace(declaration.get(), _interface_definitions.size());
+			_interface_definitions.push_back({.source = nullptr, .declaration = declaration.get(),
+				.source_index = _source_index, .imported = &contract});
+			_module->add_type(type);
+			_module->interfaces.push_back(std::move(declaration));
 			return type;
 		}
 
@@ -930,6 +973,8 @@ namespace
 						_module->type_alias_exports.emplace_back(name, entry.type);
 					else if (entry.type->kind == type_kind_t::enum_)
 						_enum_types.at(entry.type.get())->is_exported = true;
+					else if (entry.type->kind == type_kind_t::interface_)
+						_interface_types.at(entry.type.get())->is_exported = true;
 				}
 		}
 
@@ -1192,33 +1237,35 @@ namespace
 			if (definition.complete)
 				return;
 			const type_environment context(*this, definition.source_index, definition.scope, definition.types);
-			const auto &source = *definition.source;
+			const auto &location = definition.source ? static_cast<const ast_node &>(*definition.source)
+				: *_sources[definition.source_index].program;
 			auto &contract = *definition.declaration;
 			if (definition.visiting)
-				fail(source, "cyclic interface inheritance");
+				fail(location, "cyclic interface inheritance");
 			if (visiting_depth > max_inheritance_depth)
-				fail(source, "interface inheritance depth exceeded");
+				fail(location, "interface inheritance depth exceeded");
 			definition.visiting = true;
 			definition.depth = 1;
 
-			for (const auto &input : source.bases)
+			if (definition.imported)
 			{
-				const auto base = type(*input, false);
-				if (base->kind != type_kind_t::interface_)
-					fail(*input, "an interface may only inherit other interfaces");
-				if (std::find(contract.base_interfaces.begin(), contract.base_interfaces.end(), base) != contract.base_interfaces.end())
-					fail(*input, "duplicate base interface");
-				const auto *base_contract = _interface_types.at(base.get());
-				auto &base_definition = _interface_definitions[_interface_indices.at(base_contract)];
-				declare_interface_members(base_definition, visiting_depth + 1);
-				definition.depth = std::max(definition.depth, base_definition.depth + 1);
-				if (definition.depth > max_inheritance_depth)
-					fail(*input, "interface inheritance depth exceeded");
-				contract.base_interfaces.push_back(base);
-				include_interface(contract.type->interfaces, base);
-				for (const auto &signature : base_contract->methods)
-					merge_interface_method(*input, contract, signature);
+				for (const auto &base : definition.imported->bases)
+					add_interface_base(location, definition, imported_type(location, base), visiting_depth);
+				for (const auto &method : definition.imported->methods)
+				{
+					auto signature = imported_method(location, contract, contract.type, method);
+					signature->is_abstract = true;
+					merge_interface_method(location, contract, signature);
+					contract.declared_methods.push_back(std::move(signature));
+				}
+				definition.visiting = false;
+				definition.complete = true;
+				return;
 			}
+
+			const auto &source = *definition.source;
+			for (const auto &input : source.bases)
+				add_interface_base(*input, definition, type(*input, false), visiting_depth);
 
 			for (const auto &input : source.members)
 			{
@@ -1233,6 +1280,48 @@ namespace
 			}
 			definition.visiting = false;
 			definition.complete = true;
+		}
+
+		void add_interface_base(const ast_node &source, interface_definition &definition,
+			const std::shared_ptr<hir_type> &base, std::size_t visiting_depth)
+		{
+			auto &contract = *definition.declaration;
+			if (base->kind != type_kind_t::interface_)
+				fail(source, "an interface may only inherit other interfaces");
+			if (std::find(contract.base_interfaces.begin(), contract.base_interfaces.end(), base) != contract.base_interfaces.end())
+				fail(source, "duplicate base interface");
+			const auto *base_contract = _interface_types.at(base.get());
+			auto &base_definition = _interface_definitions[_interface_indices.at(base_contract)];
+			declare_interface_members(base_definition, visiting_depth + 1);
+			definition.depth = std::max(definition.depth, base_definition.depth + 1);
+			if (definition.depth > max_inheritance_depth)
+				fail(source, "interface inheritance depth exceeded");
+			contract.base_interfaces.push_back(base);
+			include_interface(contract.type->interfaces, base);
+			for (const auto &signature : base_contract->methods)
+				merge_interface_method(source, contract, signature);
+		}
+
+		std::shared_ptr<hir_function> imported_method(const ast_node &source, hir_node &owner,
+			const std::shared_ptr<hir_type> &type, const module_method_contract &method)
+		{
+			auto function = std::make_shared<hir_function>(method.name);
+			function->set_location(source.line(), source.column());
+			function->set_fullname(std::format("{}.<method {}>", type->fullname, method.index));
+			function->parent = &owner;
+			function->return_type = imported_type(source, method.signature.result);
+			function->receiver = at<hir_parameter>(source);
+			function->receiver->name = "this";
+			function->receiver->type = type;
+			for (std::size_t i = 1; i < method.signature.parameters.size(); ++i)
+			{
+				auto param = at<hir_parameter>(source);
+				param->index = static_cast<std::uint32_t>(i);
+				param->type = imported_type(source, method.signature.parameters[i]);
+				function->parameters.push_back(std::move(param));
+			}
+			_module->add_function(function);
+			return function;
 		}
 
 		void declare_members(class_definition &definition, std::size_t visiting_depth = 1)
@@ -3122,7 +3211,8 @@ namespace
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, overload_set>> _module_functions;
 		std::map<const module_type *, std::shared_ptr<hir_type>> _imported_types;
-		std::filesystem::path _enum_import_root;
+		std::filesystem::path _module_import_root;
+		std::map<const module_type *, const module_object_contract *> _object_contracts;
 		std::set<std::string> _import_paths;
 		std::vector<std::map<std::string, named_type>> _named_types;
 		std::vector<std::map<std::string, module_type_ref>> _module_named_types;

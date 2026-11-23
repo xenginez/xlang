@@ -49,6 +49,7 @@ x::module_interface_reader::module_interface_reader(const module &mod, module_ty
 	: _module(mod), _pool(pool), _cache(mod._type.entries.size())
 {
 	read_enum_contracts(file);
+	read_object_contracts(file);
 }
 
 x::module_type_ref x::module_interface_reader::type(std::uint32_t index)
@@ -105,8 +106,12 @@ x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, st
 	else if (const auto *task = std::get_if<types::task_type>(&info))
 		entry.type = read_children(module_type_kind::task, {}, depth, task->result);
 	else if (std::holds_alternative<types::enum_type>(info))
+	{
 		if (const auto declared = _enums.find(index); declared != _enums.end())
 			entry.type = declared->second.type;
+	}
+	else if (const auto declared = _objects.find(index); declared != _objects.end())
+		entry.type = declared->second.type;
 	entry.status = state::complete;
 	return entry.type;
 }
@@ -325,6 +330,112 @@ bool x::module_interface_reader::is_imported_enum(std::uint32_t index) const
 	return found != _enums.end() && found->second.imported;
 }
 
+bool x::module_method_contract::same_layout(const module_method_contract &other) const
+{
+	return name == other.name && signature == other.signature && flags == other.flags;
+}
+
+bool x::module_object_contract::same_layout(const module_object_contract &other) const
+{
+	return type == other.type && name == other.name && flags == other.flags && bases == other.bases &&
+		std::equal(methods.begin(), methods.end(), other.methods.begin(), other.methods.end(),
+			[](const auto &a, const auto &b) { return a.same_layout(b); });
+}
+
+void x::module_interface_reader::read_object_contracts(const std::filesystem::path &file)
+{
+	const auto *section = find_record(_module, object_contracts_section_name);
+	if (!section)
+		return;
+	const auto &data = section->data;
+	int offset = 0;
+	const auto word = [&] {
+		std::uint32_t value;
+		offset += module::read_u32(data, offset, value);
+		return value;
+	};
+	const auto name = [&]() -> const std::string & {
+		const auto &value = _module._string.strings.at(word());
+		if (value.empty() || value.find('\0') != std::string::npos)
+			throw std::runtime_error("invalid module object name");
+		return value;
+	};
+	const auto count = [&](std::size_t words) {
+		const auto size = word();
+		if (size > (data.size() - offset) / (words * sizeof(std::uint32_t)))
+			throw std::runtime_error("invalid module object contract length");
+		return size;
+	};
+	std::set<module_type_ref> seen;
+	std::map<std::uint32_t, std::pair<std::filesystem::path, std::filesystem::path>> paths;
+	while (static_cast<std::size_t>(offset) < data.size())
+	{
+		const auto index = word();
+		const auto library = word();
+		const auto &symbol = name();
+		const auto flags = word();
+		using types = module::type_section;
+		const auto *layout = std::get_if<types::interface_type>(&_module._type.entries.at(index).info);
+		if (!layout || (flags & ~public_object_contract))
+			throw std::runtime_error("invalid module interface contract");
+		const auto [location, first] = paths.try_emplace(library);
+		auto &[path, owner] = location->second;
+		const bool imported = library != no_module_index;
+		if (first)
+		{
+			path = imported ? (file.parent_path() / relative_module_path(_module._string.strings.at(library))).lexically_normal() : file;
+			owner = file.empty() ? path : std::filesystem::weakly_canonical(path);
+		}
+		module_type shape{module_type_kind::interface_};
+		shape.nominal = module_nominal_type{owner, path, symbol};
+		object_record contract{_pool.intern(std::move(shape)), _module._string.strings.at(layout->name), flags, imported};
+		for (auto bases = count(1); bases != 0; --bases)
+			contract.bases.push_back(word());
+		const auto methods = count(3);
+		if (methods != layout->function_indices.size())
+			throw std::runtime_error("module interface method table does not match its contract");
+		for (std::uint32_t slot = 0; slot < methods; ++slot)
+		{
+			object_record::method method{name(), word(), word()};
+			if (method.index != layout->function_indices[slot] || method.flags != 0)
+				throw std::runtime_error("invalid module interface method");
+			contract.methods.push_back(std::move(method));
+		}
+		if (!seen.insert(contract.type).second || !_objects.emplace(index, std::move(contract)).second)
+			throw std::runtime_error("duplicate module object contract");
+	}
+}
+
+bool x::module_interface_reader::is_imported_object(std::uint32_t index) const
+{
+	const auto found = _objects.find(index);
+	return found != _objects.end() && found->second.imported;
+}
+
+x::module_object_contract x::module_interface_reader::object_contract(std::uint32_t index)
+{
+	const auto &record = _objects.at(index);
+	module_object_contract result{record.type, record.name, index, record.flags, record.imported};
+	std::set<module_type_ref> bases;
+	for (auto base : record.bases)
+	{
+		auto shape = type(base);
+		if (!shape || shape->kind != module_type_kind::interface_ || !bases.insert(shape).second)
+			throw std::runtime_error("invalid base in module interface contract");
+		result.bases.push_back(std::move(shape));
+	}
+	std::set<std::pair<std::string, std::vector<module_type_ref>>> signatures;
+	for (const auto &method : record.methods)
+	{
+		auto signature = function_signature(method.index);
+		if (!signature || signature->parameters.empty() || signature->parameters.front() != record.type ||
+			!signatures.emplace(method.name, signature->parameters).second)
+			throw std::runtime_error("unsupported or duplicate module interface method '" + record.name + "." + method.name + "'");
+		result.methods.push_back({method.name, std::move(*signature), method.index, method.flags});
+	}
+	return result;
+}
+
 x::module_library_interface x::module_interface_reader::exports()
 {
 	const auto initializer = module_function_record(_module, module_initializer_section_name);
@@ -335,6 +446,8 @@ x::module_library_interface x::module_interface_reader::exports()
 	for (const auto &[index, entry] : _enums)
 		if (!entry.imported)
 			result.enums.push_back({index, entry.type});
+	for (const auto &[index, entry] : _objects)
+		result.objects.push_back(object_contract(index));
 	return result;
 }
 
