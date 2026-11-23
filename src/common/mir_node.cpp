@@ -926,6 +926,14 @@ std::shared_ptr<x::mir_operand> x::mir_builder::create_typeof(std::shared_ptr<mi
 	return insert_instruction(inst)->result;
 }
 
+std::shared_ptr<x::mir_operand> x::mir_builder::create_stringify(std::shared_ptr<mir_operand> value)
+{
+	auto inst = std::make_shared<mir_instruction>(mirnode_t::inst_stringify);
+	inst->operands.push_back(std::move(value));
+	create_result(inst, _function->parent()->type_string);
+	return insert_instruction(inst)->result;
+}
+
 std::shared_ptr<x::mir_operand> x::mir_builder::create_spawn(mir_function *target, std::shared_ptr<mir_type> task_type,
 	const std::vector<std::shared_ptr<mir_operand>> &arguments)
 {

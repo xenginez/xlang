@@ -5,6 +5,12 @@ x::token::token(x::token_t type, std::string_view value, std::string_view path, 
 {
 }
 
+x::token::token(std::string_view path, size_t line, size_t column, std::vector<interpolation_part> parts)
+	: token(token_t::interpolated_string, {}, path, line, column)
+{
+	_interpolation = std::make_shared<const std::vector<interpolation_part>>(std::move(parts));
+}
+
 bool x::token::is(x::token_t type) const
 {
 	return _type == type;

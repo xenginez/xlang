@@ -35,7 +35,8 @@ namespace x
 		operator_,
 		keyword,
 		comment,
-		end_of_file
+		end_of_file,
+		interpolated_string
 	};
 
 	enum class import_t
@@ -125,6 +126,7 @@ namespace x
 		unsigned_literal,
 		floating_literal,
 		string_literal,
+		interpolation_expression,
 	};
 
 	enum class section_t
@@ -491,6 +493,7 @@ namespace x
 		sleep_task_,
 		read_text_task_,
 		write_text_task_,
+		stringify_,
 	};
 
 	enum class cast_mode
@@ -498,6 +501,7 @@ namespace x
 		checked_,
 		test_,
 		nullable_,
+		stringify_,
 	};
 
 	enum class basetype_t
@@ -689,6 +693,7 @@ namespace x
 		inst_dynamic_is,
 		inst_dynamic_as,
 		inst_typeof,
+		inst_stringify,
 		inst_ld_dynamic_field,
 		inst_st_dynamic_field,
 		inst_spawn_task,

@@ -96,6 +96,7 @@ namespace x
 		bool starts_template_call() const;
 		std::shared_ptr<x::expression> parse_closure();
 		std::shared_ptr<x::expression> parse_primary();
+		std::shared_ptr<x::expression> parse_interpolation(const token &source);
 
 	private:
 		access_modifier_t parse_access_modifier();

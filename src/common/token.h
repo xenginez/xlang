@@ -8,16 +8,21 @@
  */
 #pragma once
 
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "common/global.h"
 
 namespace x
 {
+	struct interpolation_part;
+
 	class token
 	{
 	public:
 		token(x::token_t type = x::token_t::unknown, std::string_view value = {}, std::string_view path = {}, size_t line = 0, size_t column = 0);
+		token(std::string_view path, size_t line, size_t column, std::vector<interpolation_part> parts);
 
 	public:
 		bool is(x::token_t type) const;
@@ -41,6 +46,7 @@ namespace x
 		x::token_t type() const;
 		std::string_view path() const;
 		std::string value() const;
+		const std::vector<interpolation_part> &interpolation_parts() const { return *_interpolation; }
 
 	public:
 		x::keyword_t get_keyword() const;
@@ -52,5 +58,12 @@ namespace x
 		x::token_t _type;
 		std::string _path;
 		std::string _value;
+		std::shared_ptr<const std::vector<interpolation_part>> _interpolation;
+	};
+
+	struct interpolation_part
+	{
+		std::string text;
+		std::vector<token> expression;
 	};
 }

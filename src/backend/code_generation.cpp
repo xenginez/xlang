@@ -671,6 +671,10 @@ namespace
 					load(*args[0]);
 					write(opcode::typeof_);
 					break;
+				case instruction::inst_stringify:
+					load(*args[0]);
+					write(opcode::stringify_);
+					break;
 				case instruction::inst_ld_dynamic_field: case instruction::inst_st_dynamic_field:
 				{
 					load(*args[0]);

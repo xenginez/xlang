@@ -1,6 +1,7 @@
 #include "scanner.h"
 
 #include <map>
+#include <utility>
 
 namespace
 {
@@ -52,7 +53,7 @@ std::vector<x::token> x::scanner::tokens(std::string_view path, std::string_view
 	return tokens;
 }
 
-x::token x::scanner::next_token()
+x::token x::scanner::next_token(std::size_t interpolation_depth)
 {
 	x::token token;
 
@@ -73,6 +74,10 @@ x::token x::scanner::next_token()
 	else if (ch == U'"' || ch == U'\'')
 	{
 		token = scan_string();
+	}
+	else if (ch == U'$' && _pos + 1 < _source.size() && _source[_pos + 1] == '"')
+	{
+		token = scan_string(interpolation_depth + 1);
 	}
 	else if (ch == U'/' && (_pos + 1 < _source.size()) && (_source[_pos + 1] == U'/' || _source[_pos + 1] == U'*'))
 	{
@@ -240,11 +245,18 @@ x::token x::scanner::scan_number()
 	return {x::token_t::number, value, _path, start_line, start_column};
 }
 
-x::token x::scanner::scan_string()
+x::token x::scanner::scan_string(std::size_t interpolation_depth)
 {
 	std::string value;
 	size_t start_line = _line;
 	size_t start_column = _column;
+	std::vector<interpolation_part> parts;
+	if (interpolation_depth != 0)
+	{
+		get(); // '$'
+		if (interpolation_depth > 64)
+			return {token_t::unknown, "string interpolation nesting limit exceeded", _path, start_line, start_column};
+	}
 
 	unicode quote = get();
 
@@ -255,7 +267,45 @@ x::token x::scanner::scan_string()
 			return {x::token_t::unknown, "invalid UTF-8 in string literal", _path, start_line, start_column};
 		if (ch == quote)
 		{
+			if (interpolation_depth != 0)
+			{
+				parts.push_back({std::move(value), {}});
+				return {_path, start_line, start_column, std::move(parts)};
+			}
 			return {x::token_t::string, value, _path, start_line, start_column};
+		}
+		else if (interpolation_depth != 0 && (ch == U'{' || ch == U'}'))
+		{
+			if (peek() == ch)
+			{
+				push(value, get());
+				continue;
+			}
+			if (ch == U'}')
+				return {token_t::unknown, "unescaped '}' in interpolated string", _path, _line, _column - 1};
+
+			auto &part = parts.emplace_back(interpolation_part{std::exchange(value, {}), {}});
+			std::size_t braces = 0;
+			for (;;)
+			{
+				skip_whitespace();
+				auto token = next_token(interpolation_depth);
+				if (token.is(token_t::unknown))
+					return token;
+				if (token.is(token_t::end_of_file))
+					return {token_t::unknown, "unterminated string interpolation", _path, start_line, start_column};
+				if (token.is(operator_t::rightbrace_) && braces == 0)
+				{
+					part.expression.emplace_back(token_t::end_of_file, "", _path, token.line(), token.column());
+					break;
+				}
+				if (token.is(operator_t::leftbrace_))
+					++braces;
+				else if (token.is(operator_t::rightbrace_))
+					--braces;
+				if (!token.is_comment())
+					part.expression.push_back(std::move(token));
+			}
 		}
 		else if (ch == U'\\')
 		{

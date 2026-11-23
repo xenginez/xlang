@@ -2562,6 +2562,36 @@ bool x::parser::starts_template_call() const
 	return false;
 }
 
+std::shared_ptr<x::expression> x::parser::parse_interpolation(const token &source)
+{
+	auto result = std::make_shared<interpolation_expression>(source.line(), source.column());
+	for (const auto &part : source.interpolation_parts())
+	{
+		if (!part.text.empty())
+		{
+			auto text = std::make_shared<string_literal>(source.line(), source.column());
+			text->value = part.text;
+			result->parts.push_back(std::move(text));
+		}
+		if (!part.expression.empty())
+		{
+			parser nested;
+			nested._tokens = part.expression;
+			nested._nesting = _nesting;
+			auto value = nested.parse_expression();
+			if (!value)
+				nested.error("expected an expression in string interpolation");
+			else if (!nested.is_at_end())
+				nested.error("expected '}' after interpolation expression");
+			if (nested._has_error)
+				_has_error = true;
+			else
+				result->parts.push_back(std::move(value));
+		}
+	}
+	return result;
+}
+
 std::shared_ptr<x::expression> x::parser::parse_primary()
 {
 	if (peek().is_integer())
@@ -2606,6 +2636,10 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 		auto literal = std::make_shared<x::string_literal>(tk.line(), tk.column());
 		literal->value = tk.value();
 		return literal;
+	}
+	else if (check(token_t::interpolated_string))
+	{
+		return parse_interpolation(get());
 	}
 	else if (match(x::keyword_t::null_))
 	{

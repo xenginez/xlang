@@ -674,6 +674,8 @@ namespace
 				const auto &cast = static_cast<const hir_cast_expr &>(node);
 				auto type = _target.parent()->find_type(cast.target_type->fullname);
 				auto value = expression(*cast.operand);
+				if (cast.mode == cast_mode::stringify_)
+					return _builder.create_stringify(value);
 				if ((cast.operand->result_type->is_base() && cast.operand->result_type->base_type == basetype_t::object_) ||
 					type == _target.parent()->type_object)
 					return _builder.create_cast(value, type, cast.mode, true)->result;

@@ -331,3 +331,8 @@ void x::string_literal::accept(ast_visitor &visitor)
 {
 	visitor.visit(*this);
 }
+
+void x::interpolation_expression::accept(ast_visitor &visitor)
+{
+	visitor.visit(*this);
+}

@@ -3001,6 +3001,40 @@ namespace
 			return owner->second;
 		}
 
+		std::shared_ptr<hir_expression> interpolate(const interpolation_expression &input, std::size_t first, std::size_t last)
+		{
+			if (first == last)
+			{
+				auto empty = at<hir_literal_expr>(input);
+				empty->result_type = _module->type_string;
+				empty->literal_type = basetype_t::string_;
+				empty->value = std::string{};
+				return empty;
+			}
+			if (last - first == 1)
+			{
+				const auto &part = *input.parts[first];
+				auto value = expression(part);
+				const auto &type = value->result_type;
+				if (type == _module->type_string)
+					return value;
+				if (!is_numeric(type) && type != _module->type_bool && type->kind != type_kind_t::enum_)
+					fail(part, "interpolation requires a string, bool, number or enum");
+				auto converted = at<hir_cast_expr>(part);
+				converted->mode = cast_mode::stringify_;
+				converted->target_type = converted->result_type = _module->type_string;
+				converted->operand = std::move(value);
+				return converted;
+			}
+			const auto middle = first + (last - first) / 2;
+			auto combined = at<hir_binary_expr>(input);
+			combined->op = operator_t::add_;
+			combined->result_type = _module->type_string;
+			combined->left = interpolate(input, first, middle);
+			combined->right = interpolate(input, middle, last);
+			return combined;
+		}
+
 		std::shared_ptr<hir_expression> array_literal(const array_expression &input, const std::shared_ptr<hir_type> &expected)
 		{
 			auto node = at<hir_array_expr>(input);
@@ -3045,6 +3079,11 @@ namespace
 				node->literal_type = basetype_t::string_;
 				node->result_type = _module->type_string;
 				return node;
+			}
+			case astnode_t::interpolation_expression:
+			{
+				const auto &input = static_cast<const interpolation_expression &>(source);
+				return interpolate(input, 0, input.parts.size());
 			}
 			case astnode_t::identifier_expression:
 			{

@@ -678,6 +678,12 @@ void x::ast_visitor::visit(string_literal &node)
 {
 }
 
+void x::ast_visitor::visit(interpolation_expression &node)
+{
+	for (const auto &part : node.parts)
+		part->accept(*this);
+}
+
 void x::scope_visitor::visitor(const std::shared_ptr<x::symbol_table> &symbol_table)
 {
 	_table = symbol_table;
@@ -1760,6 +1766,17 @@ void x::copy_visitor::visit(string_literal &node)
 	auto _node = std::make_shared<string_literal>(node.line(), node.column());
 	_node->value = node.value;
 	push(_node);
+}
+
+void x::copy_visitor::visit(interpolation_expression &node)
+{
+	auto result = std::make_shared<interpolation_expression>(node.line(), node.column());
+	for (const auto &part : node.parts)
+	{
+		part->accept(*this);
+		result->parts.push_back(std::static_pointer_cast<expression>(pop()));
+	}
+	push(result);
 }
 
 void x::copy_visitor::push(const std::shared_ptr<x::ast_node> &node)

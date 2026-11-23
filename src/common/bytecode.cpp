@@ -47,6 +47,7 @@ namespace
 		OPCODE(ret_cleanup, none)
 		OPCODE(floating_negate, none)
 		OPCODE(typeof, none)
+		OPCODE(stringify, none)
 		OPCODE(await_task, none)
 		OPCODE(yield_task, none)
 		OPCODE(eq, none)

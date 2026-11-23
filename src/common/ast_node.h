@@ -90,6 +90,7 @@ namespace x
 	class unsigned_literal;
 	class floating_literal;
 	class string_literal;
+	class interpolation_expression;
 
 	class ast_node : public std::enable_shared_from_this<ast_node>
 	{
@@ -751,6 +752,15 @@ namespace x
 	public:
 		string_literal(size_t line, size_t column) : expression(x::astnode_t::string_literal, line, column) {}
 		std::string value;
+		void accept(ast_visitor &visitor) override;
+	};
+
+	class interpolation_expression : public expression
+	{
+	public:
+		interpolation_expression(size_t line, size_t column)
+			: expression(astnode_t::interpolation_expression, line, column) {}
+		std::vector<std::shared_ptr<expression>> parts;
 		void accept(ast_visitor &visitor) override;
 	};
 }

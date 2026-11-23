@@ -33,7 +33,7 @@ namespace x
 		std::vector<x::token> tokens(std::string_view path, std::string_view source, std::vector<token_span> *spans = nullptr);
 
 	private:
-		x::token next_token();
+		x::token next_token(std::size_t interpolation_depth = 0);
 		bool is_eof() const;
 
 	private:
@@ -41,7 +41,7 @@ namespace x
 		unicode peek();
 		void skip_whitespace();
 		x::token scan_number();
-		x::token scan_string();
+		x::token scan_string(std::size_t interpolation_depth = 0);
 		x::token scan_comment();
 		x::token scan_operator();
 		x::token scan_identifier_or_keyword();

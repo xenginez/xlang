@@ -1206,6 +1206,39 @@ expect_command(1 "" "range bounds must be integers" "${XC}" invalid_range.x)
 file(WRITE "${work}/incomplete_range.x" "func main() { foreach (n : 1..=) {} }")
 expect_command(1 "" "expected an upper bound" "${XC}" incomplete_range.x)
 
+file(WRITE "${work}/interpolation.x" [=[
+import "std.io" as io;
+enum Code { Value = 7 }
+var count = 0;
+func next() -> int32 { count++; return count; }
+template<T> func display(value: T) -> string { return $"<{value}>"; }
+func main() -> int32 {
+	var wide: uint64 = 18446744073709551615;
+	var negative: int64 = -9223372036854775808;
+	var ratio: float32 = 0.1;
+	var result = $"{{{next()}}} {next()} {false} {ratio} {wide} {negative} {Code.Value}";
+	io.println(result);
+	io.println($"中文\t{display<bool>(true)} {$"nested {"}"}"} {1 /* } */ + 1}");
+	if ($"" == "" && count == 2) { return 42; }
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" interpolation.x)
+expect_command(42 "{1} 2 false 0.1 18446744073709551615 -9223372036854775808 7\n中文\t<true> nested } 2\n" "^$" "${X}" run interpolation.xmod)
+
+file(WRITE "${work}/interpolation_type.x" [=[
+func main() { var text = $"invalid {[1, 2]}"; }
+]=])
+expect_command(1 "" "interpolation requires a string, bool, number or enum" "${XC}" interpolation_type.x)
+file(WRITE "${work}/interpolation_empty.x" [=[
+func main() { var text = $"invalid { }"; }
+]=])
+expect_command(1 "" "expected an expression in string interpolation" "${XC}" interpolation_empty.x)
+file(WRITE "${work}/interpolation_brace.x" [=[
+func main() { var text = $"invalid }"; }
+]=])
+expect_command(1 "" "unescaped '}' in interpolated string" "${XC}" interpolation_brace.x)
+
 file(WRITE "${work}/dependencies/global_state.x" [=[
 import "std.io" as io;
 namespace state {

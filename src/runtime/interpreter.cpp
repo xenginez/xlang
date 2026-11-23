@@ -1124,6 +1124,7 @@ namespace
 				case opcode::neg_i32_: push(checked_int(-static_cast<std::int64_t>(pop_as<std::int32_t>()))); break;
 				case opcode::not_: push(~pop_as<std::int32_t>()); break;
 				case opcode::concat_str_: concatenate(); break;
+				case opcode::stringify_: stringify(); break;
 				default: arithmetic(op); break;
 				}
 			}
@@ -2006,6 +2007,30 @@ namespace
 			if (const auto *typed = std::get_if<T>(&input))
 				return *typed;
 			invalid("unexpected operand type");
+		}
+
+		void stringify()
+		{
+			auto input = pop();
+			if (std::holds_alternative<string_value>(input))
+			{
+				push(std::move(input));
+				return;
+			}
+			std::string text;
+			if (const auto integer = integer_value(input))
+				text = std::format("{}{}", integer->negative ? "-" : "", integer->magnitude);
+			else if (const auto *number = std::get_if<floating_value>(&input))
+				text = number->type == basetype_t::float32_ ? std::format("{}", static_cast<float>(number->number))
+					: std::format("{}", number->number);
+			else if (const auto *flag = std::get_if<bool>(&input))
+				text = *flag ? "true" : "false";
+			else if (const auto *item = std::get_if<enum_value>(&input))
+				text = std::to_string(item->number);
+			else
+				invalid("unsupported value in string interpolation");
+			auto *storage = allocate_string(text, {});
+			push(string_value{storage->text, storage});
 		}
 
 		void concatenate()
