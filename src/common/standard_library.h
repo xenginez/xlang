@@ -17,6 +17,7 @@ namespace x
 		path_join, path_parent, path_name, path_extension, path_normalize,
 		current_directory, environment_has, environment_get, platform, architecture,
 		wall_time, monotonic_time, thread_id, cpu_count, process_id, run_process,
+		tcp_listen, tcp_connect, tcp_accept, tcp_port, tcp_timeout, tcp_send, tcp_receive, tcp_close,
 	};
 
 	struct standard_signature
@@ -76,6 +77,14 @@ namespace x
 		{"cpuCount", standard_type::int32_, {}},
 		{"processId", standard_type::int64_, {}},
 		{"runProcess", standard_type::int32_, {standard_type::string_, standard_type::strings}},
+		{"tcpListen", standard_type::int32_, {standard_type::string_, standard_type::int32_}},
+		{"tcpConnect", standard_type::int32_, {standard_type::string_, standard_type::int32_, standard_type::int32_}},
+		{"tcpAccept", standard_type::int32_, {standard_type::int32_}},
+		{"tcpPort", standard_type::int32_, {standard_type::int32_}},
+		{"tcpTimeout", standard_type::void_, {standard_type::int32_, standard_type::int32_}},
+		{"tcpSend", standard_type::void_, {standard_type::int32_, standard_type::bytes}},
+		{"tcpReceive", standard_type::bytes, {standard_type::int32_, standard_type::int32_}},
+		{"tcpClose", standard_type::void_, {standard_type::int32_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

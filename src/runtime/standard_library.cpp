@@ -105,6 +105,7 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	using fn = standard_function;
 	const auto text = [&](std::size_t index) -> const std::string & { return std::get<std::string>(arguments[index]); };
 	const auto number = [&](std::size_t index) { return std::get<double>(arguments[index]); };
+	const auto integer = [&](std::size_t index) { return std::get<std::int32_t>(arguments[index]); };
 	const auto path = [&](std::size_t index) { return path_from(text(index)); };
 	switch (function)
 	{
@@ -214,6 +215,14 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::cpu_count: return static_cast<std::int32_t>(std::max(1u, std::thread::hardware_concurrency()));
 	case fn::process_id: return current_process_id();
 	case fn::run_process: return run_process(text(0), std::get<std::vector<std::string>>(arguments[1]));
+	case fn::tcp_listen: return _tcp.listen(text(0), integer(1));
+	case fn::tcp_connect: return _tcp.connect(text(0), integer(1), integer(2));
+	case fn::tcp_accept: return _tcp.accept(integer(0));
+	case fn::tcp_port: return _tcp.local_port(integer(0));
+	case fn::tcp_timeout: _tcp.timeout(integer(0), integer(1)); return {};
+	case fn::tcp_send: _tcp.send(integer(0), std::get<std::vector<std::byte>>(arguments[1])); return {};
+	case fn::tcp_receive: return _tcp.receive(integer(0), integer(1));
+	case fn::tcp_close: _tcp.close(integer(0)); return {};
 	}
 	throw std::logic_error("unknown standard library function");
 }

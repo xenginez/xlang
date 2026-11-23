@@ -47,9 +47,9 @@ output = "build/hello.xmod"
 
 `xd trace app.xmod` 解析依赖并用解释器运行模块，将实际执行的指令、任务编号、调用深度和函数位置输出到标准错误。程序继续使用标准输出，并保留原退出码。追踪中的函数索引按运行时链接后的模块计算。
 
-当前语法使用 `func` 和半角标点。已支持 `int32`（也可写为 `int`）、`bool`、字符串、局部变量及类型推断、函数调用、`if`、`while`、`break`、`continue` 和内置的 `std.io.println(string)`。局部变量需初始化，条件需为布尔值。整数溢出和除零会报运行时错误，`&&` 和 `||` 采用短路求值。
+当前语法使用 `func` 和半角标点。已支持 `int32`（也可写为 `int`）、`bool`、字符串、局部变量及类型推断、函数调用、`if`、`while`、`break` 和 `continue`。局部变量需初始化，条件需为布尔值。整数溢出和除零会报运行时错误，`&&` 和 `||` 采用短路求值。
 
-标准库源码位于 `lib`。用 `import "std.encoding" as encoding;` 等语句导入，编译器会将用到的模块编入产物。在已安装的环境中，源码位于 `lib/xlang`，可用 `XLANG_STDLIB_DIR` 指定其他目录。各模块的标准库操作可在启用或关闭 FFI 的构建中使用。
+标准库源码位于 `lib`。用 `import "std.encoding" as encoding;` 等语句导入，编译器会将用到的模块编入产物。在已安装的环境中，源码位于 `lib/xlang`，可用 `XLANG_STDLIB_DIR` 指定其他目录。各模块的标准库操作可在启用或关闭 FFI 的构建中使用。见[标准库 API](lib/README.md)。
 
 `$"Hello, {name}. Total: {count + 1}"` 在字符串中插入表达式。表达式从左到右各求值一次，支持字符串、布尔值、整数、浮点数和枚举。枚举输出其整数值。用 `{{` 和 `}}` 写出字面花括号，普通字符串的转义也可在插值字符串中使用。
 
@@ -227,7 +227,7 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 
 	2. 类与接口
 	```x
-	import "std.math" as math;
+	import "std.numeric" as math;
 
 	namespace shapes {
 		interface Drawable {

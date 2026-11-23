@@ -16,8 +16,10 @@ function(expect_command expected output_pattern error_pattern)
 	endif()
 endfunction()
 
-foreach(module IN ITEMS io numeric encoding fmt container json regex sync concurrent fs os processing threading time)
-	expect_command(0 "^$" "^$" "${XC}" --library "${LIB}/${module}.x" -o "compiled/${module}.xmod")
+file(GLOB sources LIST_DIRECTORIES false "${LIB}/*.x")
+foreach(source IN LISTS sources)
+	get_filename_component(module "${source}" NAME_WE)
+	expect_command(0 "^$" "^$" "${XC}" --library "${source}" -o "compiled/${module}.xmod")
 endforeach()
 
 file(WRITE "${work}/core.x" [=[
@@ -187,3 +189,45 @@ execute_process(COMMAND "${X}" run read_line.xmod WORKING_DIRECTORY "${work}"
 if(NOT code STREQUAL "42" OR error)
 	message(FATAL_ERROR "Unexpected line input result ${code}: ${error}")
 endif()
+
+file(WRITE "${work}/tcp.x" [=[
+import "./compiled/net.xmod", type=module as net;
+import "std.encoding" as encoding;
+func main() -> int32 {
+	var listener = net.listen("127.0.0.1", 0);
+	defer { listener.close(); }
+	var port = listener.localPort();
+	if (port <= 0) { return 1; }
+	var client = net.connect("127.0.0.1", port, 1000);
+	defer { client.close(); }
+	var server = listener.accept();
+	defer { server.close(); }
+	server.setTimeout(5);
+	try { server.receive(1); return 2; } catch (error: string) {
+		if (error != "TCP operation timed out") { return 3; }
+	}
+	server.setTimeout(1000);
+	client.sendAll([65, 0]);
+	client.sendAll([255, 10]);
+	var data = server.receiveExactly(4);
+	if (data[0] != 65 || data[1] != 0 || data[2] != 255 || data[3] != 10) { return 4; }
+	server.sendAll(encoding.encodeUtf8("你好"));
+	if (encoding.decodeUtf8(client.receiveExactly(6)) != "你好") { return 5; }
+	server.close();
+	if (len(client.receive(8)) != 0 || !server.closed()) { return 6; }
+	try { server.sendAll([1]); return 7; } catch (error: string) {}
+	try { net.connect("invalid address", port); return 8; } catch (error: string) {}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" tcp.x)
+expect_command(42 "^$" "^$" "${X}" run tcp.xmod)
+
+file(MAKE_DIRECTORY "${work}/stdlib-override")
+file(WRITE "${work}/stdlib-override/numeric.x" "public func answer() -> int32 { return 42; }")
+file(WRITE "${work}/override.x" [=[
+import "std.numeric" as math;
+func main() -> int32 { return math.answer(); }
+]=])
+expect_command(0 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_STDLIB_DIR=${work}/stdlib-override" "${XC}" override.x)
+expect_command(42 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_STDLIB_DIR=${work}/absent" "${X}" run override.xmod)

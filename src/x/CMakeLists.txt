@@ -1,9 +1,13 @@
 add_library(xlang_runtime STATIC ../runtime/loader.cpp ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
-	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp ../runtime/standard_process.cpp)
+	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp
+	../runtime/standard_process.cpp ../runtime/standard_tcp.cpp)
 add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
 target_link_libraries(xlang_native PRIVATE xlang_module)
 find_package(Threads REQUIRED)
 target_link_libraries(xlang_runtime PUBLIC xlang_module PRIVATE Threads::Threads xlang_native)
+if(WIN32)
+	target_link_libraries(xlang_runtime PRIVATE ws2_32)
+endif()
 
 option(XLANG_ENABLE_FFI "Enable C ABI calls into native libraries with libffi" OFF)
 if(XLANG_ENABLE_FFI)

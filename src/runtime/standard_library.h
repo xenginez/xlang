@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "common/standard_library.h"
+#include "standard_tcp.h"
 
 namespace x
 {
@@ -21,5 +22,6 @@ namespace x
 
 	private:
 		std::ostream &_output;
+		tcp_network _tcp;
 	};
 }
