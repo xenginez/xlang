@@ -301,7 +301,7 @@ namespace
 				node.label,
 				[&] { return node.condition ? expression(*node.condition) : operand{}; },
 				[&] { statement(*node.body); },
-				[&] { if (node.increment) expression(*node.increment); });
+				[&](mir_basic_block *) { if (node.increment) expression(*node.increment); });
 		}
 
 		void lower_do_while(const hir_do_while_stmt &node)
@@ -329,6 +329,11 @@ namespace
 
 		void lower_foreach(const hir_foreach_stmt &node)
 		{
+			if (node.range_end)
+			{
+				lower_range_loop(node);
+				return;
+			}
 			auto array = expression(*node.iterable);
 			const auto int_type = _target.parent()->type_int32;
 			auto counter = _target.create_local("", int_type);
@@ -354,11 +359,59 @@ namespace
 						_builder.create_store(index, current);
 					statement(*node.body);
 				},
-				[&]
+				[&](mir_basic_block *)
 				{
 					auto current = _builder.create_load(counter)->result;
 					auto next = _builder.create_add(current, _builder.create_const_int(1, int_type))->result;
 					_builder.create_store(counter, next);
+				});
+		}
+
+		void lower_range_loop(const hir_foreach_stmt &node)
+		{
+			const auto first = expression(*node.iterable);
+			const auto last = expression(*node.range_end);
+			const auto type = first->type();
+			const auto counter = _target.create_local("", type);
+			const auto item = local_slot(*node.value_variable, type);
+			_builder.create_store(counter, first);
+
+			const auto int_type = _target.parent()->type_int32;
+			operand index;
+			operand index_counter;
+			if (node.index_variable)
+			{
+				index = local_slot(*node.index_variable, int_type);
+				index_counter = _target.create_local("", int_type);
+				_builder.create_store(index_counter, _builder.create_const_int(0, int_type));
+			}
+			counted_loop(
+				node.label,
+				[&] {
+					const auto current = _builder.create_load(counter)->result;
+					return (node.range_inclusive ? _builder.create_le(current, last) :
+						_builder.create_lt(current, last))->result;
+				},
+				[&] {
+					_builder.create_store(item, _builder.create_load(counter)->result);
+					if (index)
+						_builder.create_store(index, _builder.create_load(index_counter)->result);
+					statement(*node.body);
+				},
+				[&](mir_basic_block *exit) {
+					const auto current = _builder.create_load(counter)->result;
+					if (node.range_inclusive)
+					{
+						auto *advance = _target.create_basic_block("range.advance");
+						_builder.create_jz(_builder.create_eq(current, last)->result, exit, advance);
+						_builder.set_insert_point(advance);
+					}
+					_builder.create_store(counter, _builder.create_add(current, _builder.create_const_int(1, type))->result);
+					if (index_counter)
+					{
+						const auto previous = _builder.create_load(index_counter)->result;
+						_builder.create_store(index_counter, _builder.create_add(previous, _builder.create_const_int(1, int_type))->result);
+					}
 				});
 		}
 
@@ -389,7 +442,7 @@ namespace
 			else
 			{
 				_builder.set_insert_point(increment);
-				advance();
+				advance(exit);
 				_builder.create_jmp(test);
 			}
 

@@ -1175,6 +1175,37 @@ expect_command(1 "" "a label must precede a loop" "${XC}" non_loop_label.x)
 file(WRITE "${work}/cleanup_label.x" "func main() { outer: while (true) { defer { continue outer; } } }")
 expect_command(1 "" "unknown loop label 'outer'" "${XC}" cleanup_label.x)
 
+file(WRITE "${work}/range_loops.x" [=[
+var calls = 0;
+func start() -> int32 { calls = calls * 10 + 1; return -2; }
+func stop() -> int32 { calls = calls * 10 + 2; return 3; }
+func main() -> int32 {
+	var sum = 0;
+	count: foreach (n, index : start()..stop()) {
+		if (n == 0) { continue count; }
+		sum += n + index;
+		n = 100;
+		index = 100;
+	}
+	foreach (n : 1..1) { return 1; }
+	foreach (n : 2..=1) { return 2; }
+	foreach (n : 2147483646..=2147483647) {
+		if (n == 2147483647) { sum += 10; }
+	}
+	var last: uint8 = 255;
+	foreach (n : 254..=last) {
+		if (n == last) { sum += 12; }
+	}
+	return sum + calls;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" range_loops.x)
+expect_command(42 "" "^$" "${X}" run range_loops.xmod)
+file(WRITE "${work}/invalid_range.x" "func main() { foreach (n : 0.5..4.5) {} }")
+expect_command(1 "" "range bounds must be integers" "${XC}" invalid_range.x)
+file(WRITE "${work}/incomplete_range.x" "func main() { foreach (n : 1..=) {} }")
+expect_command(1 "" "expected an upper bound" "${XC}" incomplete_range.x)
+
 file(WRITE "${work}/dependencies/global_state.x" [=[
 import "std.io" as io;
 namespace state {

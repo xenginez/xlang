@@ -87,6 +87,8 @@ output = "build/hello.xmod"
 
 `outer: for (...) { ... }` 为循环命名，`break outer;` 退出该循环，`continue outer;` 进入该循环的下一次迭代。`while`、`do ... while` 和 `foreach` 也支持标签。标签在循环体内有效，跳转会执行所离开作用域的 `defer` 和 `finally`。
 
+`foreach (n : start..end)` 递增遍历整数半开区间，`start..=end` 包含结束值。端点在进入循环时从左到右各求值一次，起点大于终点时循环为空。端点使用相同的整数类型，迭代变量继承该类型。可用 `foreach (n, index : start..end)` 获取从零开始的索引。
+
 `do { ... } while (condition);` 在第一次检查条件之前执行循环体。`continue` 跳到条件检查，`break` 直接退出循环。
 
 `defer { ... }` 在当前作用域退出时执行。作用域内已到达的多个 `defer` 按逆序执行，包括通过 `return`、`break` 或 `continue` 退出的情况。返回值在执行清理前求值，清理代码读取局部变量当时的值。

@@ -434,6 +434,8 @@ namespace x
 		std::string iterator;
 		std::string index;
 		std::shared_ptr<ast_node> collection;
+		std::shared_ptr<ast_node> range_end;
+		bool range_inclusive = false;
 		std::shared_ptr<ast_node> body;
 		void accept(ast_visitor &visitor) override;
 	};

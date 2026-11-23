@@ -579,6 +579,8 @@ namespace x
 		std::shared_ptr<hir_local_stmt> value_variable;
 		std::shared_ptr<hir_local_stmt> index_variable;
 		std::shared_ptr<hir_expression> iterable;
+		std::shared_ptr<hir_expression> range_end;
+		bool range_inclusive = false;
 		std::shared_ptr<hir_statement> body;
 	};
 

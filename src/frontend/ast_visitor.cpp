@@ -362,6 +362,8 @@ void x::ast_visitor::visit(foreach_statement &node)
 	{
 		node.collection->accept(*this);
 	}
+	if (node.range_end)
+		node.range_end->accept(*this);
 	if (node.body)
 	{
 		node.body->accept(*this);
@@ -1311,10 +1313,16 @@ void x::copy_visitor::visit(foreach_statement &node)
 	_node->label = node.label;
 	_node->iterator = node.iterator;
 	_node->index = node.index;
+	_node->range_inclusive = node.range_inclusive;
 	if (node.collection)
 	{
 		node.collection->accept(*this);
 		_node->collection = std::dynamic_pointer_cast<x::expression>(pop());
+	}
+	if (node.range_end)
+	{
+		node.range_end->accept(*this);
+		_node->range_end = pop();
 	}
 	if (node.body)
 	{

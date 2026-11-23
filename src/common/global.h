@@ -252,6 +252,8 @@ namespace x
 		semicolon_,	   // semicolon operator ';'
 		question_,	   // question mark operator '?'
 		dot_,		   // dot operator '.'
+		range_,		   // half-open range '..'
+		range_inclusive_, // closed range '..='
 		varargs_,	   // variadic arguments '...'
 		leftparent_,   // left parenthesis '('
 		rightparent_,  // right parenthesis ')'

@@ -2194,16 +2194,39 @@ namespace
 		{
 			auto node = at<hir_foreach_stmt>(input);
 			node->label = input.label;
-			node->iterable = expression(*input.collection);
-			if (node->iterable->result_type->kind != type_kind_t::array_)
-				fail(*input.collection, "foreach requires an array");
+			std::shared_ptr<hir_type> element;
+			if (input.range_end)
+			{
+				if (is_integer_literal(*input.collection) && !is_integer_literal(*input.range_end))
+				{
+					node->range_end = expression(*input.range_end);
+					node->iterable = expression(*input.collection, node->range_end->result_type);
+				}
+				else
+				{
+					node->iterable = expression(*input.collection);
+					node->range_end = expression(*input.range_end, node->iterable->result_type);
+				}
+				element = node->iterable->result_type;
+				if (!element->is_integer() || !node->range_end->result_type->is_integer())
+					fail(input, "range bounds must be integers");
+				require_type(input, node->range_end->result_type, element);
+				node->range_inclusive = input.range_inclusive;
+			}
+			else
+			{
+				node->iterable = expression(*input.collection);
+				if (node->iterable->result_type->kind != type_kind_t::array_)
+					fail(*input.collection, "foreach requires an array or integer range");
+				element = node->iterable->result_type->element_type;
+			}
 			if (!input.index.empty() && input.index == input.iterator)
 				fail(input, "foreach value and index require different names");
 
 			_scopes.emplace_back();
 			node->value_variable = at<hir_local_stmt>(input);
 			node->value_variable->name = input.iterator;
-			node->value_variable->type = node->iterable->result_type->element_type;
+			node->value_variable->type = element;
 			_scopes.back().emplace(input.iterator, binding{node->value_variable.get(), node->value_variable->type});
 			if (!input.index.empty())
 			{

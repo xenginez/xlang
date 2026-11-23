@@ -1637,6 +1637,14 @@ std::shared_ptr<x::statement> x::parser::parse_foreach_statement(std::string lab
 
 	foreach_node->collection = collection;
 
+	if (match(x::operator_t::range_) || match(x::operator_t::range_inclusive_))
+	{
+		foreach_node->range_inclusive = prev().is(x::operator_t::range_inclusive_);
+		foreach_node->range_end = parse_expression();
+		if (!foreach_node->range_end)
+			error("expected an upper bound after the range operator");
+	}
+
 	if (!match(x::operator_t::rightparent_))
 	{
 		error("expected ')' after foreach clauses");

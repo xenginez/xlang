@@ -138,6 +138,8 @@ bool x::token::is(x::operator_t operator_) const
 			CASE(semicolon, ";");
 			CASE(question, "?");
 			CASE(dot, ".");
+			CASE(range, "..");
+			CASE(range_inclusive, "..=");
 			CASE(varargs, "...");
 			CASE(leftparent, "(");
 			CASE(rightparent, ")");
@@ -355,6 +357,8 @@ x::operator_t x::token::get_operator() const
 		CASE(semicolon, ";");
 		CASE(question, "?");
 		CASE(dot, ".");
+		CASE(range, "..");
+		CASE(range_inclusive, "..=");
 		CASE(varargs, "...");
 		CASE(leftparent, "(");
 		CASE(rightparent, ")");

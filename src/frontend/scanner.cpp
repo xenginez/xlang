@@ -352,6 +352,13 @@ x::token x::scanner::scan_operator()
 	push(value, ch);
 
 	unicode next_ch = peek();
+	if (ch == U'.' && next_ch == U'.')
+	{
+		push(value, get());
+		if (peek() == U'=' || peek() == U'.')
+			push(value, get());
+		return {x::token_t::operator_, value, _path, start_line, start_column};
+	}
 	// Keep bare angle brackets separate so nested types can end with ">>".
 	if ((ch == U'<' || ch == U'>') && next_ch == ch &&
 		_source.size() - _pos >= 2 && _source[_pos + 1] == '=')
