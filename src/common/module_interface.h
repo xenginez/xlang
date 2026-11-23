@@ -10,7 +10,7 @@
 
 namespace x
 {
-	enum class module_type_kind { primitive, array, tuple };
+	enum class module_type_kind { primitive, array, tuple, function, task };
 	struct module_type;
 	using module_type_ref = std::shared_ptr<const module_type>;
 
@@ -20,7 +20,7 @@ namespace x
 	{
 		module_type_kind kind;
 		basetype_t primitive = basetype_t::void_;
-		std::vector<module_type_ref> children;
+		std::vector<module_type_ref> children; // Function and task result comes first, null for void.
 		std::size_t depth = 0;
 		auto operator<=>(const module_type &) const = default;
 	};
@@ -94,7 +94,8 @@ namespace x
 			module_type_ref type;
 		};
 		module_type_ref read_type(std::uint32_t index, std::size_t depth);
-		module_type_ref read_children(module_type_kind kind, std::span<const std::uint32_t> children, std::size_t depth);
+		module_type_ref read_children(module_type_kind kind, std::span<const std::uint32_t> children,
+			std::size_t depth, std::optional<std::uint32_t> result_index = {});
 		std::vector<module_function_export> read_functions(std::uint32_t initializer);
 		std::vector<module_global_export> read_globals();
 

@@ -770,6 +770,17 @@ namespace
 				result = tuple_type_for(source, elements);
 				break;
 			}
+			case module_type_kind::function:
+			{
+				std::vector<std::shared_ptr<hir_type>> parameters;
+				for (const auto &param : std::span(shape->children).subspan(1))
+					parameters.push_back(imported_type(source, param));
+				result = function_type_for(imported_type(source, shape->children.front()), parameters);
+				break;
+			}
+			case module_type_kind::task:
+				result = task_type_for(imported_type(source, shape->children.front()));
+				break;
 			}
 			_imported_types.emplace(shape.get(), result);
 			return result;

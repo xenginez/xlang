@@ -10,6 +10,7 @@
 namespace
 {
 	using namespace x;
+	struct type_depth_limit {};
 
 	const module::custom_section::entry *find_record(const module &mod, std::string_view name)
 	{
@@ -48,18 +49,30 @@ x::module_interface_reader::module_interface_reader(const module &mod, module_ty
 	: _module(mod), _pool(pool), _cache(mod._type.entries.size()) {}
 
 x::module_type_ref x::module_interface_reader::type(std::uint32_t index)
+try
 {
 	return read_type(index, 0);
+}
+catch (const type_depth_limit &)
+{
+	return {};
 }
 
 x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, std::size_t depth)
 {
 	using types = module::type_section;
 	auto &entry = _cache.at(index);
-	if (entry.status == state::visiting || depth > max_inheritance_depth)
-		throw std::runtime_error("invalid or excessively nested module type");
+	if (entry.status == state::visiting)
+		throw std::runtime_error("cyclic module type");
 	if (entry.status == state::complete)
 		return entry.type;
+	if (depth > max_inheritance_depth)
+		throw type_depth_limit{};
+	struct pending_type
+	{
+		state &status;
+		~pending_type() { if (status == state::visiting) status = state::unread; }
+	} pending{entry.status};
 	entry.status = state::visiting;
 	const auto &info = _module._type.entries[index].info;
 	if (const auto *base = std::get_if<types::base_type>(&info))
@@ -79,24 +92,41 @@ x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, st
 			throw std::runtime_error("invalid module tuple size");
 		entry.type = read_children(module_type_kind::tuple, tuple->element_types, depth);
 	}
+	else if (const auto *function = std::get_if<types::function_type>(&info))
+	{
+		if (function->results.size() > 1 || (!function->results.empty() && function->results.front() == no_module_index))
+			throw std::runtime_error("invalid module function type");
+		const auto result = function->results.empty() ? no_module_index : function->results.front();
+		entry.type = read_children(module_type_kind::function, function->params, depth, result);
+	}
+	else if (const auto *task = std::get_if<types::task_type>(&info))
+		entry.type = read_children(module_type_kind::task, {}, depth, task->result);
 	entry.status = state::complete;
 	return entry.type;
 }
 
 x::module_type_ref x::module_interface_reader::read_children(module_type_kind kind,
-	std::span<const std::uint32_t> children, std::size_t depth)
+	std::span<const std::uint32_t> children, std::size_t depth, std::optional<std::uint32_t> result_index)
 {
 	module_type result{kind};
-	for (auto index : children)
-	{
+	result.depth = 1;
+	const auto append_child = [&](std::uint32_t index) {
 		auto child = read_type(index, depth + 1);
 		if (!child)
-			return {};
+			return false;
 		result.depth = std::max(result.depth, child->depth + 1);
 		result.children.push_back(std::move(child));
+		return true;
+	};
+	if (result_index)
+	{
+		if (*result_index == no_module_index)
+			result.children.emplace_back();
+		else if (!append_child(*result_index))
+			return {};
 	}
-	if (result.depth > max_inheritance_depth)
-		throw std::runtime_error("module type nesting limit exceeded");
+	if (!std::all_of(children.begin(), children.end(), append_child) || result.depth > max_inheritance_depth)
+		return {};
 	return _pool.intern(std::move(result));
 }
 

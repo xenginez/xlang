@@ -288,11 +288,8 @@ namespace
 			for (std::uint32_t local = 0; local < range.count; ++local)
 			{
 				auto linked = range(local);
-				const auto &info = input._type.entries[local].info;
-				if (std::holds_alternative<module::type_section::array_type>(info) ||
-					std::holds_alternative<module::type_section::tuple_type>(info))
-					if (auto shape = reader.type(local))
-						linked = _canonical_types.try_emplace(std::move(shape), linked).first->second;
+				if (auto shape = reader.type(local); shape && shape->kind != module_type_kind::primitive)
+					linked = _canonical_types.try_emplace(std::move(shape), linked).first->second;
 				indices.values.push_back(linked);
 			}
 			return indices;

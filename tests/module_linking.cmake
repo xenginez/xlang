@@ -179,3 +179,36 @@ expect_command(0 "" "^$" "${XC}" aggregate/shape_app.x)
 file(WRITE "${work}/aggregate/shape.x" "public func read() -> (int32[], int32) { return ([42], 1); }")
 expect_command(0 "" "^$" "${XC}" --library aggregate/shape.x)
 expect_command(1 "" "no compatible export for 'read'" "${X}" run aggregate/shape_app.xmod)
+
+file(MAKE_DIRECTORY "${work}/callable")
+file(WRITE "${work}/callable/lib.x" [=[
+using Handler = func(int32) -> int32;
+public func callback(offset: int32) -> Handler {
+	return func([offset], n: int32) -> int32 { return n + offset; };
+}
+public var handler: Handler = callback(1);
+public func apply(input: Handler, n: int32) -> int32 { return input(n); }
+public func join(pending: task<int32>) -> int32 { return await pending; }
+public func forward(pending: task<void>) -> task<void> { return pending; }
+public func launch() -> task<int32> { return delayed(); }
+func async delayed() -> int32 { yield; return 2; }
+]=])
+file(WRITE "${work}/callable/app.x" [=[
+import "./lib.xmod", type=module as lib;
+var marked = false;
+func async mark() { yield; marked = true; }
+func async local() -> int32 { yield; return 4; }
+func main() -> int32 {
+	var increment = lib.callback(6);
+	var pending: task<int32> = local();
+	var boxed: object = increment;
+	if (!(boxed is func(int32) -> int32) || lib.apply(increment, 5) != 11) { return 0; }
+	lib.handler = increment;
+	await lib.forward(mark());
+	if (!marked) { return 0; }
+	return lib.handler(30) + lib.join(pending) + lib.join(lib.launch());
+}
+]=])
+expect_command(0 "" "^$" "${XC}" --library callable/lib.x)
+expect_command(0 "" "^$" "${XC}" callable/app.x)
+expect_command(42 "" "^$" "${X}" run callable/app.xmod)
