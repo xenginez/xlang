@@ -1247,6 +1247,7 @@ void x::copy_visitor::visit(if_statement &node)
 void x::copy_visitor::visit(while_statement &node)
 {
 	auto _node = std::make_shared<while_statement>(node.line(), node.column());
+	_node->label = node.label;
 	if (node.condition)
 	{
 		node.condition->accept(*this);
@@ -1263,6 +1264,7 @@ void x::copy_visitor::visit(while_statement &node)
 void x::copy_visitor::visit(do_while_statement &node)
 {
 	auto _node = std::make_shared<do_while_statement>(node.line(), node.column());
+	_node->label = node.label;
 	if (node.body)
 	{
 		node.body->accept(*this);
@@ -1279,6 +1281,7 @@ void x::copy_visitor::visit(do_while_statement &node)
 void x::copy_visitor::visit(for_statement &node)
 {
 	auto _node = std::make_shared<for_statement>(node.line(), node.column());
+	_node->label = node.label;
 	if (node.init)
 	{
 		node.init->accept(*this);
@@ -1305,6 +1308,7 @@ void x::copy_visitor::visit(for_statement &node)
 void x::copy_visitor::visit(foreach_statement &node)
 {
 	auto _node = std::make_shared<foreach_statement>(node.line(), node.column());
+	_node->label = node.label;
 	_node->iterator = node.iterator;
 	_node->index = node.index;
 	if (node.collection)
@@ -1357,12 +1361,16 @@ void x::copy_visitor::visit(case_statement &node)
 
 void x::copy_visitor::visit(break_statement &node)
 {
-	push(std::make_shared<break_statement>(node.line(), node.column()));
+	auto copy = std::make_shared<break_statement>(node.line(), node.column());
+	copy->label = node.label;
+	push(copy);
 }
 
 void x::copy_visitor::visit(continue_statement &node)
 {
-	push(std::make_shared<continue_statement>(node.line(), node.column()));
+	auto copy = std::make_shared<continue_statement>(node.line(), node.column());
+	copy->label = node.label;
+	push(copy);
 }
 
 void x::copy_visitor::visit(return_statement &node)

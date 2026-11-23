@@ -1894,6 +1894,22 @@ namespace
 			return node;
 		}
 
+		std::shared_ptr<hir_statement> loop_body(const ast_node &source, const ast_node &body, std::string_view label)
+		{
+			if (!label.empty() && std::ranges::find(_loop_labels, label) != _loop_labels.end())
+				fail(source, "duplicate active loop label '" + std::string(label) + "'");
+			_loop_labels.push_back(label);
+			auto result = scoped_statement(body);
+			_loop_labels.pop_back();
+			return result;
+		}
+
+		void check_loop_label(const ast_node &source, std::string_view label)
+		{
+			if (!label.empty() && std::ranges::find(_loop_labels, label) == _loop_labels.end())
+				fail(source, "unknown loop label '" + std::string(label) + "'");
+		}
+
 		std::shared_ptr<hir_statement> scoped_statement(const ast_node &source)
 		{
 			_scopes.emplace_back();
@@ -1962,18 +1978,16 @@ namespace
 				const auto &input = static_cast<const while_statement &>(source);
 				auto node = at<hir_while_stmt>(source);
 				node->condition = condition(*input.condition);
-				++_loop_depth;
-				node->body = scoped_statement(*input.body);
-				--_loop_depth;
+				node->label = input.label;
+				node->body = loop_body(source, *input.body, input.label);
 				return node;
 			}
 			case astnode_t::do_while_statement:
 			{
 				const auto &input = static_cast<const do_while_statement &>(source);
 				auto node = at<hir_do_while_stmt>(source);
-				++_loop_depth;
-				node->body = scoped_statement(*input.body);
-				--_loop_depth;
+				node->label = input.label;
+				node->body = loop_body(source, *input.body, input.label);
 				node->condition = condition(*input.condition);
 				return node;
 			}
@@ -1981,6 +1995,7 @@ namespace
 			{
 				const auto &input = static_cast<const for_statement &>(source);
 				auto node = at<hir_for_stmt>(source);
+				node->label = input.label;
 				_scopes.emplace_back();
 				if (input.init)
 					node->init = statement(*input.init);
@@ -1988,24 +2003,32 @@ namespace
 					node->condition = condition(*input.condition);
 				if (input.increment)
 					node->increment = expression(*input.increment);
-				++_loop_depth;
-				node->body = scoped_statement(*input.body);
-				--_loop_depth;
+				node->body = loop_body(source, *input.body, input.label);
 				_scopes.pop_back();
 				return node;
 			}
 			case astnode_t::break_statement:
-				if (_loop_depth == 0 && _switch_depth == 0)
+			{
+				auto node = at<hir_break_stmt>(source);
+				node->label = static_cast<const break_statement &>(source).label;
+				check_loop_label(source, node->label);
+				if (_loop_labels.empty() && _switch_depth == 0)
 					fail(source, "'break' requires a loop or switch");
-				return at<hir_break_stmt>(source);
+				return node;
+			}
 			case astnode_t::switch_statement:
 				return lower_switch(static_cast<const switch_statement &>(source));
 			case astnode_t::foreach_statement:
 				return lower_foreach(static_cast<const foreach_statement &>(source));
 			case astnode_t::continue_statement:
-				if (_loop_depth == 0)
+			{
+				auto node = at<hir_continue_stmt>(source);
+				node->label = static_cast<const continue_statement &>(source).label;
+				check_loop_label(source, node->label);
+				if (_loop_labels.empty())
 					fail(source, "'continue' requires a loop");
-				return at<hir_continue_stmt>(source);
+				return node;
+			}
 			case astnode_t::return_statement:
 			{
 				if (_in_defer)
@@ -2033,13 +2056,13 @@ namespace
 			{
 				const auto &input = static_cast<const defer_statement &>(source);
 				auto node = at<hir_defer_stmt>(source);
-				const auto loops = std::exchange(_loop_depth, 0);
+				auto loops = std::exchange(_loop_labels, {});
 				const auto switches = std::exchange(_switch_depth, 0);
 				const auto inside_defer = std::exchange(_in_defer, true);
 				node->body = statement(*input.body);
 				_in_defer = inside_defer;
 				_switch_depth = switches;
-				_loop_depth = loops;
+				_loop_labels = std::move(loops);
 				return node;
 			}
 			case astnode_t::throw_statement:
@@ -2112,13 +2135,13 @@ namespace
 			{
 				const auto &source = static_cast<const finally_statement &>(*input.finally_clause);
 				node->finally_block = at<hir_finally_stmt>(source);
-				const auto loops = std::exchange(_loop_depth, 0);
+				auto loops = std::exchange(_loop_labels, {});
 				const auto switches = std::exchange(_switch_depth, 0);
 				const auto inside_finally = std::exchange(_in_finally, true);
 				node->finally_block->body = std::static_pointer_cast<hir_block_stmt>(statement(*source.body));
 				_in_finally = inside_finally;
 				_switch_depth = switches;
-				_loop_depth = loops;
+				_loop_labels = std::move(loops);
 			}
 			return node;
 		}
@@ -2170,6 +2193,7 @@ namespace
 		std::shared_ptr<hir_foreach_stmt> lower_foreach(const foreach_statement &input)
 		{
 			auto node = at<hir_foreach_stmt>(input);
+			node->label = input.label;
 			node->iterable = expression(*input.collection);
 			if (node->iterable->result_type->kind != type_kind_t::array_)
 				fail(*input.collection, "foreach requires an array");
@@ -2188,9 +2212,7 @@ namespace
 				node->index_variable->type = _module->type_int32;
 				_scopes.back().emplace(input.index, binding{node->index_variable.get(), _module->type_int32});
 			}
-			++_loop_depth;
-			node->body = scoped_statement(*input.body);
-			--_loop_depth;
+			node->body = loop_body(input, *input.body, input.label);
 			_scopes.pop_back();
 			return node;
 		}
@@ -2575,7 +2597,7 @@ namespace
 
 			auto saved_scopes = std::exchange(_scopes, {});
 			auto *saved_function = std::exchange(_function, function.get());
-			const auto loops = std::exchange(_loop_depth, 0);
+			auto loops = std::exchange(_loop_labels, {});
 			const auto switches = std::exchange(_switch_depth, 0);
 			const auto catches = std::exchange(_catch_depth, 0);
 			const auto inside_defer = std::exchange(_in_defer, false);
@@ -2583,7 +2605,7 @@ namespace
 			const auto restore = [&] {
 				_scopes = std::move(saved_scopes);
 				_function = saved_function;
-				_loop_depth = loops;
+				_loop_labels = std::move(loops);
 				_switch_depth = switches;
 				_catch_depth = catches;
 				_in_defer = inside_defer;
@@ -3356,7 +3378,7 @@ namespace
 		bool _in_defer = false;
 		bool _in_finally = false;
 		std::string _namespace;
-		std::size_t _loop_depth = 0;
+		std::vector<std::string_view> _loop_labels;
 		std::size_t _catch_depth = 0;
 		std::size_t _switch_depth = 0;
 	};

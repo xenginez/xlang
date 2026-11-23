@@ -135,15 +135,14 @@ namespace
 				return;
 			case hirnode_t::stmt_break:
 			{
-				const auto target = _control_targets.back();
+				const auto target = find_control_target(static_cast<const hir_break_stmt &>(node).label, false);
 				leave_scopes(target.scope_count);
 				jump_if_reachable(target.exit);
 				break;
 			}
 			case hirnode_t::stmt_continue:
 			{
-				const auto target = *std::find_if(_control_targets.rbegin(), _control_targets.rend(),
-					[](const control_target &scope) { return scope.continue_target != nullptr; });
+				const auto target = find_control_target(static_cast<const hir_continue_stmt &>(node).label, true);
 				leave_scopes(target.scope_count);
 				jump_if_reachable(target.continue_target);
 				break;
@@ -287,7 +286,7 @@ namespace
 			_builder.create_jz(value, body, exit);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({condition_block, exit, _scope_handlers.size()});
+			_control_targets.push_back({condition_block, exit, _scope_handlers.size(), node.label});
 			statement(*node.body);
 			_control_targets.pop_back();
 			jump_if_reachable(condition_block);
@@ -299,6 +298,7 @@ namespace
 			if (node.init)
 				statement(*node.init);
 			counted_loop(
+				node.label,
 				[&] { return node.condition ? expression(*node.condition) : operand{}; },
 				[&] { statement(*node.body); },
 				[&] { if (node.increment) expression(*node.increment); });
@@ -312,7 +312,7 @@ namespace
 			_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({test, exit, _scope_handlers.size()});
+			_control_targets.push_back({test, exit, _scope_handlers.size(), node.label});
 			statement(*node.body);
 			_control_targets.pop_back();
 			jump_if_reachable(test);
@@ -343,6 +343,7 @@ namespace
 			}
 
 			counted_loop(
+				node.label,
 				[&] { return _builder.create_lt(_builder.create_load(counter)->result, length)->result; },
 				[&]
 				{
@@ -362,7 +363,7 @@ namespace
 		}
 
 		template<typename Condition, typename Body, typename Advance>
-		void counted_loop(Condition condition, Body execute_body, Advance advance)
+		void counted_loop(std::string_view label, Condition condition, Body execute_body, Advance advance)
 		{
 			auto *test = _target.create_basic_block("loop.test");
 			auto *body = _target.create_basic_block("loop.body");
@@ -377,7 +378,7 @@ namespace
 				_builder.create_jmp(body);
 
 			_builder.set_insert_point(body);
-			_control_targets.push_back({increment, exit, _scope_handlers.size()});
+			_control_targets.push_back({increment, exit, _scope_handlers.size(), label});
 			execute_body();
 			_control_targets.pop_back();
 			jump_if_reachable(increment);
@@ -723,7 +724,16 @@ namespace
 			mir_basic_block *continue_target;
 			mir_basic_block *exit;
 			std::size_t scope_count;
+			std::string_view label;
 		};
+
+		control_target find_control_target(std::string_view label, bool continuing) const
+		{
+			for (auto target = _control_targets.rbegin(); target != _control_targets.rend(); ++target)
+				if ((!continuing || target->continue_target) && (label.empty() || label == target->label))
+					return *target;
+			throw std::logic_error("missing loop or switch target in MIR generation");
+		}
 
 		mir_builder _builder;
 		mir_function &_target;

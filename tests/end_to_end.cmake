@@ -1131,6 +1131,50 @@ expect_command(1 "" "'return' cannot leave a defer block" "${XC}" defer_return.x
 file(WRITE "${work}/defer_continue.x" "func main() { while (true) { defer { continue; } } }")
 expect_command(1 "" "'continue' requires a loop" "${XC}" defer_continue.x)
 
+file(WRITE "${work}/loop_labels.x" [=[
+template<T> func pick(n: T) -> T {
+	search: foreach (item : [n]) {
+		while (true) { break search; }
+		return item;
+	}
+	return n;
+}
+func main() -> int32 {
+	var total = 0;
+	outer: for (var i = 0; i < 4; i++) {
+		defer { total += 4; }
+		foreach (item : [0, 1]) {
+			try {
+				switch (i) {
+					case 0: continue outer;
+					case 1: break outer;
+				}
+			} finally { total += 8; }
+		}
+	}
+	repeat: while (true) {
+		total += 6;
+		break repeat;
+	}
+	repeat: do {
+		total += 7;
+		while (true) { continue repeat; }
+	} while (false);
+	return total + pick<int32>(5);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" loop_labels.x)
+expect_command(42 "" "^$" "${X}" run loop_labels.xmod)
+
+file(WRITE "${work}/unknown_label.x" "func main() { while (true) { break missing; } }")
+expect_command(1 "" "unknown loop label 'missing'" "${XC}" unknown_label.x)
+file(WRITE "${work}/duplicate_label.x" "func main() { same: while (true) { same: while (true) {} } }")
+expect_command(1 "" "duplicate active loop label 'same'" "${XC}" duplicate_label.x)
+file(WRITE "${work}/non_loop_label.x" "func main() { block: {} }")
+expect_command(1 "" "a label must precede a loop" "${XC}" non_loop_label.x)
+file(WRITE "${work}/cleanup_label.x" "func main() { outer: while (true) { defer { continue outer; } } }")
+expect_command(1 "" "unknown loop label 'outer'" "${XC}" cleanup_label.x)
+
 file(WRITE "${work}/dependencies/global_state.x" [=[
 import "std.io" as io;
 namespace state {

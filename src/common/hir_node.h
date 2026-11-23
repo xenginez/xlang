@@ -534,6 +534,7 @@ namespace x
 		void accept(hir_visitor &visitor) override;
 
 	public:
+		std::string label;
 		std::shared_ptr<hir_expression> condition;
 		std::shared_ptr<hir_statement> body;
 	};
@@ -546,6 +547,7 @@ namespace x
 		void accept(hir_visitor &visitor) override;
 
 	public:
+		std::string label;
 		std::shared_ptr<hir_statement> body;
 		std::shared_ptr<hir_expression> condition;
 	};
@@ -558,6 +560,7 @@ namespace x
 		void accept(hir_visitor &visitor) override;
 
 	public:
+		std::string label;
 		std::shared_ptr<hir_statement> init;
 		std::shared_ptr<hir_expression> condition;
 		std::shared_ptr<hir_expression> increment;
@@ -572,6 +575,7 @@ namespace x
 		void accept(hir_visitor &visitor) override;
 
 	public:
+		std::string label;
 		std::shared_ptr<hir_local_stmt> value_variable;
 		std::shared_ptr<hir_local_stmt> index_variable;
 		std::shared_ptr<hir_expression> iterable;

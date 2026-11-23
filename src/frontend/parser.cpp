@@ -1223,6 +1223,16 @@ std::shared_ptr<x::statement> x::parser::parse_statement()
 {
 	const nesting_guard nesting(*this);
 	std::shared_ptr<x::statement> statement;
+	std::string label;
+	if (check(x::token_t::identifier) && _current + 1 < _tokens.size() &&
+		_tokens[_current + 1].is(x::operator_t::colon_))
+	{
+		label = get().value();
+		get();
+		if (!check(x::keyword_t::while_) && !check(x::keyword_t::do_) &&
+			!check(x::keyword_t::for_) && !check(x::keyword_t::foreach_))
+			error("a label must precede a loop");
+	}
 
 	if (check(x::operator_t::leftbrace_))
 	{
@@ -1238,19 +1248,19 @@ std::shared_ptr<x::statement> x::parser::parse_statement()
 	}
 	else if (check(x::keyword_t::while_))
 	{
-		statement = parse_while_statement();
+		statement = parse_while_statement(std::move(label));
 	}
 	else if (check(x::keyword_t::do_))
 	{
-		statement = parse_do_while_statement();
+		statement = parse_do_while_statement(std::move(label));
 	}
 	else if (check(x::keyword_t::for_))
 	{
-		statement = parse_for_statement();
+		statement = parse_for_statement(std::move(label));
 	}
 	else if (check(x::keyword_t::foreach_))
 	{
-		statement = parse_foreach_statement();
+		statement = parse_foreach_statement(std::move(label));
 	}
 	else if (check(x::keyword_t::switch_))
 	{
@@ -1421,7 +1431,7 @@ std::shared_ptr<x::statement> x::parser::parse_if_statement()
 	return if_node;
 }
 
-std::shared_ptr<x::statement> x::parser::parse_while_statement()
+std::shared_ptr<x::statement> x::parser::parse_while_statement(std::string label)
 {
 	if (!match(x::keyword_t::while_))
 	{
@@ -1429,6 +1439,7 @@ std::shared_ptr<x::statement> x::parser::parse_while_statement()
 	}
 
 	auto while_node = std::make_shared<x::while_statement>(prev().line(), prev().column());
+	while_node->label = std::move(label);
 
 	auto condition = parse_expression();
 	if (!condition)
@@ -1451,7 +1462,7 @@ std::shared_ptr<x::statement> x::parser::parse_while_statement()
 	return while_node;
 }
 
-std::shared_ptr<x::statement> x::parser::parse_do_while_statement()
+std::shared_ptr<x::statement> x::parser::parse_do_while_statement(std::string label)
 {
 	if (!match(x::keyword_t::do_))
 	{
@@ -1459,6 +1470,7 @@ std::shared_ptr<x::statement> x::parser::parse_do_while_statement()
 	}
 
 	auto do_while_node = std::make_shared<x::do_while_statement>(prev().line(), prev().column());
+	do_while_node->label = std::move(label);
 
 	auto body = parse_statement();
 	if (!body)
@@ -1493,7 +1505,7 @@ std::shared_ptr<x::statement> x::parser::parse_do_while_statement()
 	return do_while_node;
 }
 
-std::shared_ptr<x::statement> x::parser::parse_for_statement()
+std::shared_ptr<x::statement> x::parser::parse_for_statement(std::string label)
 {
 	if (!match(x::keyword_t::for_))
 	{
@@ -1501,6 +1513,7 @@ std::shared_ptr<x::statement> x::parser::parse_for_statement()
 	}
 
 	auto for_node = std::make_shared<x::for_statement>(prev().line(), prev().column());
+	for_node->label = std::move(label);
 
 	if (!match(x::operator_t::leftparent_))
 	{
@@ -1574,7 +1587,7 @@ std::shared_ptr<x::statement> x::parser::parse_for_statement()
 	return for_node;
 }
 
-std::shared_ptr<x::statement> x::parser::parse_foreach_statement()
+std::shared_ptr<x::statement> x::parser::parse_foreach_statement(std::string label)
 {
 	if (!match(x::keyword_t::foreach_))
 	{
@@ -1582,6 +1595,7 @@ std::shared_ptr<x::statement> x::parser::parse_foreach_statement()
 	}
 
 	auto foreach_node = std::make_shared<x::foreach_statement>(prev().line(), prev().column());
+	foreach_node->label = std::move(label);
 
 	if (!match(x::operator_t::leftparent_))
 	{
@@ -1901,6 +1915,8 @@ std::shared_ptr<x::statement> x::parser::parse_break_statement()
 	}
 
 	auto break_node = std::make_shared<x::break_statement>(prev().line(), prev().column());
+	if (match(x::token_t::identifier))
+		break_node->label = prev().value();
 
 	if (!match(x::operator_t::semicolon_))
 	{
@@ -1919,6 +1935,8 @@ std::shared_ptr<x::statement> x::parser::parse_continue_statement()
 	}
 
 	auto continue_node = std::make_shared<x::continue_statement>(prev().line(), prev().column());
+	if (match(x::token_t::identifier))
+		continue_node->label = prev().value();
 
 	if (!match(x::operator_t::semicolon_))
 	{

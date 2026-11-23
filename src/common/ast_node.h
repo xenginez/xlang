@@ -398,6 +398,7 @@ namespace x
 	{
 	public:
 		while_statement(size_t line, size_t column) : statement(x::astnode_t::while_statement, line, column) {}
+		std::string label;
 		std::shared_ptr<ast_node> condition;
 		std::shared_ptr<ast_node> body;
 		void accept(ast_visitor &visitor) override;
@@ -407,6 +408,7 @@ namespace x
 	{
 	public:
 		do_while_statement(size_t line, size_t column) : statement(x::astnode_t::do_while_statement, line, column) {}
+		std::string label;
 		std::shared_ptr<ast_node> body;
 		std::shared_ptr<ast_node> condition;
 		void accept(ast_visitor &visitor) override;
@@ -416,6 +418,7 @@ namespace x
 	{
 	public:
 		for_statement(size_t line, size_t column) : statement(x::astnode_t::for_statement, line, column) {}
+		std::string label;
 		std::shared_ptr<x::ast_node> init;
 		std::shared_ptr<x::ast_node> condition;
 		std::shared_ptr<x::ast_node> increment;
@@ -427,6 +430,7 @@ namespace x
 	{
 	public:
 		foreach_statement(size_t line, size_t column) : statement(x::astnode_t::foreach_statement, line, column) {}
+		std::string label;
 		std::string iterator;
 		std::string index;
 		std::shared_ptr<ast_node> collection;
@@ -456,6 +460,7 @@ namespace x
 	{
 	public:
 		break_statement(size_t line, size_t column) : statement(x::astnode_t::break_statement, line, column) {}
+		std::string label;
 		void accept(ast_visitor &visitor) override;
 	};
 
@@ -463,6 +468,7 @@ namespace x
 	{
 	public:
 		continue_statement(size_t line, size_t column) : statement(x::astnode_t::continue_statement, line, column) {}
+		std::string label;
 		void accept(ast_visitor &visitor) override;
 	};
 

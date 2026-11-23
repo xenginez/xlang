@@ -85,6 +85,8 @@ output = "build/hello.xmod"
 
 `foreach (item : items) { ... }` 按索引顺序遍历数组，`foreach (item, index : items) { ... }` 同时提供从零开始的索引。数组表达式在进入循环时求值一次。元素和索引变量是当前迭代的局部副本。
 
+`outer: for (...) { ... }` 为循环命名，`break outer;` 退出该循环，`continue outer;` 进入该循环的下一次迭代。`while`、`do ... while` 和 `foreach` 也支持标签。标签在循环体内有效，跳转会执行所离开作用域的 `defer` 和 `finally`。
+
 `do { ... } while (condition);` 在第一次检查条件之前执行循环体。`continue` 跳到条件检查，`break` 直接退出循环。
 
 `defer { ... }` 在当前作用域退出时执行。作用域内已到达的多个 `defer` 按逆序执行，包括通过 `return`、`break` 或 `continue` 退出的情况。返回值在执行清理前求值，清理代码读取局部变量当时的值。

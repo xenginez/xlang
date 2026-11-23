@@ -59,10 +59,10 @@ namespace x
 		std::shared_ptr<x::statement> parse_block_statement();
 		std::shared_ptr<x::statement> parse_local_statement();
 		std::shared_ptr<x::statement> parse_if_statement();
-		std::shared_ptr<x::statement> parse_while_statement();
-		std::shared_ptr<x::statement> parse_do_while_statement();
-		std::shared_ptr<x::statement> parse_for_statement();
-		std::shared_ptr<x::statement> parse_foreach_statement();
+		std::shared_ptr<x::statement> parse_while_statement(std::string label);
+		std::shared_ptr<x::statement> parse_do_while_statement(std::string label);
+		std::shared_ptr<x::statement> parse_for_statement(std::string label);
+		std::shared_ptr<x::statement> parse_foreach_statement(std::string label);
 		std::shared_ptr<x::statement> parse_switch_statement();
 		std::shared_ptr<x::statement> parse_throw_statement();
 		std::shared_ptr<x::statement> parse_try_statement();
