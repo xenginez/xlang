@@ -1,17 +1,44 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <optional>
+#include <string>
 #include <string_view>
+
+#include "common/module.h"
 
 namespace x
 {
+	struct package_module
+	{
+		std::filesystem::path file;
+		const module *compiled = nullptr;
+	};
+
+	struct module_environment
+	{
+		std::filesystem::path directory;
+		std::map<std::string, package_module> packages;
+	};
+
 	struct compilation
 	{
 		bool library = false;
 		std::string_view entry;
-		bool create_output_directory = false;
+		const module_environment *environment = nullptr;
 	};
+
+	struct compiled_module
+	{
+		x::module bytecode;
+		std::vector<std::filesystem::path> sources;
+		std::vector<std::filesystem::path> libraries;
+	};
+
+	std::optional<compiled_module> compile_source(const std::filesystem::path &input,
+		std::string_view display_name, const compilation &options);
+	void validate_output(const compiled_module &artifact, const std::filesystem::path &output);
 
 	// A missing output requests a check without writing an artifact.
 	bool compile_file(const std::filesystem::path &input, std::string_view display_name,

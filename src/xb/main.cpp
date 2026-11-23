@@ -3,7 +3,6 @@
 #include <iostream>
 
 #include "common/module_file.h"
-#include "frontend/compiler.h"
 #include "project.h"
 
 int main(int argc, char **argv)
@@ -20,12 +19,7 @@ int main(int argc, char **argv)
 
 	try
 	{
-		const auto project = x::load_project(x::utf8_path(manifest), manifest);
-		const auto input = project.input.generic_u8string();
-		const auto output = *build ? std::optional(project.output) : std::nullopt;
-		if (!x::compile_file(project.input, std::string(input.begin(), input.end()), output,
-			{.library = project.library, .entry = project.entry, .create_output_directory = true}))
-			return 1;
+		const auto project = x::build_project(x::utf8_path(manifest), static_cast<bool>(*check));
 		if (*build)
 		{
 			const auto path = project.output.generic_u8string();

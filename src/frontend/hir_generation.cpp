@@ -33,7 +33,8 @@ namespace
 	class hir_lowering
 	{
 	public:
-		hir_lowering(std::span<const source_module> sources, bool library, std::string_view entry)
+		hir_lowering(std::span<const source_module> sources, bool library, std::string_view entry,
+			const std::filesystem::path &module_directory)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
 			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()),
 			  _module_named_types(sources.size()), _function_templates(sources.size()),
@@ -41,6 +42,7 @@ namespace
 			  _module_globals(sources.size()), _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
+			_module_import_root = module_directory;
 			for (const auto &source : sources)
 				for (const auto &[alias, library] : source.binary_libraries)
 					for (const auto &contract : library.exports->objects)
@@ -501,7 +503,7 @@ namespace
 		{
 			if (const auto *import = dynamic_cast<const import_node *>(&node))
 			{
-				if (import->import_type == import_t::module_)
+				if (_sources[_source_index].binary_libraries.contains(import->alias))
 				{
 					const auto &library = *_sources[_source_index].binary_libraries.at(import->alias).exports;
 					auto &types = _module_named_types[_source_index];
@@ -734,7 +736,7 @@ namespace
 		{
 			if (const auto *import = dynamic_cast<const import_node *>(&node))
 			{
-				if (import->import_type == import_t::module_)
+				if (_sources[_source_index].binary_libraries.contains(import->alias))
 					declare_module_import(*import);
 				else if (import->import_type == import_t::source_ && import->source == "std.io")
 					_io_aliases[_source_index].insert(import->alias);
@@ -3356,9 +3358,10 @@ namespace
 	};
 }
 
-std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources, bool library, std::string_view entry)
+std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources, bool library,
+	std::string_view entry, const std::filesystem::path &module_directory)
 {
 	if (sources.empty())
 		throw std::logic_error("expected at least one source module");
-	return hir_lowering(sources, library, entry).result();
+	return hir_lowering(sources, library, entry, module_directory).result();
 }

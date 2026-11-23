@@ -7,6 +7,7 @@
 
 #include "common/bytecode.h"
 #include "common/module_file.h"
+#include "compiler.h"
 #include "logger.h"
 #include "parser.h"
 #include "scanner.h"
@@ -20,9 +21,11 @@ namespace
 	class source_loader
 	{
 	public:
+		explicit source_loader(const module_environment *environment) : _environment(environment) {}
+
 		std::vector<source_module> load(const std::filesystem::path &root, std::string_view name)
 		{
-			_root_directory = std::filesystem::canonical(root).parent_path();
+			_module_directory = _environment ? _environment->directory : std::filesystem::canonical(root).parent_path();
 			load_file(root, name, 0);
 			return std::move(_sources);
 		}
@@ -34,23 +37,32 @@ namespace
 			bool visiting;
 		};
 
-		source_module::binary_import load_library(const std::filesystem::path &directory, std::string_view name)
+		source_module::binary_import load_library(const std::filesystem::path &path, const module *artifact = nullptr)
 		{
-			const auto path = (directory / relative_module_path(name)).lexically_normal();
-			const auto file = std::filesystem::canonical(path);
-			const auto relative = path.lexically_relative(_root_directory);
+			const auto file = artifact ? std::filesystem::weakly_canonical(path) : std::filesystem::canonical(path);
+			const auto relative = path.lexically_relative(_module_directory);
 			if (relative.empty())
-				throw std::runtime_error("cannot describe a module path relative to the root source");
+				throw std::runtime_error("cannot describe the import relative to the module directory");
 			auto &exports = _library_exports[file];
 			if (!exports)
 			{
-				const auto compiled = module::load_from_memory(read_file(file));
-				if (!compiled || compiled->_version != module_version)
+				const auto compiled = artifact ? nullptr : module::load_from_memory(read_file(file));
+				if (!artifact)
+					artifact = compiled.get();
+				if (!artifact || artifact->_version != module_version)
 					throw std::runtime_error("invalid or unsupported xlang library module");
-				exports = std::make_shared<const module_library_interface>(module_interface_reader(*compiled, _export_types, path).exports());
+				exports = std::make_shared<const module_library_interface>(module_interface_reader(*artifact, _export_types, path).exports());
 			}
 			const auto utf8 = relative.generic_u8string();
 			return {std::string(utf8.begin(), utf8.end()), exports};
+		}
+
+		source_module::binary_import load_package(const std::string &name)
+		{
+			if (_environment)
+				if (const auto found = _environment->packages.find(name); found != _environment->packages.end())
+					return load_library(found->second.file, found->second.compiled);
+			throw std::runtime_error("package '" + name + "' is not a declared project dependency");
 		}
 
 		static std::shared_ptr<program_node> parse(const std::vector<std::byte> &bytes, std::string_view name)
@@ -113,7 +125,13 @@ namespace
 						throw std::runtime_error("import version, architecture and platform filters are not supported");
 					if (import->import_type == import_t::module_)
 					{
-						_sources[index].binary_libraries.emplace(import->alias, load_library(path.parent_path(), import->source));
+						const auto library = (path.parent_path() / relative_module_path(import->source)).lexically_normal();
+						_sources[index].binary_libraries.emplace(import->alias, load_library(library));
+						continue;
+					}
+					if (import->import_type == import_t::package_)
+					{
+						_sources[index].binary_libraries.emplace(import->alias, load_package(import->source));
 						continue;
 					}
 					if (import->import_type == import_t::dynamic_)
@@ -160,7 +178,8 @@ namespace
 		}
 
 		std::map<std::filesystem::path, file_record> _files;
-		std::filesystem::path _root_directory;
+		const module_environment *_environment;
+		std::filesystem::path _module_directory;
 		module_type_pool _export_types;
 		std::map<std::filesystem::path, std::shared_ptr<const module_library_interface>> _library_exports;
 		std::vector<source_module> _sources;
@@ -168,10 +187,11 @@ namespace
 	};
 }
 
-std::vector<x::source_module> x::load_source_modules(const std::filesystem::path &root, std::string_view display_name)
+std::vector<x::source_module> x::load_source_modules(const std::filesystem::path &root, std::string_view display_name,
+	const module_environment *environment)
 try
 {
-	return source_loader().load(root, display_name);
+	return source_loader(environment).load(root, display_name);
 }
 catch (const diagnostics_reported &)
 {

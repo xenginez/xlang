@@ -1,0 +1,126 @@
+#include "project.h"
+
+#include <stdexcept>
+#include <set>
+
+#include "common/bytecode.h"
+#include "common/module_file.h"
+#include "common/module_interface.h"
+#include "frontend/compiler.h"
+
+namespace
+{
+	using namespace x;
+	using path = std::filesystem::path;
+
+	std::string display(const path &file)
+	{
+		const auto utf8 = file.generic_u8string();
+		return {utf8.begin(), utf8.end()};
+	}
+
+	class project_build
+	{
+	public:
+		project_config run(const path &manifest, bool check_only)
+		{
+			const auto &root = compile_project(manifest, false, {}, 0);
+			for (const auto *project : _pending)
+			{
+				const auto &output = project->config.output;
+				validate_output(*project->artifact, output);
+				if (_prebuilt.contains(std::filesystem::weakly_canonical(output)))
+					throw std::runtime_error("project output refers to a precompiled dependency '" + display(output) + "'");
+			}
+			if (!check_only)
+				for (const auto *project : _pending)
+				{
+					const auto &output = project->config.output;
+					std::filesystem::create_directories(output.parent_path());
+					write_module_file(output, project->artifact->bytecode);
+				}
+			return root.config;
+		}
+
+	private:
+		struct project_node
+		{
+			project_config config;
+			std::optional<compiled_module> artifact;
+		};
+
+		const module *read_prebuilt(const path &file)
+		{
+			const auto key = std::filesystem::canonical(file);
+			auto &binary = _prebuilt[key];
+			if (!binary)
+			{
+				binary = module::load_from_memory(read_file(key));
+				if (!binary || binary->_version != module_version || module_function_record(*binary, entry_section_name) ||
+					!module_function_record(*binary, module_initializer_section_name))
+					throw std::runtime_error("expected a compiled library module at '" + display(file) + "'");
+			}
+			return binary.get();
+		}
+
+		const project_node &compile_project(const path &file, bool is_dependency, std::string_view version, unsigned depth)
+		{
+			const auto manifest = std::filesystem::canonical(file);
+			const auto [record, fresh] = _projects.try_emplace(manifest);
+			auto &node = record->second;
+			if (!fresh && !node.artifact)
+				throw std::runtime_error("cyclic project dependency through '" + display(manifest) + "'");
+			if (fresh)
+			{
+				if (depth >= 128 || _projects.size() > 512)
+					throw std::runtime_error("project dependency limit exceeded");
+				node.config = load_project(manifest, display(manifest));
+			}
+			if (is_dependency && !node.config.library)
+				throw std::runtime_error("dependency '" + display(manifest) + "' must build a library");
+			if (!version.empty() && node.config.version != version)
+				throw std::runtime_error("dependency '" + display(manifest) + "' requires version '" + std::string(version) +
+					"', found '" + node.config.version + "'");
+			if (!fresh)
+				return node;
+
+			const auto &config = node.config;
+			if (!_outputs.insert(std::filesystem::weakly_canonical(config.output)).second)
+				throw std::runtime_error("multiple projects write the same output '" + display(config.output) + "'");
+			module_environment environment{config.output.parent_path(), {}};
+			for (const auto &[name, dependency] : config.dependencies)
+			{
+				try
+				{
+					if (dependency.file.extension() == ".xproj")
+					{
+						const auto &lib = compile_project(dependency.file, true, dependency.version, depth + 1);
+						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode});
+					}
+					else
+						environment.packages.emplace(name, package_module{dependency.file, read_prebuilt(dependency.file)});
+				}
+				catch (const std::exception &error)
+				{
+					throw std::runtime_error("in dependency '" + name + "' of '" + config.name + "': " + error.what());
+				}
+			}
+			node.artifact = compile_source(config.input, display(config.input),
+				{.library = config.library, .entry = config.entry, .environment = &environment});
+			if (!node.artifact)
+				throw std::runtime_error("could not compile project '" + config.name + "'");
+			_pending.push_back(&node);
+			return node;
+		}
+
+		std::map<path, project_node> _projects;
+		std::set<path> _outputs;
+		std::map<path, std::shared_ptr<module>> _prebuilt;
+		std::vector<const project_node *> _pending;
+	};
+}
+
+x::project_config x::build_project(const std::filesystem::path &manifest, bool check_only)
+{
+	return project_build().run(manifest, check_only);
+}

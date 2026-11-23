@@ -1,10 +1,17 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 
 namespace x
 {
+	struct project_dependency
+	{
+		std::filesystem::path file;
+		std::string version;
+	};
+
 	struct project_config
 	{
 		std::string name;
@@ -13,7 +20,9 @@ namespace x
 		std::filesystem::path output;
 		bool library;
 		std::string entry;
+		std::map<std::string, project_dependency> dependencies;
 	};
 
 	project_config load_project(const std::filesystem::path &manifest, const std::string &display_name);
+	project_config build_project(const std::filesystem::path &manifest, bool check_only);
 }

@@ -64,3 +64,82 @@ file(WRITE "${work}/app/invalid.xproj" "[project]\nname = 'bad'\nunknown = true\
 expect_command(1 "" "unsupported project setting 'project.unknown'" "${XB}" check app/invalid.xproj)
 file(WRITE "${work}/app/bad_toml.xproj" "[project\nname = 'bad'\n")
 expect_command(1 "" "bad_toml.xproj" "${XB}" build app/bad_toml.xproj)
+
+foreach(name core left right app dry)
+	file(MAKE_DIRECTORY "${work}/graph/${name}/src")
+endforeach()
+file(MAKE_DIRECTORY "${work}/graph/dist/vendor")
+file(COPY "${work}/library/src/answers.xmod" DESTINATION "${work}/graph/dist/vendor")
+file(WRITE "${work}/graph/core/core.xproj" [=[
+[project]
+name = "core"
+version = "1.2.3"
+[build]
+type = "library"
+output = "../dist/libs/core.xmod"
+]=])
+file(WRITE "${work}/graph/core/src/lib.x" [=[
+public class Item {
+	public var value: int32;
+	construct(n: int32) { this.value = n; }
+}
+var count = 19;
+public func next() -> Item { count += 1; return new Item(count); }
+]=])
+foreach(name left right)
+	file(WRITE "${work}/graph/${name}/project.xproj"
+		"[project]\nname='${name}'\n[build]\ntype='library'\noutput='../dist/libs/${name}.xmod'\n[dependencies]\nclock={path='../core/core.xproj', version='1.2.3'}\n")
+	file(WRITE "${work}/graph/${name}/src/lib.x" [=[
+import "clock", type=package as core;
+public using Item = core.Item;
+public func next() -> Item { return core.next(); }
+]=])
+endforeach()
+file(WRITE "${work}/graph/app/app.xproj" [=[
+[project]
+name = "graph"
+[build]
+output = "../dist/app.xmod"
+[dependencies]
+left = { path = "../left/project.xproj" }
+right = { path = "../right/project.xproj" }
+vendor = { path = "../dist/vendor/answers.xmod" }
+]=])
+file(WRITE "${work}/graph/app/src/main.x" [=[
+import "left", type=package as left;
+import "right", type=package as right;
+import "vendor", type=package as vendor;
+func main() -> int32 {
+	var a: left.Item = left.next();
+	var b: left.Item = right.next();
+	return a.value + b.value + vendor.answer() - 41;
+}
+]=])
+expect_command(0 "Built graph -> ${work}/graph/dist/app.xmod\n" "^$" "${XB}" build graph/app/app.xproj)
+file(COPY "${work}/graph/dist/" DESTINATION "${work}/graph/deploy")
+expect_command(42 "" "^$" "${X}" run graph/deploy/app.xmod)
+expect_command(1 "" "package 'left' is not a declared project dependency" "${XC}" --check graph/app/src/main.x)
+
+file(WRITE "${work}/graph/core/dry.xproj"
+	"[project]\nname='dry-core'\n[build]\ntype='library'\noutput='../dry-output/core.xmod'\n")
+file(WRITE "${work}/graph/dry/src/main.x" [=[
+import "core", type=package as core;
+func main() -> int32 { return core.next().value; }
+]=])
+file(WRITE "${work}/graph/dry/app.xproj"
+	"[project]\nname='dry-app'\n[build]\noutput='../dry-output/app.xmod'\n[dependencies]\ncore={path='../core/dry.xproj'}\n")
+expect_command(0 "" "^$" "${XB}" check graph/dry/app.xproj)
+if(EXISTS "${work}/graph/dry-output")
+	message(FATAL_ERROR "xb check wrote project dependencies or the root artifact")
+endif()
+file(WRITE "${work}/graph/dry/bad-version.xproj"
+	"[project]\nname='bad-version'\n[dependencies]\ncore={path='../core/core.xproj', version='2.0.0'}\n")
+expect_command(1 "" "requires version '2.0.0', found '1.2.3'" "${XB}" check graph/dry/bad-version.xproj)
+file(WRITE "${work}/graph/dry/duplicate.xproj"
+	"[project]\nname='duplicate'\n[build]\noutput='../dist/libs/core.xmod'\n[dependencies]\ncore={path='../core/core.xproj'}\n")
+expect_command(1 "" "multiple projects write the same output" "${XB}" check graph/dry/duplicate.xproj)
+file(WRITE "${work}/graph/dry/cycle.xproj"
+	"[project]\nname='cycle'\n[build]\ntype='library'\n[dependencies]\ncore={path='../core/cycle.xproj'}\n")
+file(WRITE "${work}/graph/core/cycle.xproj"
+	"[project]\nname='cycle-core'\n[build]\ntype='library'\n[dependencies]\nother={path='../dry/cycle.xproj'}\n")
+expect_command(1 "" "cyclic project dependency" "${XB}" check graph/dry/cycle.xproj)

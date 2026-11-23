@@ -33,6 +33,10 @@ output = "build/hello.xmod"
 
 `sources` 默认是 `src`，`output` 默认为 `build/<name>.xmod`。`executable` 和 `module` 都生成可由 `x run` 启动的模块，入口源码默认为 `main.x`。`library` 生成库模块，入口源码默认为 `lib.x`，库项目省略 `entry`。
 
+本地依赖可写成 `[dependencies]` 下的 `math = { path = "../math/math.xproj", version = "1.2.3" }`，源码用 `import "math", type=package as math;` 导入。`xb` 会先编译依赖库，共用的项目只编译一次。也可直接依赖预编译的 `.xmod` 库。`version` 可选，用于精确匹配 `.xproj` 的 `project.version`。
+
+`xb check` 在内存中编译整条本地依赖链。`xb build` 在编译检查通过后写出产物，各模块的导入路径相对于模块的输出目录。发布时可以将应用和库输出到同一棵目录树，再按原布局一起复制。
+
 当前语法使用 `func` 和半角标点。已支持 `int32`（也可写为 `int`）、`bool`、字符串、局部变量及类型推断、函数调用、`if`、`while`、`break`、`continue` 和内置的 `std.io.println(string)`。局部变量需初始化，条件需为布尔值。整数溢出和除零会报运行时错误，`&&` 和 `||` 采用短路求值。
 
 整数类型包括 `int8`、`int16`、`int32`、`int64`、`uint8`、`uint16`、`uint32`、`uint64` 和独立的无符号 8 位类型 `byte`。整数字面量默认是 `int32`，可根据变量声明、参数类型或运算上下文使用其他宽度。不同整数类型之间使用 `cast<T>(value)`，转换和算术都会检查目标范围。

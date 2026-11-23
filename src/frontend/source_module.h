@@ -12,6 +12,7 @@
 namespace x
 {
 	class program_node;
+	struct module_environment;
 
 	struct foreign_library_import
 	{
@@ -33,5 +34,6 @@ namespace x
 	};
 
 	// Module zero is the root source. Dependencies are resolved relative to the importer.
-	std::vector<source_module> load_source_modules(const std::filesystem::path &root, std::string_view display_name);
+	std::vector<source_module> load_source_modules(const std::filesystem::path &root, std::string_view display_name,
+		const module_environment *environment = nullptr);
 }

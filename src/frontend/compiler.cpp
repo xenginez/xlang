@@ -10,32 +10,48 @@
 #include "mir_generation.h"
 #include "source_module.h"
 
+std::optional<x::compiled_module> x::compile_source(const std::filesystem::path &input,
+	std::string_view display_name, const compilation &options)
+{
+	const auto directory = options.environment ? options.environment->directory : std::filesystem::canonical(input).parent_path();
+	const auto sources = load_source_modules(input, display_name, options.environment);
+	if (sources.empty())
+		return {};
+	const auto hir = generate_hir(sources, options.library, options.entry, directory);
+	const auto mir = generate_mir(*hir);
+	compiled_module result{generate_bytecode(*mir)};
+	for (const auto &source : sources)
+		result.sources.push_back(utf8_path(source.program->path()));
+	for (const auto &dependency : result.bytecode._import.modules)
+		result.libraries.push_back(directory / relative_module_path(result.bytecode._string.strings.at(dependency.name)));
+	return result;
+}
+
+void x::validate_output(const compiled_module &artifact, const std::filesystem::path &output)
+{
+	const auto target = std::filesystem::weakly_canonical(output);
+	const auto exists = std::filesystem::exists(target);
+	const auto refers_to = [&](const auto &input) {
+		return target == std::filesystem::weakly_canonical(input) ||
+			(exists && std::filesystem::exists(input) && std::filesystem::equivalent(input, target));
+	};
+	for (const auto &source : artifact.sources)
+		if (refers_to(source))
+			throw std::runtime_error("output path refers to an input source file");
+	for (const auto &library : artifact.libraries)
+		if (refers_to(library))
+			throw std::runtime_error("output path refers to an imported library module");
+}
+
 bool x::compile_file(const std::filesystem::path &input, std::string_view display_name,
 	const std::optional<std::filesystem::path> &output, const compilation &options)
-{
-	const auto sources = load_source_modules(input, display_name);
-	if (sources.empty())
+	{
+	const auto artifact = compile_source(input, display_name, options);
+	if (!artifact)
 		return false;
-	const auto hir = generate_hir(sources, options.library, options.entry);
-	const auto mir = generate_mir(*hir);
-	const auto mod = generate_bytecode(*mir);
 	if (!output)
 		return true;
-	if (std::filesystem::exists(*output))
-	{
-		for (const auto &source : sources)
-			if (std::filesystem::equivalent(utf8_path(source.program->path()), *output))
-				throw std::runtime_error("output path refers to an input source file");
-		const auto source_directory = std::filesystem::canonical(input).parent_path();
-		for (const auto &dependency : mod._import.modules)
-		{
-			const auto library = source_directory / relative_module_path(mod._string.strings.at(dependency.name));
-			if (std::filesystem::exists(library) && std::filesystem::equivalent(library, *output))
-				throw std::runtime_error("output path refers to an imported library module");
-		}
-	}
-	if (options.create_output_directory && !output->parent_path().empty())
-		std::filesystem::create_directories(output->parent_path());
-	write_module_file(*output, mod);
+	validate_output(*artifact, *output);
+	write_module_file(*output, artifact->bytecode);
 	return true;
 }

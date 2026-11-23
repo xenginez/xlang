@@ -53,6 +53,12 @@ namespace
 			throw std::runtime_error("expected a relative path for '" + std::string(setting) + "'");
 		return result;
 	}
+
+	bool is_package_name(std::string_view name)
+	{
+		return !name.empty() && name.front() != '.' && name.find_first_not_of(
+			"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string_view::npos;
+	}
 }
 
 x::project_config x::load_project(const std::filesystem::path &manifest, const std::string &display_name)
@@ -62,14 +68,13 @@ x::project_config x::load_project(const std::filesystem::path &manifest, const s
 	std::istringstream text(std::string(bytes, data.size()));
 	const auto document = toml::parse(text, display_name);
 	const auto &root = document.as_table();
-	check_keys(root, "", {"project", "build"});
+	check_keys(root, "", {"project", "build", "dependencies"});
 	const auto &project = read_table(root, "project", true);
 	const auto &build = read_table(root, "build");
 	check_keys(project, "project.", {"name", "version", "sources", "root", "entry"});
 	check_keys(build, "build.", {"type", "output"});
 	const auto name = read_string(project, "name", "project.name");
-	if (name.empty() || name.front() == '.' || name.find_first_not_of(
-		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos)
+	if (!is_package_name(name))
 		throw std::runtime_error("project.name must contain letters, digits, dots, underscores or hyphens and cannot start with a dot");
 	const auto kind = read_string(build, "type", "build.type", "executable");
 	if (kind != "library" && kind != "executable" && kind != "module")
@@ -84,6 +89,22 @@ x::project_config x::load_project(const std::filesystem::path &manifest, const s
 	if (source.extension() != ".x" || output.extension() != ".xmod")
 		throw std::runtime_error("project.root must name a .x file and build.output must name a .xmod file");
 	const auto directory = std::filesystem::canonical(manifest).parent_path();
-	return {name, read_string(project, "version", "project.version"), (directory / sources / source).lexically_normal(),
+	project_config config{name, read_string(project, "version", "project.version"), (directory / sources / source).lexically_normal(),
 		(directory / output).lexically_normal(), library, entry};
+	for (const auto &[key, value] : read_table(root, "dependencies"))
+	{
+		const auto setting = "dependencies." + key;
+		if (!is_package_name(key) || !value.is_table())
+			throw std::runtime_error("expected a local dependency table for '" + setting + "'");
+		const auto &fields = value.as_table();
+		check_keys(fields, setting + ".", {"path", "version"});
+		const auto file = relative_path(read_string(fields, "path", setting + ".path"), setting + ".path");
+		if (file.extension() != ".xproj" && file.extension() != ".xmod")
+			throw std::runtime_error("expected a .xproj or .xmod path for '" + setting + "'");
+		const auto version = read_string(fields, "version", setting + ".version");
+		if (file.extension() == ".xmod" && !version.empty())
+			throw std::runtime_error("version checks require a .xproj dependency for '" + setting + "'");
+		config.dependencies.emplace(key, project_dependency{(directory / file).lexically_normal(), version});
+	}
+	return config;
 }
