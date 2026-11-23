@@ -50,15 +50,19 @@ namespace
 			for (const auto &function : mir.functions)
 				write_signature(*function, _functions.at(function.get()));
 			module::custom_section::entry foreign{std::string(foreign_functions_section_name), {}};
+			module::custom_section::entry static_foreign{std::string(static_foreign_functions_section_name), {}};
 			for (const auto &function : mir.functions)
 				if (function->is_external)
 				{
-					module::write_u32(foreign.data, _functions.at(function.get()));
-					module::write_u32(foreign.data, string_index(function->foreign_library));
-					module::write_u32(foreign.data, string_index(function->foreign_symbol));
+					auto &data = function->foreign_static ? static_foreign.data : foreign.data;
+					module::write_u32(data, _functions.at(function.get()));
+					module::write_u32(data, string_index(function->foreign_library));
+					module::write_u32(data, string_index(function->foreign_symbol));
 				}
 			if (!foreign.data.empty())
 				_module._custom.entries.push_back(std::move(foreign));
+			if (!static_foreign.data.empty())
+				_module._custom.entries.push_back(std::move(static_foreign));
 
 			auto &metadata = _module._custom.entries.emplace_back();
 			metadata.name = entry_section_name;

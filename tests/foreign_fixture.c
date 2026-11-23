@@ -1,6 +1,8 @@
 #include <stdint.h>
 
-#ifdef _WIN32
+#if defined(XLANG_STATIC_TEST_FIXTURE)
+#define EXPORT
+#elif defined(_WIN32)
 #define EXPORT __declspec(dllexport)
 #else
 #define EXPORT __attribute__((visibility("default")))

@@ -1,4 +1,4 @@
-import "./@library@", type=dynamic as ffi;
+import "@library@", type=@library_type@ as ffi;
 import "std.io" as io;
 
 [extern = "ffi.mix"]

@@ -5,6 +5,7 @@
 #include <set>
 #include <stdexcept>
 
+#include "common/bytecode.h"
 #include "common/module_file.h"
 #include "logger.h"
 #include "parser.h"
@@ -98,11 +99,18 @@ namespace
 						const auto extension = path.extension();
 						if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
 							throw std::runtime_error("expected a relative .dll, .so or .dylib path");
-						_sources[index].foreign_libraries.emplace(import->alias, import->source);
+						_sources[index].foreign_libraries.emplace(import->alias, foreign_library_import{import->source, false});
+						continue;
+					}
+					if (import->import_type == import_t::static_)
+					{
+						if (!valid_static_library_name(import->source))
+							throw std::runtime_error("expected a static library name with letters, digits, underscores or hyphens");
+						_sources[index].foreign_libraries.emplace(import->alias, foreign_library_import{import->source, true});
 						continue;
 					}
 					if (import->import_type != import_t::source_)
-						throw std::runtime_error("only source and dynamic library imports are supported");
+						throw std::runtime_error("only source and native library imports are supported");
 					if (import->source == "std.io" || import->source == "std.async")
 						continue;
 					if (import->source.find('\0') != std::string::npos)

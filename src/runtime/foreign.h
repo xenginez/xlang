@@ -16,6 +16,7 @@ namespace x
 		std::string symbol;
 		std::vector<basetype_t> parameters;
 		basetype_t result = basetype_t::void_;
+		bool is_static = false;
 	};
 
 	struct foreign_value

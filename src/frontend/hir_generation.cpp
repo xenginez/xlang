@@ -924,7 +924,8 @@ namespace
 					fail(source, "extern parameters require C-compatible scalar types");
 			if (!function.return_type->is_void() && !compatible(function.return_type))
 				fail(source, "extern results require void or a C-compatible scalar type");
-			function.foreign_library = library->second;
+			function.foreign_static = library->second.is_static;
+			function.foreign_library = library->second.name;
 			function.foreign_symbol = binding->value.substr(dot + 1);
 		}
 

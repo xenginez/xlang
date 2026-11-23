@@ -806,6 +806,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		target->access = source->access;
 		target->is_abstract = source->is_abstract;
 		target->is_external = source->is_external;
+		target->foreign_static = source->foreign_static;
 		target->foreign_library = source->foreign_library;
 		target->foreign_symbol = source->foreign_symbol;
 		if (source->receiver)

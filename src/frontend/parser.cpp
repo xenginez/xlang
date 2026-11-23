@@ -155,7 +155,9 @@ std::shared_ptr<x::ast_node> x::parser::parse_import_node()
 
 		if (key == "type")
 		{
-			if (check(x::token_t::identifier))
+			if (match(x::keyword_t::static_))
+				import_node->import_type = import_t::static_;
+			else if (check(x::token_t::identifier))
 			{
 				std::string type_str = get().value();
 				if (type_str == "source")

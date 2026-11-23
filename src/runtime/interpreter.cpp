@@ -1160,14 +1160,16 @@ namespace
 	private:
 		void read_foreign_functions()
 		{
-			bool found = false;
+			bool found_dynamic = false;
+			bool found_static = false;
 			for (const auto &metadata : _module._custom.entries)
 			{
-				if (metadata.name != foreign_functions_section_name)
+				const auto is_static = metadata.name == static_foreign_functions_section_name;
+				if (!is_static && metadata.name != foreign_functions_section_name)
 					continue;
-				if (found || metadata.data.size() % (3 * sizeof(std::uint32_t)) != 0)
+				auto &found = is_static ? found_static : found_dynamic;
+				if (std::exchange(found, true) || metadata.data.size() % (3 * sizeof(std::uint32_t)) != 0)
 					invalid("invalid foreign function metadata");
-				found = true;
 				int offset = 0;
 				while (static_cast<std::size_t>(offset) < metadata.data.size())
 				{
@@ -1183,11 +1185,19 @@ namespace
 					if (library.empty() || symbol.empty() || library.find('\0') != std::string::npos ||
 						symbol.find('\0') != std::string::npos)
 						invalid("invalid foreign library or symbol name");
-					const auto path = utf8_path(library);
-					const auto extension = path.extension();
-					if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
-						invalid("invalid foreign library path");
-					foreign_signature signature{library, symbol, {}, function.result.base};
+					if (is_static)
+					{
+						if (!valid_static_library_name(library))
+							invalid("invalid static foreign library name");
+					}
+					else
+					{
+						const auto path = utf8_path(library);
+						const auto extension = path.extension();
+						if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
+							invalid("invalid foreign library path");
+					}
+					foreign_signature signature{library, symbol, {}, function.result.base, is_static};
 					if (function.result.base != basetype_t::void_ &&
 						(!foreign_scalar(function.result.base) || function.result != value_type{function.result.base}))
 						invalid("unsupported foreign result type");

@@ -11,11 +11,17 @@ namespace x
 {
 	class program_node;
 
+	struct foreign_library_import
+	{
+		std::string name;
+		bool is_static;
+	};
+
 	struct source_module
 	{
 		std::shared_ptr<program_node> program;
 		std::map<std::string, std::size_t> dependencies;
-		std::map<std::string, std::string> foreign_libraries;
+		std::map<std::string, foreign_library_import> foreign_libraries;
 	};
 
 	// Module zero is the root source. Dependencies are resolved relative to the importer.

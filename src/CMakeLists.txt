@@ -24,6 +24,15 @@ if(BUILD_TESTING)
 			COMMAND ${CMAKE_COMMAND}
 			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> -DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture>
 			-P ${PROJECT_SOURCE_DIR}/tests/foreign_calls.cmake)
+		add_library(xlang_static_foreign_fixture STATIC ../tests/foreign_fixture.c)
+		target_compile_definitions(xlang_static_foreign_fixture PRIVATE XLANG_STATIC_TEST_FIXTURE)
+		add_executable(xlang_static_foreign_runner x/main.cpp ../tests/static_foreign_registry.cpp)
+		target_link_libraries(xlang_static_foreign_runner PRIVATE xlang_runtime CLI11::CLI11 xlang_static_foreign_fixture)
+		add_test(NAME xlang.static_foreign_calls
+			COMMAND ${CMAKE_COMMAND}
+			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:xlang_static_foreign_runner>
+			-DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture> -DSTATIC_FIXTURE=ON
+			-P ${PROJECT_SOURCE_DIR}/tests/foreign_calls.cmake)
 	endif()
 	if(XLANG_ENABLE_JIT)
 		add_test(NAME xlang.jit

@@ -76,6 +76,21 @@ func add(a: int32, b: int32) -> int32;
 
 C 调用支持整数、`bool`、`float32`、`float64` 和以 NUL 结尾的 C 字符串，也可返回 `void`。字符串在调用边界复制。调用在当前任务同步执行。
 
+对于链接进 `x` 的 C 静态库，使用 `import "math", type=static as native;`，并复用 `[extern = "native.add"]` 声明。库名 `math` 对应注册表中的逻辑名称。构建时启用 `XLANG_ENABLE_FFI`，用 `XLANG_STATIC_FFI_LIBRARIES` 指定静态库目标或文件路径，用 `XLANG_STATIC_FFI_REGISTRY_SOURCE` 指定注册表源码的绝对路径。注册表应引用静态库的真实 C 声明，并保证 xlang 声明与 C 签名一致。
+
+```cpp
+#include "runtime/static_foreign.h"
+#include "math_api.h" // Declares the C function add.
+
+std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
+{
+	static const static_foreign_symbol symbols[] = {
+		{"math", "add", reinterpret_cast<native_function>(&add)},
+	};
+	return symbols;
+}
+```
+
 使用 LLVM 21 和 `-DXLANG_ENABLE_JIT=ON` 构建后，可通过 `x run --jit program.xmod` 在函数首次调用时编译并缓存机器码。当前支持由 `int32` 和 `bool` 算术、比较、分支及循环组成的函数，其他函数继续由解释器执行。`x run --jit-only program.xmod` 要求入口函数生成机器码，可用于验证入口是否在当前支持范围内。默认运行方式仍为解释执行。
 
 可通过 CMake 的 `CMAKE_PREFIX_PATH` 指定第三方库安装目录。使用动态构建的 LLVM 或 libffi 时，Windows 上还需将相应 DLL 的目录加入 `PATH`。
@@ -108,7 +123,7 @@ C 调用支持整数、`bool`、`float32`、`float64` 和以 NUL 结尾的 C 字
 
 `template<T> class Box { public var value: T; }` 和 `template<T> interface Reader { func read() -> T; }` 声明泛型类和接口。类也可用 `template Box<T> { ... }` 写法。使用 `Box<int32>` 指定类型，构造可写成 `new Box<int32>()` 或 `Box<int32>()`。不同类型实参生成不同的类型，泛型类可继承或实现带具体类型实参的基类和接口。
 
-下文记录完整语言设计。独立编译与运行时链接、C 静态库链接仍待实现。
+下文记录完整语言设计。xlang 模块的独立编译与运行时链接仍待实现。
 
 1. 概述
 xlang 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态类型的灵活性。它设计为堆栈式虚拟机，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。xlang 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。

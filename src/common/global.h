@@ -44,6 +44,7 @@ namespace x
 		module_,
 		dynamic_,
 		package_,
+		static_,
 	};
 
 	enum class astnode_t

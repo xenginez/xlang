@@ -13,6 +13,13 @@ namespace x
 	inline constexpr std::string_view abstract_classes_section_name = "abstract_classes";
 	inline constexpr std::string_view public_fields_section_name = "public_fields";
 	inline constexpr std::string_view foreign_functions_section_name = "foreign_functions";
+	inline constexpr std::string_view static_foreign_functions_section_name = "static_foreign_functions";
+
+	inline bool valid_static_library_name(std::string_view name)
+	{
+		return !name.empty() && name.find_first_not_of(
+			"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string_view::npos;
+	}
 
 	// Version 1 has a one-byte opcode followed by a little-endian u32
 	// when an operand is present. Jump targets are byte offsets in the function,

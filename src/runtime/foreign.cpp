@@ -20,11 +20,11 @@
 
 #include "common/module_file.h"
 #include "common/numeric.h"
+#include "static_foreign.h"
 
 namespace
 {
 	using namespace x;
-	using native_function = void (*)();
 
 	struct library_deleter
 	{
@@ -56,6 +56,14 @@ namespace
 #else
 		return reinterpret_cast<native_function>(dlsym(library, symbol));
 #endif
+	}
+
+	native_function find_static_symbol(const foreign_signature &signature)
+	{
+		for (const auto &symbol : static_foreign_symbols())
+			if (symbol.library == signature.library && symbol.symbol == signature.symbol && symbol.address)
+				return symbol.address;
+		throw std::runtime_error("static native symbol '" + signature.symbol + "' was not registered for '" + signature.library + "'");
 	}
 
 	ffi_type *abi_type(basetype_t type)
@@ -158,6 +166,20 @@ struct x::foreign_runtime::state
 {
 	std::filesystem::path directory;
 	std::map<std::filesystem::path, library_handle> libraries;
+
+	native_function find_dynamic_symbol(const foreign_signature &signature)
+	{
+		const auto path = std::filesystem::absolute(directory / utf8_path(signature.library)).lexically_normal();
+		auto &library = libraries[path];
+		if (!library)
+			library = open_library(path);
+		if (!library)
+			throw std::runtime_error("could not load native library '" + signature.library + "'");
+		const auto function = load_symbol(library.get(), signature.symbol.c_str());
+		if (!function)
+			throw std::runtime_error("native symbol '" + signature.symbol + "' was not found in '" + signature.library + "'");
+		return function;
+	}
 };
 
 x::foreign_runtime::foreign_runtime(std::filesystem::path directory)
@@ -168,15 +190,7 @@ x::foreign_runtime::foreign_runtime(std::filesystem::path directory)
 
 x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, std::span<const foreign_value> arguments)
 {
-	const auto path = std::filesystem::absolute(_state->directory / utf8_path(signature.library)).lexically_normal();
-	auto &library = _state->libraries[path];
-	if (!library)
-		library = open_library(path);
-	if (!library)
-		throw std::runtime_error("could not load native library '" + signature.library + "'");
-	const auto function = load_symbol(library.get(), signature.symbol.c_str());
-	if (!function)
-		throw std::runtime_error("native symbol '" + signature.symbol + "' was not found in '" + signature.library + "'");
+	const auto function = signature.is_static ? find_static_symbol(signature) : _state->find_dynamic_symbol(signature);
 
 	std::vector<ffi_type *> types;
 	std::vector<abi_slot> slots;

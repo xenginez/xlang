@@ -1,8 +1,18 @@
 set(work "${CMAKE_CURRENT_BINARY_DIR}/foreign_calls")
+if(STATIC_FIXTURE)
+	set(work "${CMAKE_CURRENT_BINARY_DIR}/static_foreign_calls")
+endif()
 set(module_directory "${work}/modules")
 file(MAKE_DIRECTORY "${module_directory}")
-get_filename_component(library "${FIXTURE}" NAME)
+get_filename_component(library_file "${FIXTURE}" NAME)
 file(COPY "${FIXTURE}" DESTINATION "${module_directory}")
+if(STATIC_FIXTURE)
+	set(library "math")
+	set(library_type "static")
+else()
+	set(library "./${library_file}")
+	set(library_type "dynamic")
+endif()
 
 function(expect_command expected_code expected_output expected_error)
 	execute_process(
@@ -23,13 +33,36 @@ configure_file("${CMAKE_CURRENT_LIST_DIR}/foreign_calls.x.in" "${work}/calls.x" 
 expect_command(0 "" "^$" "${XC}" calls.x -o modules/calls.xmod)
 expect_command(42 "xlang\n" "^$" "${X}" run modules/calls.xmod)
 
-file(WRITE "${work}/missing_symbol.x" "import \"./${library}\", type=dynamic as ffi; [extern=\"ffi.no_such_symbol\"] func absent(); func main() { absent(); }")
+file(WRITE "${work}/missing_symbol.x" "import \"${library}\", type=${library_type} as ffi; [extern=\"ffi.no_such_symbol\"] func absent(); func main() { absent(); }")
 expect_command(0 "" "^$" "${XC}" missing_symbol.x -o modules/missing_symbol.xmod)
+if(STATIC_FIXTURE)
+	expect_command(1 "" "static native symbol 'no_such_symbol' was not registered" "${X}" run modules/missing_symbol.xmod)
+	file(WRITE "${work}/invalid_library.x" "import \"../math\", type=static as ffi; func main() {}")
+	expect_command(1 "" "expected a static library name" "${XC}" invalid_library.x)
+	set(mixed_source [=[
+		import "math", type=static as linked;
+		import "./@library_file@", type=dynamic as loaded;
+		[extern="linked.record_value"] func record_linked(n: int32);
+		[extern="linked.read_value"] func read_linked() -> int32;
+		[extern="loaded.record_value"] func record_loaded(n: int32);
+		[extern="loaded.read_value"] func read_loaded() -> int32;
+		func main() -> int32 {
+			record_linked(32);
+			record_loaded(10);
+			return read_linked() + read_loaded();
+		}
+	]=])
+	string(CONFIGURE "${mixed_source}" mixed_source @ONLY)
+	file(WRITE "${work}/mixed.x" "${mixed_source}")
+	expect_command(0 "" "^$" "${XC}" mixed.x -o modules/mixed.xmod)
+	expect_command(42 "" "^$" "${X}" run modules/mixed.xmod)
+	return()
+endif()
 expect_command(1 "" "native symbol 'no_such_symbol' was not found" "${X}" run modules/missing_symbol.xmod)
 
-file(WRITE "${work}/missing_library.x" "import \"./missing_${library}\", type=dynamic as ffi; [extern=\"ffi.mix\"] func absent(); func main() { absent(); }")
+file(WRITE "${work}/missing_library.x" "import \"./missing_${library_file}\", type=dynamic as ffi; [extern=\"ffi.mix\"] func absent(); func main() { absent(); }")
 expect_command(0 "" "^$" "${XC}" missing_library.x -o modules/missing_library.xmod)
 expect_command(1 "" "could not load native library" "${X}" run modules/missing_library.xmod)
 
-file(WRITE "${work}/invalid_ffi_type.x" "import \"./${library}\", type=dynamic as ffi; [extern=\"ffi.record_value\"] func bad(items: int32[]); func main() {}")
+file(WRITE "${work}/invalid_ffi_type.x" "import \"${library}\", type=dynamic as ffi; [extern=\"ffi.record_value\"] func bad(items: int32[]); func main() {}")
 expect_command(1 "" "extern parameters require C-compatible scalar types" "${XC}" invalid_ffi_type.x)
