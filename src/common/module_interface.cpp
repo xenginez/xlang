@@ -230,13 +230,37 @@ std::vector<x::module_global_export> x::module_interface_reader::read_globals()
 	return result;
 }
 
+std::vector<x::module_type_alias_export> x::module_interface_reader::read_type_aliases()
+{
+	std::vector<module_type_alias_export> result;
+	const auto *section = find_record(_module, type_alias_exports_section_name);
+	if (!section)
+		return result;
+	if (section->data.size() % (2 * sizeof(std::uint32_t)) != 0)
+		throw std::runtime_error("invalid module type alias export records");
+	std::set<std::string_view> names;
+	for (int offset = 0; static_cast<std::size_t>(offset) < section->data.size();)
+	{
+		std::uint32_t name_index, type_index;
+		offset += module::read_u32(section->data, offset, name_index);
+		offset += module::read_u32(section->data, offset, type_index);
+		const auto &name = _module._string.strings.at(name_index);
+		auto target = type_index == no_module_index ? module_type_ref{} : type(type_index);
+		if ((type_index != no_module_index && !target) || name.empty() || name.find('\0') != std::string::npos ||
+			!names.insert(name).second)
+			throw std::runtime_error("invalid or duplicate module type alias export");
+		result.push_back({name, std::move(target)});
+	}
+	return result;
+}
+
 x::module_library_interface x::module_interface_reader::exports()
 {
 	const auto initializer = module_function_record(_module, module_initializer_section_name);
 	if (!initializer || module_function_record(_module, entry_section_name) ||
 		function_signature(*initializer) != module_signature{})
 		throw std::runtime_error("expected an xlang library module");
-	return {*initializer, read_functions(*initializer), read_globals()};
+	return {*initializer, read_functions(*initializer), read_globals(), read_type_aliases()};
 }
 
 std::filesystem::path x::relative_module_path(std::string_view name)

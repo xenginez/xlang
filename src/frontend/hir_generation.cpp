@@ -34,7 +34,8 @@ namespace
 	public:
 		hir_lowering(std::span<const source_module> sources, bool library)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()),
+			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()),
+			  _module_type_aliases(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
 			  _module_globals(sources.size()), _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
 		{
@@ -487,6 +488,13 @@ namespace
 
 		void declare_types(const ast_node &node, const std::string &scope)
 		{
+			if (const auto *import = dynamic_cast<const import_node *>(&node))
+			{
+				if (import->import_type == import_t::module_)
+					for (const auto &alias : _sources[_source_index].binary_libraries.at(import->alias).exports->type_aliases)
+						_module_type_aliases[_source_index].emplace(import->alias + "." + alias.name, alias.target);
+				return;
+			}
 			if (const auto *ns = dynamic_cast<const namespace_declaration *>(&node))
 			{
 				for (const auto &member : ns->members)
@@ -882,6 +890,9 @@ namespace
 			for (const auto &[name, slot] : _globals.front())
 				if (slot->access == access_modifier_t::public_)
 					_module->global_exports.emplace_back(name, slot);
+			for (const auto &[name, entry] : _named_types.front())
+				if (entry.alias && entry.access == access_modifier_t::public_)
+					_module->type_alias_exports.emplace_back(name, entry.type);
 		}
 
 		hir_function *build_entry(hir_function *main)
@@ -1458,7 +1469,12 @@ namespace
 		{
 			const auto [entry, imported] = find_name(name, _named_types);
 			if (!entry)
+			{
+				const auto &aliases = _module_type_aliases[_source_index];
+				if (const auto alias = aliases.find(name); alias != aliases.end())
+					return imported_type(node, alias->second);
 				return {};
+			}
 			if (imported && entry->access != access_modifier_t::public_)
 			{
 				const auto kind = entry->alias ? "type alias" :
@@ -3070,6 +3086,7 @@ namespace
 		std::map<const module_type *, std::shared_ptr<hir_type>> _imported_types;
 		std::set<std::string> _import_paths;
 		std::vector<std::map<std::string, named_type>> _named_types;
+		std::vector<std::map<std::string, module_type_ref>> _module_type_aliases;
 		std::vector<std::map<std::string, function_template>> _function_templates;
 		std::vector<std::map<std::string, type_template>> _type_templates;
 		std::map<const hir_type *, type_specialization> _type_specializations;

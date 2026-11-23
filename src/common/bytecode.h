@@ -15,6 +15,7 @@ namespace x
 	inline constexpr std::string_view module_initializer_section_name = "module_initializer";
 	inline constexpr std::string_view function_exports_section_name = "function_exports";
 	inline constexpr std::string_view global_exports_section_name = "global_exports";
+	inline constexpr std::string_view type_alias_exports_section_name = "type_alias_exports";
 	inline constexpr std::string_view abstract_classes_section_name = "abstract_classes";
 	inline constexpr std::string_view public_fields_section_name = "public_fields";
 	inline constexpr std::string_view foreign_functions_section_name = "foreign_functions";

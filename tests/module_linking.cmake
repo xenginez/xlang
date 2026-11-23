@@ -212,3 +212,47 @@ func main() -> int32 {
 expect_command(0 "" "^$" "${XC}" --library callable/lib.x)
 expect_command(0 "" "^$" "${XC}" callable/app.x)
 expect_command(42 "" "^$" "${X}" run callable/app.xmod)
+
+file(MAKE_DIRECTORY "${work}/aliases")
+file(WRITE "${work}/aliases/base.x" [=[
+namespace api {
+	public using Pair = (int32[], bool);
+	public using Reader = func(Pair) -> int32;
+	public using Done = void;
+	using Hidden = int32;
+}
+]=])
+file(WRITE "${work}/aliases/bridge.x" [=[
+import "./base.xmod", type=module as shared;
+public using Payload = shared.api.Pair;
+public func payload() -> Payload { return ([42], true); }
+]=])
+file(WRITE "${work}/aliases/app.x" [=[
+import "./base.xmod", type=module as shared;
+import "./bridge.xmod", type=module as bridge;
+using Local = bridge.Payload;
+func finish() -> shared.api.Done {}
+func unwrap(value: Local) -> int32 {
+	var numbers: int32[] = [];
+	var enabled = false;
+	tuple(numbers, enabled) = value;
+	if (enabled) { return numbers[0]; }
+	return 0;
+}
+func main() -> int32 {
+	var f: shared.api.Reader = unwrap;
+	var payload: shared.api.Pair = bridge.payload();
+	finish();
+	return f(payload);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" --library aliases/base.x)
+expect_command(0 "" "^$" "${XC}" --library aliases/bridge.x)
+expect_command(0 "" "^$" "${XC}" aliases/app.x)
+expect_command(42 "" "^$" "${X}" run aliases/app.xmod)
+
+file(WRITE "${work}/aliases/private.x" [=[
+import "./base.xmod", type=module as shared;
+func main() { var value: shared.api.Hidden = 42; }
+]=])
+expect_command(1 "" "unknown type 'shared.api.Hidden'" "${XC}" --check aliases/private.x)

@@ -80,12 +80,16 @@ namespace
 	private:
 		void write_exports(const mir_module &mir)
 		{
-			if (mir.function_exports.empty() && mir.global_exports.empty())
+			if (mir.function_exports.empty() && mir.global_exports.empty() && mir.type_alias_exports.empty())
 				return;
+			std::vector<std::pair<std::string, std::uint32_t>> alias_types;
+			for (const auto &[name, target] : mir.type_alias_exports)
+				alias_types.emplace_back(name, target->is_void() ? no_module_index : type_index(*target));
 			module_type_pool types;
 			module_interface_reader reader(_module, types);
 			module::custom_section::entry functions{std::string(function_exports_section_name), {}};
 			module::custom_section::entry globals{std::string(global_exports_section_name), {}};
+			module::custom_section::entry aliases{std::string(type_alias_exports_section_name), {}};
 			for (const auto &[name, function] : mir.function_exports)
 			{
 				const auto index = _functions.at(function);
@@ -102,10 +106,18 @@ namespace
 					module::write_u32(globals.data, string_index(name));
 					module::write_u32(globals.data, index);
 				}
+			for (const auto &[name, index] : alias_types)
+				if (index == no_module_index || reader.type(index))
+				{
+					module::write_u32(aliases.data, string_index(name));
+					module::write_u32(aliases.data, index);
+				}
 			if (!functions.data.empty())
 				_module._custom.entries.push_back(std::move(functions));
 			if (!globals.data.empty())
 				_module._custom.entries.push_back(std::move(globals));
+			if (!aliases.data.empty())
+				_module._custom.entries.push_back(std::move(aliases));
 		}
 
 		std::uint32_t call_target(const mir_function *function)

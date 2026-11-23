@@ -444,6 +444,7 @@ namespace x
 		hir_function *initializer = nullptr;
 		std::vector<std::pair<std::string, hir_function *>> function_exports;
 		std::vector<std::pair<std::string, hir_local_stmt *>> global_exports;
+		std::vector<std::pair<std::string, std::shared_ptr<hir_type>>> type_alias_exports;
 		std::vector<std::string> module_imports;
 		std::vector<std::shared_ptr<hir_local_stmt>> globals;
 		std::vector<std::shared_ptr<hir_enum_decl>> enums;

@@ -67,11 +67,18 @@ namespace x
 		std::uint32_t index;
 	};
 
+	struct module_type_alias_export
+	{
+		std::string name;
+		module_type_ref target;
+	};
+
 	struct module_library_interface
 	{
 		std::uint32_t initializer;
 		std::vector<module_function_export> functions;
 		std::vector<module_global_export> globals;
+		std::vector<module_type_alias_export> type_aliases;
 	};
 
 	std::optional<std::uint32_t> module_function_record(const module &mod, std::string_view name);
@@ -98,6 +105,7 @@ namespace x
 			std::size_t depth, std::optional<std::uint32_t> result_index = {});
 		std::vector<module_function_export> read_functions(std::uint32_t initializer);
 		std::vector<module_global_export> read_globals();
+		std::vector<module_type_alias_export> read_type_aliases();
 
 		const module &_module;
 		module_type_pool &_pool;

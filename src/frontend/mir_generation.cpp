@@ -874,6 +874,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		result->function_exports.emplace_back(name, functions.at(function));
 	for (const auto &[name, global] : hir.global_exports)
 		result->global_exports.emplace_back(name, static_cast<const mir_global_operand &>(*globals.at(global)).index);
+	for (const auto &[name, target] : hir.type_alias_exports)
+		result->type_alias_exports.emplace_back(name, result->find_type(target->fullname));
 	result->module_imports = hir.module_imports;
 	return result;
 }

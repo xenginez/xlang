@@ -395,6 +395,7 @@ namespace x
 		mir_function *initializer = nullptr;
 		std::vector<std::pair<std::string, mir_function *>> function_exports;
 		std::vector<std::pair<std::string, std::uint32_t>> global_exports;
+		std::vector<std::pair<std::string, std::shared_ptr<mir_type>>> type_alias_exports;
 		std::vector<std::string> module_imports;
 		std::map<std::string, std::shared_ptr<mir_type>> types;
 		std::vector<std::shared_ptr<mir_global_operand>> globals;
