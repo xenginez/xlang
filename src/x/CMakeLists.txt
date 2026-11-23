@@ -1,5 +1,5 @@
 add_library(xlang_runtime STATIC ../runtime/loader.cpp ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
-	../runtime/async_file_io.cpp)
+	../runtime/async_file_io.cpp ../runtime/standard_library.cpp)
 add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
 target_link_libraries(xlang_native PRIVATE xlang_module)
 find_package(Threads REQUIRED)

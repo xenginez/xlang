@@ -25,6 +25,7 @@
 #include "foreign.h"
 #include "gc.h"
 #include "jit_compiler.h"
+#include "standard_library.h"
 
 namespace
 {
@@ -390,6 +391,13 @@ namespace
 		return {scalar_type(mod, index)};
 	}
 
+	bool standard_array(const module &mod, std::uint32_t index, standard_type type)
+	{
+		const auto *array = std::get_if<module::type_section::array_type>(&mod._type.entries.at(index).info);
+		const auto expected = type == standard_type::bytes ? basetype_t::byte_ : basetype_t::string_;
+		return array && read_type(mod, array->type_index) == value_type{expected};
+	}
+
 	const module::type_section::function_type &function_signature(const module &mod, std::uint32_t index)
 	{
 		if (index < mod._type.entries.size())
@@ -603,6 +611,20 @@ namespace
 				if (arg != static_cast<std::uint32_t>(builtin_function::println))
 					invalid("unsupported native function");
 				break;
+			case opcode::call_std_:
+			{
+				if (arg >= std::size(standard_functions))
+					invalid("unknown standard library intrinsic");
+				const auto result = standard_functions[arg].result;
+				if (result == standard_type::bytes || result == standard_type::strings)
+				{
+					if (extra == no_module_index || !standard_array(mod, extra, result))
+						invalid("invalid standard library array result");
+				}
+				else if (extra != no_module_index)
+					invalid("unexpected standard library type index");
+				break;
+			}
 			case opcode::newarr_:
 				if (!read_type(mod, arg).array_index)
 					invalid("array allocation requires an array type");
@@ -795,7 +817,7 @@ namespace
 	public:
 		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
 			execution_mode mode, std::ostream *trace = nullptr)
-			: _module(mod), _output(output), _trace(trace), _foreign(module_directory)
+			: _module(mod), _output(output), _trace(trace), _foreign(module_directory), _standard_library(output)
 		{
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
@@ -963,6 +985,7 @@ namespace
 					if (!_output)
 						invalid("cannot write standard output");
 					break;
+				case opcode::call_std_: call_standard(arg, extra); break;
 				case opcode::newarr_:
 					allocate_array(arg);
 					break;
@@ -2185,6 +2208,108 @@ namespace
 			invalid("unexpected operand type");
 		}
 
+		standard_value pop_standard(standard_type type)
+		{
+			switch (type)
+			{
+			case standard_type::bool_: return pop_as<bool>();
+			case standard_type::int32_: return pop_as<std::int32_t>();
+			case standard_type::int64_:
+			{
+				const auto number = pop_as<wide_integer>();
+				if (number.type != basetype_t::int64_)
+					invalid("standard library expected int64");
+				return std::bit_cast<std::int64_t>(number.bits);
+			}
+			case standard_type::float64_:
+			{
+				const auto number = pop_as<floating_value>();
+				if (number.type != basetype_t::float64_)
+					invalid("standard library expected float64");
+				return number.number;
+			}
+			case standard_type::string_: return std::string(pop_as<string_value>().text);
+			case standard_type::bytes:
+			{
+				const auto *array = pop_as<array_ref>();
+				if (array->element_type != value_type{basetype_t::byte_})
+					invalid("standard library expected byte[]");
+				std::vector<std::byte> bytes;
+				bytes.reserve(array->elements.size());
+				for (const auto &element : array->elements)
+					bytes.push_back(static_cast<std::byte>(std::get<wide_integer>(element).bits));
+				return bytes;
+			}
+			case standard_type::strings:
+			{
+				const auto *array = pop_as<array_ref>();
+				if (array->element_type != value_type{basetype_t::string_})
+					invalid("standard library expected string[]");
+				std::vector<std::string> strings;
+				strings.reserve(array->elements.size());
+				for (const auto &element : array->elements)
+					strings.emplace_back(std::get<string_value>(element).text);
+				return strings;
+			}
+			default: invalid("unexpected standard library argument");
+			}
+		}
+
+		string_value standard_string(std::string_view text)
+		{
+			auto *storage = allocate_string(text, {});
+			return {storage->text, storage};
+		}
+
+		void push_standard(const standard_value &result, std::uint32_t array_type)
+		{
+			std::visit([&](const auto &item) {
+				using T = std::decay_t<decltype(item)>;
+				if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::int32_t>)
+					push(item);
+				else if constexpr (std::is_same_v<T, std::int64_t>)
+					push(wide_integer{basetype_t::int64_, std::bit_cast<std::uint64_t>(item)});
+				else if constexpr (std::is_same_v<T, double>)
+					push(floating_value{basetype_t::float64_, item});
+				else if constexpr (std::is_same_v<T, std::string>)
+					push(standard_string(item));
+				else if constexpr (!std::is_same_v<T, std::monostate>)
+				{
+					if (item.size() > max_values)
+						invalid("standard library array exceeds element limit");
+					push(static_cast<std::int32_t>(item.size()));
+					allocate_array(array_type);
+					const auto array = std::get<array_ref>(_active->stack.back());
+					for (std::size_t i = 0; i < item.size(); ++i)
+					{
+						if constexpr (std::is_same_v<T, std::vector<std::byte>>)
+							array->elements[i] = wide_integer{basetype_t::byte_, std::to_integer<unsigned char>(item[i])};
+						else
+							write_managed(*array, array->elements[i], standard_string(item[i]));
+					}
+				}
+			}, result);
+		}
+
+		void call_standard(std::uint32_t id, std::uint32_t array_type)
+		{
+			const auto signature = standard_functions[id].arguments();
+			std::array<standard_value, 3> arguments;
+			for (auto i = signature.size(); i != 0; --i)
+				arguments[i - 1] = pop_standard(signature[i - 1]);
+			standard_value result;
+			try
+			{
+				result = _standard_library.invoke(static_cast<standard_function>(id), std::span(arguments).first(signature.size()));
+			}
+			catch (const std::runtime_error &error)
+			{
+				throw_exception(standard_string(error.what()));
+				return;
+			}
+			push_standard(result, array_type);
+		}
+
 		void stringify()
 		{
 			auto input = pop();
@@ -2416,6 +2541,7 @@ namespace
 		std::vector<std::string_view> _function_names;
 		std::uint64_t _next_trace_id = 1;
 		foreign_runtime _foreign;
+		standard_library _standard_library;
 		std::vector<function> _functions;
 		std::unique_ptr<jit_compiler> _jit;
 		std::vector<std::optional<jit_function>> _jit_cache;

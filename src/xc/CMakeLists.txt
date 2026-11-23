@@ -31,6 +31,8 @@ add_library(xlang_compiler STATIC
 	../backend/escape_analysis.cpp
 )
 target_include_directories(xlang_compiler PRIVATE ../common ../frontend "${CMAKE_CURRENT_BINARY_DIR}")
+set_source_files_properties(../frontend/source_module.cpp PROPERTIES COMPILE_DEFINITIONS
+	"XLANG_STDLIB_SOURCE=\"${PROJECT_SOURCE_DIR}/lib\";XLANG_STDLIB_INSTALLED=\"${INSTALL_LIB_DIR}/xlang\"")
 target_link_libraries(xlang_compiler PUBLIC xlang_module)
 
 add_executable(xc main.cpp)

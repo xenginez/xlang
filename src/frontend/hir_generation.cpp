@@ -15,6 +15,7 @@
 #include "common/bytecode.h"
 #include "common/module_file.h"
 #include "common/numeric.h"
+#include "common/standard_library.h"
 #include "hir_node.h"
 #include "source_module.h"
 
@@ -39,7 +40,7 @@ namespace
 			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()),
 			  _module_named_types(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
-			  _module_globals(sources.size()), _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
+			  _module_globals(sources.size()), _global_definitions(sources.size()), _standard_aliases(sources.size()), _async_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
 			_module_import_root = module_directory;
@@ -788,8 +789,8 @@ namespace
 			{
 				if (_sources[_source_index].binary_libraries.contains(import->alias))
 					declare_module_import(*import);
-				else if (import->import_type == import_t::source_ && import->source == "std.io")
-					_io_aliases[_source_index].insert(import->alias);
+				else if (import->import_type == import_t::source_ && import->source == "std.internal")
+					_standard_aliases[_source_index].insert(import->alias);
 				else if (import->import_type == import_t::source_ && import->source == "std.async")
 					_async_aliases[_source_index].insert(import->alias);
 				return;
@@ -2565,6 +2566,22 @@ namespace
 				fail(source, std::format("'{}' expects {} argument(s), got {}", name, expected, actual));
 		}
 
+		std::shared_ptr<hir_type> standard_hir_type(const ast_node &source, standard_type type)
+		{
+			switch (type)
+			{
+			case standard_type::void_: return _module->type_void;
+			case standard_type::bool_: return _module->type_bool;
+			case standard_type::int32_: return _module->type_int32;
+			case standard_type::int64_: return _module->find_type("int64");
+			case standard_type::float64_: return _module->type_float64;
+			case standard_type::string_: return _module->type_string;
+			case standard_type::bytes: return array_type_for(source, _module->find_type("byte"));
+			case standard_type::strings: return array_type_for(source, _module->type_string);
+			}
+			throw std::logic_error("invalid standard library type");
+		}
+
 		struct resolved_overload
 		{
 			hir_function *function;
@@ -3122,16 +3139,25 @@ namespace
 				return node;
 			}
 			if (const auto dot = name.find('.'); dot != std::string::npos &&
-				name.substr(dot + 1) == "println" && _io_aliases[_source_index].contains(name.substr(0, dot)))
+				_standard_aliases[_source_index].contains(name.substr(0, dot)))
 			{
-				check_argument_count(input, name, input.arguments.size(), 1);
-				auto argument = expression(*input.arguments.front(), _module->type_string);
-				require_type(*input.arguments.front(), argument->result_type, _module->type_string);
+				const auto symbol = std::string_view(name).substr(dot + 1);
+				const auto builtin = std::ranges::find(standard_functions, symbol, &standard_signature::name);
+				if (builtin == std::end(standard_functions))
+					fail(input, "unknown standard library intrinsic '" + std::string(symbol) + "'");
+				const auto arguments = builtin->arguments();
+				check_argument_count(input, name, input.arguments.size(), arguments.size());
+				for (std::size_t i = 0; i < arguments.size(); ++i)
+				{
+					const auto expected = standard_hir_type(input, arguments[i]);
+					auto argument = expression(*input.arguments[i], expected);
+					require_type(*input.arguments[i], argument->result_type, expected);
+					node->arguments.push_back(std::move(argument));
+				}
 				auto callee = at<hir_identifier_expr>(*input.callee);
-				callee->fullname = println_name;
+				callee->fullname = std::string(standard_intrinsic_prefix) + std::string(symbol);
 				node->callee = std::move(callee);
-				node->result_type = _module->type_void;
-				node->arguments.push_back(std::move(argument));
+				node->result_type = standard_hir_type(input, builtin->result);
 				return node;
 			}
 			if (const auto dot = name.find('.'); dot != std::string::npos &&
@@ -3745,7 +3771,7 @@ namespace
 		std::map<const hir_type *, hir_interface_decl *> _interface_types;
 		std::map<const hir_class_decl *, std::size_t> _class_indices;
 		std::map<const hir_interface_decl *, std::size_t> _interface_indices;
-		std::vector<std::set<std::string>> _io_aliases;
+		std::vector<std::set<std::string>> _standard_aliases;
 		std::vector<std::set<std::string>> _async_aliases;
 		std::vector<std::map<std::string, binding>> _scopes;
 		hir_function *_function = nullptr;

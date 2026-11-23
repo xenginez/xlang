@@ -503,6 +503,7 @@ namespace x
 		generator_current_,
 		close_generator_,
 		yield_generator_,
+		call_std_,
 	};
 
 	enum class cast_mode

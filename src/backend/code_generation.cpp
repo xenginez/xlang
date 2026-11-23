@@ -1,5 +1,6 @@
 #include "code_generation.h"
 
+#include <algorithm>
 #include <bit>
 #include <stdexcept>
 #include <optional>
@@ -11,6 +12,7 @@
 #include "common/module.h"
 #include "common/module_interface.h"
 #include "common/numeric.h"
+#include "common/standard_library.h"
 
 namespace
 {
@@ -561,6 +563,16 @@ namespace
 					write(opcode::read_text_task_, _owner.type_index(*inst.result_type));
 				else if (callee.fullname == write_text_name)
 					write(opcode::write_text_task_, _owner.type_index(*inst.result_type));
+				else if (callee.fullname.starts_with(standard_intrinsic_prefix))
+				{
+					const auto name = std::string_view(callee.fullname).substr(standard_intrinsic_prefix.size());
+					const auto builtin = std::ranges::find(standard_functions, name, &standard_signature::name);
+					if (builtin == std::end(standard_functions))
+						throw std::logic_error("unknown standard library intrinsic");
+					write(opcode::call_std_, static_cast<std::uint32_t>(builtin - std::begin(standard_functions)));
+					const bool array_result = builtin->result == standard_type::bytes || builtin->result == standard_type::strings;
+					module::write_u32(_code, array_result ? _owner.type_index(*inst.result_type) : no_module_index);
+				}
 				else
 					throw std::logic_error("unknown native function in MIR");
 			}

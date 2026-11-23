@@ -1,6 +1,7 @@
 #include "source_module.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <format>
 #include <set>
 #include <stdexcept>
@@ -18,6 +19,32 @@ namespace
 	using namespace x;
 
 	struct diagnostics_reported {};
+
+	std::filesystem::path standard_source(std::string_view name)
+	{
+		const auto module = name.substr(4);
+		if (module.empty() || module.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string_view::npos)
+			throw std::runtime_error("unknown standard library module");
+		const auto filename = std::string(module) + ".x";
+	#ifdef _WIN32
+		wchar_t *override_dir = nullptr;
+		if (_wdupenv_s(&override_dir, nullptr, L"XLANG_STDLIB_DIR") != 0)
+			throw std::runtime_error("cannot read XLANG_STDLIB_DIR");
+		const std::unique_ptr<wchar_t, decltype(&std::free)> directory(override_dir, std::free);
+		if (directory && *directory.get())
+			return std::filesystem::path(directory.get()) / filename;
+	#else
+		if (const auto *override_dir = std::getenv("XLANG_STDLIB_DIR"); override_dir && *override_dir)
+			return std::filesystem::path(override_dir) / filename;
+	#endif
+		const auto source = utf8_path(XLANG_STDLIB_SOURCE) / filename;
+		if (std::filesystem::is_regular_file(source))
+			return source;
+		const auto installed = utf8_path(XLANG_STDLIB_INSTALLED) / filename;
+		if (std::filesystem::is_regular_file(installed))
+			return installed;
+		throw std::runtime_error("unknown standard library module");
+	}
 
 	class source_loader
 	{
@@ -177,8 +204,16 @@ namespace
 					}
 					if (import->import_type != import_t::source_)
 						throw std::runtime_error("only source, xlang module and native library imports are supported");
-					if (import->source == "std.io" || import->source == "std.async")
+					if (import->source == "std.internal" || import->source == "std.async")
 						continue;
+					if (import->source.starts_with("std."))
+					{
+						const auto resolved = standard_source(import->source);
+						const auto utf8 = resolved.generic_u8string();
+						const auto dependency = load_file(resolved, std::string(utf8.begin(), utf8.end()), depth + 1);
+						_sources[index].dependencies.emplace(import->alias, dependency);
+						continue;
+					}
 					if (import->source.find('\0') != std::string::npos)
 						throw std::runtime_error("import paths cannot contain NUL bytes");
 					const auto target = utf8_path(import->source);

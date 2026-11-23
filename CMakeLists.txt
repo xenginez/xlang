@@ -10,3 +10,5 @@ set(INSTALL_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/install/include)
 add_subdirectory(3rd)
 include(CTest)
 add_subdirectory(src)
+
+install(DIRECTORY lib/ DESTINATION ${INSTALL_LIB_DIR}/xlang FILES_MATCHING PATTERN "*.x")

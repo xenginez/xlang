@@ -27,6 +27,10 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXB=$<TARGET_FILE:xb> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/project_build.cmake)
+	add_test(NAME xlang.standard_library
+		COMMAND ${CMAKE_COMMAND}
+		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> "-DLIB=${PROJECT_SOURCE_DIR}/lib"
+		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
 	add_test(NAME xlang.formatter
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXF=$<TARGET_FILE:xf> -DX=$<TARGET_FILE:x>

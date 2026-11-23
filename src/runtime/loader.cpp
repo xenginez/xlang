@@ -140,6 +140,9 @@ namespace
 			const auto inst = decode_instruction(code, pc);
 			switch (inst.op)
 			{
+			case opcode::call_std_:
+				replace_word(code, position + sizeof(std::uint32_t), indices.types.optional(inst.extra));
+				break;
 			case opcode::ldc_str_: case opcode::ld_dynamic_field_: case opcode::st_dynamic_field_:
 				replace_word(code, position, indices.strings(inst.operand));
 				break;
