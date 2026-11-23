@@ -1417,3 +1417,61 @@ func main() {
 ]=])
 expect_command(0 "" "^$" "${XC}" closure_nesting.x)
 expect_command(0 "" "^$" "${X}" run closure_nesting.xmod)
+
+file(WRITE "${work}/dependencies/typed_arrays.x" [=[
+public namespace model {
+	public interface Value { func read() -> int32; }
+	public class Item : Value {
+		public func read() -> int32 { return 40; }
+	}
+	public enum State { Ready = 1 }
+	public func read(items: Value[]) -> int32 { return items[0].read(); }
+}
+]=])
+file(WRITE "${work}/typed_arrays.x" [=[
+import "./dependencies/typed_arrays.x" as lib;
+
+using Callback = func() -> int32;
+using Pair = (lib.model.State, int32);
+
+func main() -> int32 {
+	var items = new lib.model.Value[](2);
+	if (items[0] != null) { return 0; }
+	items[0] = lib.model.Item();
+	var states: lib.model.State[] = [lib.model.State.Ready];
+	var pairs: Pair[] = [(states[0], lib.model.read(items))];
+	var matrix: int32[][] = [[1, 2], [3], []];
+	var outer = new int32[][](1);
+	outer[0] = matrix[0];
+	outer[0][0] += 1;
+	var sum = 0;
+	foreach (row : matrix) { sum += len(row); }
+	if (matrix[0][0] != 2 || sum != 3) { return 0; }
+	var callbacks = new Callback[](1);
+	var callback = func([callbacks, pairs]) -> int32 {
+		var state = lib.model.State.Ready;
+		var n = 0;
+		tuple(state, n) = pairs[0];
+		return cast<int32>(state) + n + len(callbacks);
+	};
+	callbacks[0] = callback;
+	return callbacks[0]();
+}
+]=])
+expect_command(0 "" "^$" "${XC}" typed_arrays.x)
+expect_command(42 "" "^$" "${X}" run typed_arrays.xmod)
+
+file(WRITE "${work}/uninitialized_nested_array.x" "func main() -> int32 { var a = new int32[][](1); return len(a[0]); }")
+expect_command(0 "" "^$" "${XC}" uninitialized_nested_array.x)
+expect_command(1 "" "read of uninitialized array element" "${X}" run uninitialized_nested_array.xmod)
+
+file(WRITE "${work}/invariant_array.x" "class A {} class B : A {} func main() { var bases: A[] = [A()]; var derived = [B()]; bases = derived; }")
+expect_command(1 "" "expected A\\[\\], got B" "${XC}" invariant_array.x)
+
+file(WRITE "${work}/dependencies/identical_type_name.x" "public class Item {}")
+file(WRITE "${work}/foreign_array_types.x" [=[
+import "./dependencies/identical_type_name.x" as other;
+class Item {}
+func main() { var a = [Item()]; var b = [other.Item()]; a = b; }
+]=])
+expect_command(1 "" "incompatible declarations of type" "${XC}" foreign_array_types.x)

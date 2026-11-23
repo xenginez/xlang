@@ -296,24 +296,24 @@ std::shared_ptr<x::type_node> x::parser::parse_qualified_type()
 	else if (match(x::keyword_t::thread_local_))
 		qualifier = x::qualified_t::thread_local_;
 	else
-		return parse_scope_type();
+		return parse_array_type();
 
 	auto qualified_type = std::make_shared<x::qualified_type>(prev().line(), prev().column());
 	qualified_type->qualifier = qualifier;
-	qualified_type->base_type = parse_scope_type();
+	qualified_type->base_type = parse_array_type();
 
 	return qualified_type;
 }
 
 std::shared_ptr<x::type_node> x::parser::parse_scope_type()
 {
-	auto left_type = parse_array_type();
+	auto left_type = parse_template_type();
 
 	while (left_type && match(x::operator_t::dot_))
 	{
 		auto scope_type = std::make_shared<x::scope_type>(left_type->line(), left_type->column());
 		scope_type->left_type = left_type;
-		scope_type->right_type = parse_array_type();
+		scope_type->right_type = parse_template_type();
 		if (!scope_type->right_type)
 		{
 			error("expected a type after '.'");
@@ -327,10 +327,16 @@ std::shared_ptr<x::type_node> x::parser::parse_scope_type()
 
 std::shared_ptr<x::type_node> x::parser::parse_array_type()
 {
-	auto base_type = parse_template_type();
+	auto base_type = parse_scope_type();
 
+	std::size_t rank = 0;
 	while (base_type && match(x::operator_t::leftbracket_))
 	{
+		if (++rank > 128)
+		{
+			error("array nesting limit exceeded");
+			return nullptr;
+		}
 		size_t dimensions = 0;
 
 		auto tk = peek();

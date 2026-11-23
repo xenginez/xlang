@@ -723,15 +723,6 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		type->enum_values.erase(std::unique(type->enum_values.begin(), type->enum_values.end()), type->enum_values.end());
 		result->add_type(std::move(type));
 	}
-	for (const auto &[name, type] : hir.types)
-	{
-		if (type->kind != type_kind_t::array_)
-			continue;
-		auto array = std::make_shared<mir_type>(name, type_kind_t::array_);
-		array->element_type = result->find_type(type->element_type->fullname);
-		array->dimensions = type->dimensions;
-		result->add_type(std::move(array));
-	}
 	for (const auto &object : hir.classes)
 	{
 		auto type = std::make_shared<mir_type>(object->type->fullname, type_kind_t::class_);
@@ -741,10 +732,16 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &contract : hir.interfaces)
 		result->add_type(std::make_shared<mir_type>(contract->type->fullname, type_kind_t::interface_));
 	for (const auto &[name, type] : hir.types)
-		if (type->kind == type_kind_t::tuple_ || type->kind == type_kind_t::function_)
+		if (type->kind == type_kind_t::array_ || type->kind == type_kind_t::tuple_ || type->kind == type_kind_t::function_)
 			result->add_type(std::make_shared<mir_type>(name, type->kind));
 	for (const auto &[name, type] : hir.types)
-		if (type->kind == type_kind_t::tuple_)
+		if (type->kind == type_kind_t::array_)
+		{
+			auto array = result->find_type(name);
+			array->element_type = result->find_type(type->element_type->fullname);
+			array->dimensions = type->dimensions;
+		}
+		else if (type->kind == type_kind_t::tuple_)
 		{
 			auto tuple = result->find_type(name);
 			for (const auto &element : type->element_types)

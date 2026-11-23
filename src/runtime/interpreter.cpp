@@ -73,7 +73,7 @@ namespace
 	{
 		void operator()(owned_storage *storage) const noexcept
 		{
-			// Releasing a tuple or closure may release many nested values.
+			// Releasing shared storage may release many nested values.
 			// Queue those releases so destruction does not grow the native stack.
 			static thread_local owned_storage *pending = nullptr;
 			static thread_local bool draining = false;
@@ -130,7 +130,7 @@ namespace
 	struct value_type
 	{
 		basetype_t base = basetype_t::void_;
-		bool is_array = false;
+		std::optional<std::uint32_t> array_index;
 		std::optional<std::uint32_t> enum_index;
 		std::optional<std::uint32_t> object_index;
 		std::optional<std::uint32_t> tuple_index;
@@ -138,21 +138,44 @@ namespace
 		bool operator==(const value_type &) const = default;
 	};
 
-	struct array_storage
+	struct array_storage : owned_storage
 	{
-		basetype_t element_type;
+		std::uint32_t type_index;
+		value_type element_type;
 		std::vector<value> elements;
 		std::size_t &live_elements;
+		const std::size_t slot_count;
+		array_storage *next;
+		array_storage **previous;
 
-		array_storage(basetype_t type, std::size_t count, const value &initial, std::size_t &used)
-			: element_type(type), elements(count, initial), live_elements(used)
+		array_storage(std::uint32_t index, value_type type, std::size_t count, const value &initial,
+			std::size_t &used, array_storage *&head)
+			: type_index(index), element_type(type), elements(count, initial), live_elements(used),
+			  slot_count(count), next(head), previous(&head)
 		{
 			live_elements += count;
+			if (next)
+				next->previous = &next;
+			head = this;
 		}
 
 		array_storage(const array_storage &) = delete;
 		array_storage &operator=(const array_storage &) = delete;
-		~array_storage() { live_elements -= elements.size(); }
+		~array_storage() override
+		{
+			unlink();
+			live_elements -= slot_count;
+		}
+
+		void unlink()
+		{
+			if (!previous)
+				return;
+			*previous = next;
+			if (next)
+				next->previous = previous;
+			previous = nullptr;
+		}
 	};
 
 	constexpr std::size_t max_frames = 1024;
@@ -243,19 +266,19 @@ namespace
 			invalid("invalid type index");
 		const auto &entry = mod._type.entries[index];
 		if (std::holds_alternative<module::type_section::enum_type>(entry.info))
-			return {basetype_t::int32_, false, index};
+			return {.base = basetype_t::int32_, .enum_index = index};
 		if (std::holds_alternative<module::type_section::class_type>(entry.info) ||
 			std::holds_alternative<module::type_section::interface_type>(entry.info))
-			return {basetype_t::object_, false, {}, index};
+			return {.base = basetype_t::object_, .object_index = index};
 		if (std::holds_alternative<module::type_section::tuple_type>(entry.info))
-			return {basetype_t::object_, false, {}, {}, index};
+			return {.base = basetype_t::object_, .tuple_index = index};
 		if (std::holds_alternative<module::type_section::function_type>(entry.info))
-			return {basetype_t::object_, false, {}, {}, {}, index};
+			return {.base = basetype_t::object_, .function_index = index};
 		if (const auto *array = std::get_if<module::type_section::array_type>(&entry.info))
 		{
 			if (array->dimensions != 1)
 				invalid("unsupported array dimensions");
-			return {scalar_type(mod, array->type_index), true};
+			return {.base = basetype_t::object_, .array_index = index};
 		}
 		return {scalar_type(mod, index)};
 	}
@@ -393,7 +416,7 @@ namespace
 					invalid("unsupported native function");
 				break;
 			case opcode::newarr_:
-				if (!read_type(mod, arg).is_array)
+				if (!read_type(mod, arg).array_index)
 					invalid("array allocation requires an array type");
 				break;
 			case opcode::newtuple_:
@@ -462,16 +485,16 @@ namespace
 		if (std::holds_alternative<bool>(input)) return {basetype_t::bool_};
 		if (std::holds_alternative<string_value>(input)) return {basetype_t::string_};
 		if (const auto *array = std::get_if<array_ref>(&input))
-			return {(*array)->element_type, true};
+			return {.base = basetype_t::object_, .array_index = (*array)->type_index};
 		if (const auto *enumeration = std::get_if<enum_value>(&input))
-			return {basetype_t::int32_, false, enumeration->type_index};
+			return {.base = basetype_t::int32_, .enum_index = enumeration->type_index};
 		if (const auto *object = std::get_if<object_ref>(&input))
-			return *object ? value_type{basetype_t::object_, false, {}, (*object)->type_index}
+			return *object ? value_type{.base = basetype_t::object_, .object_index = (*object)->type_index}
 				: value_type{basetype_t::object_};
 		if (const auto *tuple = std::get_if<tuple_ref>(&input))
-			return {basetype_t::object_, false, {}, {}, (*tuple)->type_index};
+			return {.base = basetype_t::object_, .tuple_index = (*tuple)->type_index};
 		if (const auto *closure = std::get_if<closure_ref>(&input))
-			return {basetype_t::object_, false, {}, {}, {}, (*closure)->type_index};
+			return {.base = basetype_t::object_, .function_index = (*closure)->type_index};
 		invalid("unexpected uninitialized value");
 	}
 
@@ -522,14 +545,18 @@ namespace
 			invalid("unexpected value type in bytecode");
 	}
 
-	value default_value(basetype_t type)
+	value default_value(value_type type)
 	{
-		switch (type)
+		if (type.object_index)
+			return static_cast<object_ref>(nullptr);
+		if (type.array_index || type.enum_index || type.tuple_index || type.function_index)
+			return std::monostate{};
+		switch (type.base)
 		{
 		case basetype_t::int32_: return std::int32_t{0};
 		case basetype_t::bool_: return false;
 		case basetype_t::string_: return string_value{};
-		default: invalid("unsupported array element type");
+		default: invalid("unsupported type for default initialization");
 		}
 	}
 
@@ -568,7 +595,7 @@ namespace
 			}
 			_globals.resize(_global_types.size());
 			read_abstract_classes();
-			std::vector<std::uint16_t> tuple_depths(mod._type.entries.size());
+			std::vector<std::uint16_t> aggregate_depths(mod._type.entries.size());
 			for (std::uint32_t index = 0; index < mod._type.entries.size(); ++index)
 			{
 				const auto &entry = mod._type.entries[index];
@@ -578,8 +605,9 @@ namespace
 					invalid("invalid enum type in module");
 				if (const auto *object = std::get_if<module::type_section::class_type>(&entry.info))
 					validate_class(index, *object);
-				if (std::holds_alternative<module::type_section::tuple_type>(entry.info))
-					validate_tuple(index, tuple_depths, 0);
+				if (std::holds_alternative<module::type_section::tuple_type>(entry.info) ||
+					std::holds_alternative<module::type_section::array_type>(entry.info))
+					validate_aggregate(index, aggregate_depths, 0);
 				if (const auto *contract = std::get_if<module::type_section::interface_type>(&entry.info))
 				{
 					if (contract->name >= mod._string.strings.size() ||
@@ -602,10 +630,23 @@ namespace
 			}
 
 			const auto &entry = _functions[entry_index(mod)];
-			if (!entry.parameters.empty() || entry.result.is_array || entry.result.enum_index || entry.result.object_index
+			if (!entry.parameters.empty() || entry.result.array_index || entry.result.enum_index || entry.result.object_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
 			call(entry);
+		}
+
+		~interpreter()
+		{
+			// A closure can capture an array that stores the closure itself.
+			// Remove the array edges at shutdown while storage counters are still alive.
+			while (_live_arrays)
+			{
+				auto *array = _live_arrays;
+				array->unlink();
+				std::vector<value> released;
+				released.swap(array->elements);
+			}
 		}
 
 		std::int32_t run()
@@ -675,7 +716,7 @@ namespace
 						invalid("cannot write standard output");
 					break;
 				case opcode::newarr_:
-					allocate_array(read_type(_module, arg).base);
+					allocate_array(arg);
 					break;
 				case opcode::newobj_:
 					push(allocate_object(arg));
@@ -737,7 +778,10 @@ namespace
 				{
 					const auto index = pop_as<std::int32_t>();
 					const auto array = pop_as<array_ref>();
-					push(element_at(array, index));
+					const auto &element = element_at(array, index);
+					if (std::holds_alternative<std::monostate>(element))
+						invalid("read of uninitialized array element");
+					push(element);
 					break;
 				}
 				case opcode::stelem_:
@@ -745,7 +789,7 @@ namespace
 					const auto input = pop();
 					const auto index = pop_as<std::int32_t>();
 					const auto array = pop_as<array_ref>();
-					expect_type(_module, input, {array->element_type});
+					expect_type(_module, input, array->element_type);
 					element_at(array, index) = input;
 					break;
 				}
@@ -840,24 +884,38 @@ namespace
 		}
 
 	private:
-		std::uint16_t validate_tuple(std::uint32_t index, std::vector<std::uint16_t> &depths, std::size_t level)
+		std::uint16_t validate_aggregate(std::uint32_t index, std::vector<std::uint16_t> &depths, std::size_t level)
 		{
 			constexpr auto visiting = std::numeric_limits<std::uint16_t>::max();
 			auto &depth = depths[index];
 			if (depth == visiting || level >= max_inheritance_depth)
-				invalid("invalid or excessively nested tuple type");
+				invalid("invalid or excessively nested array or tuple type");
 			if (depth != 0)
 				return depth;
 			depth = visiting;
-			const auto &layout = std::get<module::type_section::tuple_type>(_module._type.entries[index].info);
-			if (layout.element_types.size() < 2 || layout.element_types.size() > max_values)
-				invalid("invalid tuple size");
 			std::uint16_t height = 1;
-			for (auto element : layout.element_types)
-				if (read_type(_module, element).tuple_index)
-					height = std::max(height, static_cast<std::uint16_t>(1 + validate_tuple(element, depths, level + 1)));
+			const auto add_element = [&](std::uint32_t element) {
+				const auto type = read_type(_module, element);
+				if (type.array_index || type.tuple_index)
+					height = std::max(height, static_cast<std::uint16_t>(1 + validate_aggregate(element, depths, level + 1)));
+			};
+			const auto &info = _module._type.entries[index].info;
+			if (const auto *array = std::get_if<module::type_section::array_type>(&info))
+			{
+				if (array->dimensions != 1)
+					invalid("unsupported array dimensions");
+				add_element(array->type_index);
+			}
+			else
+			{
+				const auto &tuple = std::get<module::type_section::tuple_type>(info);
+				if (tuple.element_types.size() < 2 || tuple.element_types.size() > max_values)
+					invalid("invalid tuple size");
+				for (auto element : tuple.element_types)
+					add_element(element);
+			}
 			if (height > max_inheritance_depth)
-				invalid("tuple nesting limit exceeded");
+				invalid("array and tuple nesting limit exceeded");
 			return depth = height;
 		}
 
@@ -979,12 +1037,10 @@ namespace
 			{
 				const auto &field = _module._member.entries[member];
 				const auto type = read_type(_module, field.type_index);
-				if (!field.is_mutable || type.is_array || type.enum_index || type.tuple_index || type.function_index)
+				if (!field.is_mutable)
 					object->fields.emplace_back(std::monostate{});
-				else if (type.object_index)
-					object->fields.emplace_back(static_cast<object_ref>(nullptr));
 				else
-					object->fields.push_back(default_value(type.base));
+					object->fields.push_back(default_value(type));
 			}
 			auto *result = object.get();
 			_objects.push_back(std::move(object));
@@ -1069,7 +1125,7 @@ namespace
 			invalid("uncaught exception");
 		}
 
-		void allocate_array(basetype_t element_type)
+		void allocate_array(std::uint32_t index)
 		{
 			const auto length = pop_as<std::int32_t>();
 			if (length < 0)
@@ -1077,7 +1133,11 @@ namespace
 			const auto count = static_cast<std::size_t>(length);
 			if (count > max_values - _array_slots)
 				invalid("array allocation limit exceeded");
-			push(std::make_shared<array_storage>(element_type, count, default_value(element_type), _array_slots));
+			const auto &layout = std::get<module::type_section::array_type>(_module._type.entries[index].info);
+			const auto type = read_type(_module, layout.type_index);
+			array_ref array(new array_storage(index, type, count, default_value(type), _array_slots, _live_arrays),
+				delete_owned_storage{});
+			push(std::move(array));
 		}
 
 		void allocate_tuple(std::uint32_t index)
@@ -1241,6 +1301,7 @@ namespace
 		std::size_t _object_slots = 0;
 		// Shared storage updates these counters when its last reference is released.
 		std::size_t _array_slots = 0;
+		array_storage *_live_arrays = nullptr;
 		std::size_t _string_bytes = 0;
 		std::size_t _tuple_slots = 0;
 		std::size_t _closure_slots = 0;

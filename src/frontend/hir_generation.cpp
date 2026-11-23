@@ -242,18 +242,18 @@ namespace
 			for (const auto &element : elements)
 			{
 				key.push_back(element.get());
-				if (element->kind == type_kind_t::tuple_)
-					depth = std::max(depth, _tuple_depths.at(element.get()) + 1);
+				if (const auto depth_entry = _aggregate_depths.find(element.get()); depth_entry != _aggregate_depths.end())
+					depth = std::max(depth, depth_entry->second + 1);
 			}
 			if (depth > max_inheritance_depth)
-				fail(source, "tuple nesting limit exceeded");
+				fail(source, "array and tuple nesting limit exceeded");
 			const auto [entry, inserted] = _tuple_types.try_emplace(std::move(key));
 			if (inserted)
 			{
 				auto result = std::make_shared<hir_type>("tuple", type_kind_t::tuple_);
 				result->fullname = std::format("<tuple {}>", _tuple_types.size());
 				result->element_types = elements;
-				_tuple_depths.emplace(result.get(), depth);
+				_aggregate_depths.emplace(result.get(), depth);
 				_module->add_type(result);
 				entry->second = std::move(result);
 			}
@@ -262,14 +262,21 @@ namespace
 
 		std::shared_ptr<hir_type> array_type_for(const ast_node &source, const std::shared_ptr<hir_type> &element)
 		{
-			if (!element->is_base() || element->is_void())
-				fail(source, "arrays require scalar elements of type int32, bool or string");
+			if (element->is_void())
+				fail(source, "an array element cannot be void");
 			const auto name = element->name + "[]";
-			if (auto existing = _module->find_type(name))
+			const auto fullname = element->fullname + "[]";
+			if (auto existing = _module->find_type(fullname))
 				return existing;
 			auto result = std::make_shared<hir_type>(name, type_kind_t::array_);
+			result->fullname = fullname;
 			result->element_type = element;
-			result->dimensions = 1;
+			result->dimensions = element->kind == type_kind_t::array_ ? element->dimensions + 1 : 1;
+			const auto child = _aggregate_depths.find(element.get());
+			const auto depth = child != _aggregate_depths.end() ? child->second + 1 : 1;
+			if (depth > max_inheritance_depth)
+				fail(source, "array and tuple nesting limit exceeded");
+			_aggregate_depths.emplace(result.get(), depth);
 			_module->add_type(result);
 			return result;
 		}
@@ -2308,7 +2315,7 @@ namespace
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _tuple_types;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _function_types;
 		std::map<const closure_expression *, std::shared_ptr<hir_expression>> _closures;
-		std::map<const hir_type *, std::size_t> _tuple_depths;
+		std::map<const hir_type *, std::size_t> _aggregate_depths;
 		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
 		std::vector<std::vector<global_definition>> _global_definitions;
 		std::vector<class_definition> _class_definitions;
