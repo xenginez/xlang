@@ -1686,3 +1686,72 @@ template<T> func plus(x: T) -> T { return x + x; }
 func main() { plus<bool>(true); }
 ]=])
 expect_command(1 "" "expected int32, got bool" "${XC}" function_template_bad_type.x)
+
+file(WRITE "${work}/dependencies/type_templates.x" [=[
+public namespace model {
+	public template<T> interface Reader { func read() -> T; }
+	public template<T> interface Extended : Reader<T> { func other() -> T; }
+	public template<T> class Box : Extended<T> {
+		var value: T;
+		public var next: Box<T>;
+		construct(value: T) { this.value = value; }
+		public func read() -> T { return this.value; }
+		public func other() -> T { return this.value; }
+		public func static make(value: T) -> Box<T> { return new Box<T>(value); }
+	}
+	template Hidden<T> {}
+}
+]=])
+file(WRITE "${work}/type_templates.x" [=[
+import "./dependencies/type_templates.x" as dep;
+using IntBox = dep.model.Box<int32>;
+using Reader = dep.model.Reader<int32>;
+
+class Derived : dep.model.Box<int32> {
+	construct(value: int32) { super(value); }
+}
+
+template Pair<A, B> {
+	public var first: A;
+	public var second: B;
+	construct(first: A, second: B) { this.first = first; this.second = second; }
+}
+
+template<T> func wrap(value: T) -> dep.model.Box<T> {
+	return dep.model.Box<T>(value);
+}
+
+func main() -> int32 {
+	var box = IntBox.make(40);
+	var late = wrap<bool>(true);
+	var matrix = new dep.model.Box<int32>[](1);
+	matrix[0] = Derived(1);
+	var read: Reader = matrix[0];
+	var mixed = new Pair<Reader, dep.model.Box<bool>>(box, late);
+	var dynamic: object = mixed.second;
+	if (!(dynamic is dep.model.Box<bool>) || dynamic is IntBox || mixed.second.next != null) { return 0; }
+	if (typeof(dynamic) != "model.Box<bool>" || !mixed.second.read()) { return 0; }
+	return mixed.first.read() + read.read() + matrix[0].other();
+}
+]=])
+expect_command(0 "" "^$" "${XC}" type_templates.x)
+expect_command(42 "" "^$" "${X}" run type_templates.xmod)
+
+file(WRITE "${work}/private_type_template.x" [=[
+import "./dependencies/type_templates.x" as dep;
+func main() { var x = new dep.model.Hidden<int32>(); }
+]=])
+expect_command(1 "" "type template 'dep.model.Hidden' is private" "${XC}" private_type_template.x)
+
+file(WRITE "${work}/different_template_types.x" [=[
+template Box<T> {}
+func main() { var a = Box<int32>(); a = Box<bool>(); }
+]=])
+expect_command(1 "" "expected Box<int32>, got Box<bool>" "${XC}" different_template_types.x)
+
+file(WRITE "${work}/cyclic_generic_interface.x" [=[
+template<T> interface Cycle : Cycle<T> {}
+using Bad = Cycle<int32>;
+func main() {}
+]=])
+expect_command(1 "" "cyclic interface inheritance" "${XC}" cyclic_generic_interface.x)

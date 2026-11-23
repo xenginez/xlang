@@ -736,11 +736,16 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &object : hir.classes)
 	{
 		auto type = std::make_shared<mir_type>(object->type->fullname, type_kind_t::class_);
+		type->display_name = object->type->name;
 		type->is_abstract = object->is_abstract;
 		result->add_type(std::move(type));
 	}
 	for (const auto &contract : hir.interfaces)
-		result->add_type(std::make_shared<mir_type>(contract->type->fullname, type_kind_t::interface_));
+	{
+		auto type = std::make_shared<mir_type>(contract->type->fullname, type_kind_t::interface_);
+		type->display_name = contract->type->name;
+		result->add_type(std::move(type));
+	}
 	for (const auto &[name, type] : hir.types)
 		if (type->kind == type_kind_t::array_ || type->kind == type_kind_t::tuple_ || type->kind == type_kind_t::function_)
 			result->add_type(std::make_shared<mir_type>(name, type->kind));

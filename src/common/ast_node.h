@@ -333,6 +333,7 @@ namespace x
 		std::string name;
 		std::vector<std::shared_ptr<x::type_node>> types;
 		std::shared_ptr<x::function_declaration> function;
+		std::shared_ptr<x::declaration> nominal;
 		std::shared_ptr<x::type_node> base_class;
 		std::vector<std::shared_ptr<x::type_node>> interfaces;
 		std::vector<std::shared_ptr<x::ast_node>> members;

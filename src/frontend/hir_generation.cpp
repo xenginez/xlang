@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <deque>
 #include <format>
 #include <limits>
 #include <map>
@@ -33,7 +34,8 @@ namespace
 	public:
 		explicit hir_lowering(std::span<const source_module> sources)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()), _globals(sources.size()),
+			  _functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()),
+			  _type_templates(sources.size()), _globals(sources.size()),
 			  _global_definitions(sources.size()), _io_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
@@ -51,10 +53,8 @@ namespace
 				for (const auto &node : sources[_source_index].program->nodes)
 					declare(*node, "");
 			}
-			for (auto &definition : _interface_definitions)
-				declare_interface_members(definition);
-			for (auto &definition : _class_definitions)
-				declare_members(definition);
+			complete_type_layouts();
+			_layouts_ready = true;
 			_source_index = 0;
 			_module->entry = select_entry();
 			if (!_module->globals.empty())
@@ -103,6 +103,15 @@ namespace
 			mutable std::map<std::vector<const hir_type *>, hir_function *> instances;
 		};
 
+		struct type_template
+		{
+			std::shared_ptr<declaration> source;
+			std::size_t source_index;
+			std::string scope;
+			std::vector<std::string> parameters;
+			mutable std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> instances;
+		};
+
 		class type_environment
 		{
 		public:
@@ -132,6 +141,7 @@ namespace
 			hir_class_decl *declaration;
 			std::size_t source_index;
 			std::string scope;
+			type_bindings types;
 			std::shared_ptr<function_declaration> default_constructor;
 			std::size_t depth = 0;
 			bool visiting = false;
@@ -144,6 +154,7 @@ namespace
 			hir_interface_decl *declaration;
 			std::size_t source_index;
 			std::string scope;
+			type_bindings types;
 			std::size_t depth = 0;
 			bool visiting = false;
 			bool complete = false;
@@ -201,8 +212,32 @@ namespace
 			return {};
 		}
 
+		static const template_type *template_application(const type_node &node, std::string &name)
+		{
+			if (const auto *applied = dynamic_cast<const template_type *>(&node))
+			{
+				name = type_name(*applied->identifier);
+				return applied;
+			}
+			if (const auto *scope = dynamic_cast<const scope_type *>(&node))
+				if (const auto *applied = dynamic_cast<const template_type *>(scope->right_type.get()))
+				{
+					const auto prefix = type_name(*scope->left_type);
+					const auto member = type_name(*applied->identifier);
+					if (!prefix.empty() && !member.empty())
+					{
+						name = prefix + "." + member;
+						return applied;
+					}
+				}
+			return nullptr;
+		}
+
 		std::shared_ptr<hir_type> type(const type_node &node, bool allow_void)
 		{
+			std::string template_name;
+			if (const auto *applied = template_application(node, template_name))
+				return specialize_type(node, template_name, applied->type_arguments);
 			if (const auto *function = dynamic_cast<const function_type *>(&node))
 			{
 				std::vector<std::shared_ptr<hir_type>> parameters;
@@ -424,9 +459,12 @@ namespace
 					declare_types(*member, scope + ns->name + ".");
 				return;
 			}
-			if (const auto *generic = dynamic_cast<const template_declaration *>(&node); generic && generic->function)
+			if (const auto *generic = dynamic_cast<const template_declaration *>(&node))
 			{
-				register_function_template(*generic, scope);
+				if (generic->function)
+					register_function_template(*generic, scope);
+				else
+					register_type_template(*generic, scope);
 				return;
 			}
 			if (const auto *alias = dynamic_cast<const using_node *>(&node))
@@ -440,41 +478,15 @@ namespace
 			if (const auto *contract = dynamic_cast<const interface_declaration *>(&node))
 			{
 				const auto name = scope + contract->name;
-				if (!contract->attributes.empty())
-					fail(node, "interface attributes are not supported");
-				auto declaration = std::make_shared<hir_interface_decl>(contract->name);
-				declaration->set_fullname(name);
-				declaration->set_location(node.line(), node.column());
-				declaration->access = contract->access_modifier;
-				declaration->type = std::make_shared<hir_type>(name, type_kind_t::interface_);
-				declaration->type->fullname = std::format("{}:{}", _source_index, name);
-				register_type(node, contract->name, name, {declaration->access, declaration->type});
-				_interface_types.emplace(declaration->type.get(), declaration.get());
-				_interface_indices.emplace(declaration.get(), _interface_definitions.size());
-				_interface_definitions.push_back({contract, declaration.get(), _source_index, scope});
-				_module->add_type(declaration->type);
-				_module->interfaces.push_back(std::move(declaration));
+				auto type = declare_interface_type(*contract, scope, name, std::format("{}:{}", _source_index, name));
+				register_type(node, contract->name, name, {contract->access_modifier, std::move(type)});
 				return;
 			}
 			if (const auto *object = dynamic_cast<const class_declaration *>(&node))
 			{
 				const auto name = scope + object->name;
-				if (!object->attributes.empty())
-					fail(node, "class attributes are not supported");
-				auto declaration = std::make_shared<hir_class_decl>(object->name);
-				declaration->set_fullname(name);
-				declaration->set_location(node.line(), node.column());
-				declaration->access = object->access_modifier;
-				declaration->is_final = object->is_final;
-				declaration->is_abstract = object->is_abstract;
-				declaration->type = std::make_shared<hir_type>(name, type_kind_t::class_);
-				declaration->type->fullname = std::format("{}:{}", _source_index, name);
-				register_type(node, object->name, name, {declaration->access, declaration->type});
-				_class_types.emplace(declaration->type.get(), declaration.get());
-				_class_indices.emplace(declaration.get(), _class_definitions.size());
-				_class_definitions.push_back({object, declaration.get(), _source_index, scope, {}});
-				_module->add_type(declaration->type);
-				_module->classes.push_back(std::move(declaration));
+				auto type = declare_class_type(*object, scope, name, std::format("{}:{}", _source_index, name));
+				register_type(node, object->name, name, {object->access_modifier, std::move(type)});
 				return;
 			}
 			const auto *source = dynamic_cast<const enum_declaration *>(&node);
@@ -509,6 +521,48 @@ namespace
 			_module->enums.push_back(std::move(enumeration));
 		}
 
+		std::shared_ptr<hir_type> declare_interface_type(const interface_declaration &source, const std::string &scope,
+			const std::string &name, const std::string &identity)
+		{
+			if (!source.attributes.empty())
+				fail(source, "interface attributes are not supported");
+			auto declaration = std::make_shared<hir_interface_decl>(source.name);
+			declaration->set_fullname(name);
+			declaration->set_location(source.line(), source.column());
+			declaration->access = source.access_modifier;
+			auto type = std::make_shared<hir_type>(name, type_kind_t::interface_);
+			type->fullname = identity;
+			declaration->type = type;
+			_interface_types.emplace(type.get(), declaration.get());
+			_interface_indices.emplace(declaration.get(), _interface_definitions.size());
+			_interface_definitions.push_back({&source, declaration.get(), _source_index, scope, _type_bindings});
+			_module->add_type(type);
+			_module->interfaces.push_back(std::move(declaration));
+			return type;
+		}
+
+		std::shared_ptr<hir_type> declare_class_type(const class_declaration &source, const std::string &scope,
+			const std::string &name, const std::string &identity)
+		{
+			if (!source.attributes.empty())
+				fail(source, "class attributes are not supported");
+			auto declaration = std::make_shared<hir_class_decl>(source.name);
+			declaration->set_fullname(name);
+			declaration->set_location(source.line(), source.column());
+			declaration->access = source.access_modifier;
+			declaration->is_final = source.is_final;
+			declaration->is_abstract = source.is_abstract;
+			auto type = std::make_shared<hir_type>(name, type_kind_t::class_);
+			type->fullname = identity;
+			declaration->type = type;
+			_class_types.emplace(type.get(), declaration.get());
+			_class_indices.emplace(declaration.get(), _class_definitions.size());
+			_class_definitions.push_back({&source, declaration.get(), _source_index, scope, _type_bindings, {}});
+			_module->add_type(type);
+			_module->classes.push_back(std::move(declaration));
+			return type;
+		}
+
 		void register_type(const ast_node &source, const std::string &name, const std::string &fullname,
 			named_type declared)
 		{
@@ -516,12 +570,10 @@ namespace
 				fail(source, std::format("duplicate type '{}'", fullname));
 		}
 
-		void register_function_template(const template_declaration &source, const std::string &scope)
+		std::vector<std::string> template_parameters(const template_declaration &source)
 		{
 			if (!source.attributes.empty())
 				fail(source, "template attributes are not supported");
-			if (!source.function->body)
-				fail(source, "a function template requires a body");
 			std::vector<std::string> parameters;
 			std::set<std::string> names;
 			for (const auto &parameter : source.types)
@@ -533,9 +585,82 @@ namespace
 					fail(*parameter, std::format("duplicate template parameter '{}'", name->name));
 				parameters.push_back(name->name);
 			}
+			return parameters;
+		}
+
+		void register_function_template(const template_declaration &source, const std::string &scope)
+		{
+			if (!source.function->body)
+				fail(source, "a function template requires a body");
 			if (!_function_templates[_source_index].emplace(scope + source.name,
-				function_template{&source, _source_index, scope, std::move(parameters), {}}).second)
+				function_template{&source, _source_index, scope, template_parameters(source), {}}).second)
 				fail(source, std::format("duplicate function template '{}'", scope + source.name));
+		}
+
+		void register_type_template(const template_declaration &source, const std::string &scope)
+		{
+			auto target = source.nominal;
+			if (!target)
+			{
+				auto object = std::make_shared<class_declaration>(source.line(), source.column());
+				object->name = source.name;
+				object->access_modifier = source.access_modifier;
+				object->members = source.members;
+				object->base_class = source.base_class;
+				object->interfaces = source.interfaces;
+				target = std::move(object);
+			}
+			if (!_type_templates[_source_index].emplace(scope + source.name,
+				type_template{std::move(target), _source_index, scope, template_parameters(source), {}}).second)
+				fail(source, std::format("duplicate type template '{}'", scope + source.name));
+		}
+
+		std::shared_ptr<hir_type> specialize_type(const ast_node &site, const std::string &name,
+			std::span<const std::shared_ptr<type_node>> arguments)
+		{
+			const auto [generic, imported] = find_name(name, _type_templates);
+			if (!generic)
+				fail(site, std::format("unknown type template '{}'", name));
+			if (imported && generic->source->access_modifier != access_modifier_t::public_)
+				fail(site, std::format("type template '{}' is private to its source module", name));
+			if (arguments.size() != generic->parameters.size())
+				fail(site, std::format("type template '{}' expects {} type argument(s)", name, generic->parameters.size()));
+
+			std::vector<const hir_type *> key;
+			type_bindings bindings;
+			const auto *object = dynamic_cast<const class_declaration *>(generic->source.get());
+			const auto *contract = dynamic_cast<const interface_declaration *>(generic->source.get());
+			auto display = generic->scope + (object ? object->name : contract->name) + "<";
+			for (std::size_t i = 0; i < arguments.size(); ++i)
+			{
+				auto argument = type(*arguments[i], false);
+				if (display.size() < 512)
+				{
+					if (i)
+						display += ", ";
+					display += argument->name;
+				}
+				key.push_back(argument.get());
+				bindings.emplace(generic->parameters[i], std::move(argument));
+			}
+			if (const auto existing = generic->instances.find(key); existing != generic->instances.end())
+				return existing->second;
+			if (_specialization_count >= 4096)
+				fail(site, "template specialization limit exceeded");
+			if (display.size() >= 512)
+				display += "...";
+			display += ">";
+			const auto identity = std::format("<type specialization {}>", ++_specialization_count);
+			std::shared_ptr<hir_type> result;
+			{
+				const type_environment context(*this, generic->source_index, generic->scope, std::move(bindings));
+				result = object ? declare_class_type(*object, generic->scope, display, identity)
+					: declare_interface_type(*contract, generic->scope, display, identity);
+				generic->instances.emplace(std::move(key), result);
+			}
+			if (_layouts_ready && !_building_layouts)
+				complete_type_layouts();
+			return result;
 		}
 
 		void declare(const ast_node &node, const std::string &scope)
@@ -559,7 +684,7 @@ namespace
 			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration ||
 				node.ast_type() == astnode_t::interface_declaration || node.ast_type() == astnode_t::using_node)
 				return;
-			if (const auto *generic = dynamic_cast<const template_declaration *>(&node); generic && generic->function)
+			if (node.ast_type() == astnode_t::template_declaration)
 				return;
 			if (const auto *global = dynamic_cast<const variable_declaration *>(&node))
 			{
@@ -810,12 +935,32 @@ namespace
 				*inherited = signature;
 		}
 
+		void complete_type_layouts()
+		{
+			_building_layouts = true;
+			try
+			{
+				while (_next_interface < _interface_definitions.size() || _next_class < _class_definitions.size())
+				{
+					while (_next_interface < _interface_definitions.size())
+						declare_interface_members(_interface_definitions[_next_interface++]);
+					if (_next_class < _class_definitions.size())
+						declare_members(_class_definitions[_next_class++]);
+				}
+			}
+			catch (const diagnostic_error &error)
+			{
+				// A failed layout cannot be reused by speculative overload resolution.
+				throw std::runtime_error(error.what());
+			}
+			_building_layouts = false;
+		}
+
 		void declare_interface_members(interface_definition &definition, std::size_t visiting_depth = 1)
 		{
 			if (definition.complete)
 				return;
-			_source_index = definition.source_index;
-			_namespace = definition.scope;
+			const type_environment context(*this, definition.source_index, definition.scope, definition.types);
 			const auto &source = *definition.source;
 			auto &contract = *definition.declaration;
 			if (definition.visiting)
@@ -835,8 +980,6 @@ namespace
 				const auto *base_contract = _interface_types.at(base.get());
 				auto &base_definition = _interface_definitions[_interface_indices.at(base_contract)];
 				declare_interface_members(base_definition, visiting_depth + 1);
-				_source_index = definition.source_index;
-				_namespace = definition.scope;
 				definition.depth = std::max(definition.depth, base_definition.depth + 1);
 				if (definition.depth > max_inheritance_depth)
 					fail(*input, "interface inheritance depth exceeded");
@@ -865,8 +1008,7 @@ namespace
 		{
 			if (definition.complete)
 				return;
-			_source_index = definition.source_index;
-			_namespace = definition.scope;
+			const type_environment context(*this, definition.source_index, definition.scope, definition.types);
 			const auto &source = *definition.source;
 			auto &owner = *definition.declaration;
 			if (definition.visiting)
@@ -888,8 +1030,6 @@ namespace
 						fail(*source.base_class, "cannot inherit a final class");
 					auto &base_definition = _class_definitions[_class_indices.at(base)];
 					declare_members(base_definition, visiting_depth + 1);
-					_source_index = definition.source_index;
-					_namespace = definition.scope;
 					definition.depth = base_definition.depth + 1;
 					if (definition.depth > max_inheritance_depth)
 						fail(source, "class inheritance depth exceeded");
@@ -910,7 +1050,10 @@ namespace
 				declared_interfaces.push_back(std::move(contract_type));
 			}
 			for (const auto &contract : declared_interfaces)
+			{
+				declare_interface_members(_interface_definitions[_interface_indices.at(_interface_types.at(contract.get()))]);
 				include_interface(owner.interfaces, contract);
+			}
 			owner.type->interfaces = owner.interfaces;
 
 			for (const auto &input : source.members)
@@ -2074,9 +2217,20 @@ namespace
 			auto node = at<hir_call_expr>(input);
 			if (!input.type_arguments.empty())
 			{
-				auto *target = specialize_function(input, name);
-				set_call_target(*node, resolve_overload(input, name, {target}, input.arguments));
-				return node;
+				if (find_name(name, _function_templates).first)
+				{
+					auto *target = specialize_function(input, name);
+					set_call_target(*node, resolve_overload(input, name, {target}, input.arguments));
+					return node;
+				}
+				if (find_name(name, _type_templates).first)
+				{
+					const auto target = specialize_type(input, name, input.type_arguments);
+					if (target->kind == type_kind_t::interface_)
+						fail(input, "cannot instantiate an interface");
+					return construct(input, *_class_types.at(target.get()), input.arguments);
+				}
+				fail(input, std::format("unknown template '{}'", name));
 			}
 			const auto *member = dynamic_cast<const member_expression *>(input.callee.get());
 			if (!name.empty())
@@ -2543,14 +2697,19 @@ namespace
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, named_type>> _named_types;
 		std::vector<std::map<std::string, function_template>> _function_templates;
+		std::vector<std::map<std::string, type_template>> _type_templates;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _tuple_types;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _function_types;
 		std::map<std::pair<const hir_function *, const closure_expression *>, std::shared_ptr<hir_expression>> _closures;
 		std::map<const hir_type *, std::size_t> _aggregate_depths;
 		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
 		std::vector<std::vector<global_definition>> _global_definitions;
-		std::vector<class_definition> _class_definitions;
-		std::vector<interface_definition> _interface_definitions;
+		std::deque<class_definition> _class_definitions;
+		std::deque<interface_definition> _interface_definitions;
+		std::size_t _next_class = 0;
+		std::size_t _next_interface = 0;
+		bool _building_layouts = false;
+		bool _layouts_ready = false;
 		std::map<const hir_type *, hir_enum_decl *> _enum_types;
 		std::map<const hir_type *, hir_class_decl *> _class_types;
 		std::map<const hir_type *, hir_interface_decl *> _interface_types;

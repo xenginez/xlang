@@ -1093,6 +1093,11 @@ void x::copy_visitor::visit(template_declaration &node)
 		node.function->accept(*this);
 		_node->function = std::dynamic_pointer_cast<x::function_declaration>(pop());
 	}
+	if (node.nominal)
+	{
+		node.nominal->accept(*this);
+		_node->nominal = std::dynamic_pointer_cast<x::declaration>(pop());
+	}
 	for (auto &type : node.types)
 	{
 		if (type)

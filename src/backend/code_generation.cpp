@@ -87,7 +87,7 @@ namespace
 				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
 			else if (type.kind == type_kind_t::interface_)
 			{
-				types::interface_type contract{string_index(type.name), {}};
+				types::interface_type contract{string_index(type.display_name), {}};
 				for (const auto *method : type.interface_methods)
 					contract.function_indices.push_back(_functions.at(method));
 				item = {types::type_t::interface_, std::move(contract)};
@@ -95,7 +95,7 @@ namespace
 			else if (type.kind == type_kind_t::class_)
 			{
 				const auto base = type.base_class ? type_index(*type.base_class) : no_module_index;
-				types::class_type object{no_module_index, string_index(type.name), base, {}, {}, {}};
+				types::class_type object{no_module_index, string_index(type.display_name), base, {}, {}, {}};
 				if (!type.virtual_methods.empty() || !type.interface_bindings.empty())
 				{
 					module::vtable_section::entry table{index, {}};

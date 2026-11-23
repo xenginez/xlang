@@ -84,7 +84,9 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `template<T> func identity(value: T) -> T { return value; }` 声明泛型函数。用 `identity<int32>(42)` 显式提供类型实参，其中 `<` 紧跟函数名。编译器为每组使用到的具体类型生成并复用一份实现。`public template<T> func` 可通过导入调用。
 
-下文记录完整语言设计。泛型、独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
+`template<T> class Box { public var value: T; }` 和 `template<T> interface Reader { func read() -> T; }` 声明泛型类和接口。类也可用 `template Box<T> { ... }` 写法。使用 `Box<int32>` 指定类型，构造可写成 `new Box<int32>()` 或 `Box<int32>()`。不同类型实参生成不同的类型，泛型类可继承或实现带具体类型实参的基类和接口。
+
+下文记录完整语言设计。独立编译与运行时链接、GC、协程、FFI 和 LLVM 执行模式仍待实现。
 
 1. 概述
 xlang 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态类型的灵活性。它设计为堆栈式虚拟机，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。xlang 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。

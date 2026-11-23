@@ -640,8 +640,13 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 		declaration->attributes = attributes;
 		declaration->access_modifier = access_modifier;
 		if (auto function_template = std::dynamic_pointer_cast<x::template_declaration>(declaration);
-			function_template && function_template->function)
-			function_template->function->access_modifier = access_modifier;
+			function_template)
+		{
+			if (function_template->function)
+				function_template->function->access_modifier = access_modifier;
+			if (function_template->nominal)
+				function_template->nominal->access_modifier = access_modifier;
+		}
 	}
 
 	return declaration;
@@ -989,8 +994,8 @@ std::shared_ptr<x::declaration> x::parser::parse_template_declaration()
 
 	auto template_node = std::make_shared<x::template_declaration>(prev().line(), prev().column());
 
-	const bool function_template = check(x::operator_t::less_);
-	if (!function_template)
+	const bool parameters_first = check(x::operator_t::less_);
+	if (!parameters_first)
 	{
 		if (!match(x::token_t::identifier))
 		{
@@ -1023,13 +1028,29 @@ std::shared_ptr<x::declaration> x::parser::parse_template_declaration()
 		return template_node;
 	}
 
-	if (function_template)
+	if (parameters_first)
 	{
-		template_node->function = std::dynamic_pointer_cast<x::function_declaration>(parse_function_declaration());
-		if (!template_node->function)
-			error("expected function after template parameter list");
+		auto target = parse_declaration();
+		if (target && target->ast_type() == astnode_t::function_declaration)
+		{
+			auto function = std::static_pointer_cast<x::function_declaration>(target);
+			if (function->is_constructor)
+				error("a template cannot declare a standalone constructor");
+			template_node->name = function->name;
+			template_node->function = std::move(function);
+		}
+		else if (auto object = std::dynamic_pointer_cast<x::class_declaration>(target))
+		{
+			template_node->name = object->name;
+			template_node->nominal = std::move(object);
+		}
+		else if (auto contract = std::dynamic_pointer_cast<x::interface_declaration>(target))
+		{
+			template_node->name = contract->name;
+			template_node->nominal = std::move(contract);
+		}
 		else
-			template_node->name = template_node->function->name;
+			error("expected function, class or interface after template parameter list");
 		return template_node;
 	}
 
