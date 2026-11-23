@@ -1,12 +1,14 @@
 #include "code_generation.h"
 
 #include <stdexcept>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "common/bytecode.h"
 #include "common/mir_node.h"
 #include "common/module.h"
+#include "common/numeric.h"
 
 namespace
 {
@@ -188,7 +190,7 @@ namespace
 
 			void write(opcode op)
 			{
-				static_assert(static_cast<unsigned>(opcode::call_indirect_) < 256);
+				static_assert(static_cast<unsigned>(opcode::convert_integer_) < 256);
 				module::write_u8(_code, static_cast<std::uint8_t>(op));
 			}
 
@@ -233,16 +235,23 @@ namespace
 				case instruction::operand_const:
 				{
 					const auto &constant = static_cast<const mir_const_operand &>(operand).value;
+					const auto type = operand.type();
 					if (std::holds_alternative<std::monostate>(constant))
 						write(opcode::ldc_null_);
 					else if (const auto *boolean = std::get_if<bool>(&constant))
 						write(*boolean ? opcode::ldc_true_ : opcode::ldc_false_);
+					else if (type->is_integer() && type->base_type != basetype_t::int32_)
+					{
+						const auto *number = std::get_if<std::uint64_t>(&constant);
+						write(opcode::ldc_wide_integer_, static_cast<std::uint32_t>(type->base_type));
+						module::write_u64(_code, number ? *number : static_cast<std::uint64_t>(std::get<std::int64_t>(constant)));
+					}
 					else if (const auto *integer = std::get_if<std::int64_t>(&constant))
 					{
 						write(opcode::ldc_i32_);
 						module::write_i32(_code, static_cast<std::int32_t>(*integer));
-						if (operand.type()->kind == type_kind_t::enum_)
-							write(opcode::cast_, _owner.type_index(*operand.type()));
+						if (type->kind == type_kind_t::enum_)
+							write(opcode::cast_, _owner.type_index(*type));
 					}
 					else
 						write(opcode::ldc_str_, _owner.string_index(std::get<std::string>(constant)));
@@ -322,8 +331,31 @@ namespace
 				case instruction::inst_arrlen: return opcode::arrlen_;
 				case instruction::inst_ldelem: return opcode::ldelem_;
 				case instruction::inst_stelem: return opcode::stelem_;
-				case instruction::inst_conv: return opcode::conv_i32_;
 				default: throw std::logic_error("unsupported MIR operation in bytecode generation");
+				}
+			}
+
+			static std::optional<integer_operation> wide_integer_operation(instruction op)
+			{
+				switch (op)
+				{
+				case instruction::inst_add: return integer_operation::add;
+				case instruction::inst_sub: return integer_operation::subtract;
+				case instruction::inst_mul: return integer_operation::multiply;
+				case instruction::inst_div: return integer_operation::divide;
+				case instruction::inst_mod: return integer_operation::remainder;
+				case instruction::inst_and: return integer_operation::and_bits;
+				case instruction::inst_or: return integer_operation::or_bits;
+				case instruction::inst_xor: return integer_operation::xor_bits;
+				case instruction::inst_shl: return integer_operation::shift_left;
+				case instruction::inst_shr: return integer_operation::shift_right;
+				case instruction::inst_lt: return integer_operation::less;
+				case instruction::inst_le: return integer_operation::less_equal;
+				case instruction::inst_gt: return integer_operation::greater;
+				case instruction::inst_ge: return integer_operation::greater_equal;
+				case instruction::inst_neg: return integer_operation::negate;
+				case instruction::inst_not: return integer_operation::complement;
+				default: return {};
 				}
 			}
 
@@ -440,10 +472,22 @@ namespace
 						load(*arg);
 					write(opcode::call_indirect_, _owner.type_index(*args[0]->type()));
 					break;
+				case instruction::inst_conv:
+					load(*args[0]);
+					if (args[0]->type()->kind == type_kind_t::enum_)
+						write(opcode::conv_i32_);
+					else
+						write(opcode::convert_integer_, static_cast<std::uint32_t>(inst.result_type->base_type));
+					break;
 				default:
 					for (const auto &arg : args)
 						load(*arg);
-					write(stack_opcode(inst));
+					if (const auto op = wide_integer_operation(inst.opcode());
+						op && args[0]->type()->is_integer() && args[0]->type()->base_type != basetype_t::int32_)
+						write(args.size() == 1 ? opcode::wide_integer_unary_ : opcode::wide_integer_binary_,
+							static_cast<std::uint32_t>(*op));
+					else
+						write(stack_opcode(inst));
 					break;
 				}
 				if (inst.result)

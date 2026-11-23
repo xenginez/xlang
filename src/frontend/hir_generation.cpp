@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <format>
 #include <limits>
 #include <map>
@@ -11,6 +12,7 @@
 
 #include "ast_node.h"
 #include "common/bytecode.h"
+#include "common/numeric.h"
 #include "hir_node.h"
 #include "source_module.h"
 
@@ -186,9 +188,10 @@ namespace
 			}
 			if (const auto *base = dynamic_cast<const base_type *>(&node))
 			{
+				if (const auto *integer = integer_format_of(base->type_kind))
+					return _module->find_type(integer->name);
 				switch (base->type_kind)
 				{
-				case basetype_t::int32_: return _module->type_int32;
 				case basetype_t::bool_: return _module->type_bool;
 				case basetype_t::string_: return _module->type_string;
 				case basetype_t::void_:
@@ -1534,9 +1537,9 @@ namespace
 			auto node = at<hir_switch_stmt>(input);
 			node->condition = expression(*input.expression);
 			const auto &type = node->condition->result_type;
-			if (type != _module->type_int32 && type != _module->type_bool &&
+			if (!type->is_integer() && type != _module->type_bool &&
 				type != _module->type_string && type->kind != type_kind_t::enum_)
-				fail(*input.expression, "switch requires int32, bool, string or an enum");
+				fail(*input.expression, "switch requires an integer, bool, string or an enum");
 
 			std::set<decltype(hir_literal_expr::value)> labels;
 			++_switch_depth;
@@ -1555,7 +1558,7 @@ namespace
 				auto item = at<hir_case_stmt>(*branch);
 				for (const auto &label : branch->values)
 				{
-					auto value = expression(*label);
+					auto value = expression(*label, type);
 					require_type(*label, value->result_type, type);
 					const auto *literal = dynamic_cast<const hir_literal_expr *>(value.get());
 					if (!literal)
@@ -1573,14 +1576,38 @@ namespace
 			return node;
 		}
 
-		std::shared_ptr<hir_literal_expr> integer(const ast_node &node, std::int64_t value)
+		static std::optional<std::uint64_t> integer_magnitude(const ast_node &node)
 		{
-			if (value < std::numeric_limits<std::int32_t>::min()
-				|| value > std::numeric_limits<std::int32_t>::max())
-				fail(node, "integer literal is out of range for int32");
+			if (const auto *literal = dynamic_cast<const integer_literal *>(&node))
+				return static_cast<std::uint64_t>(literal->value);
+			if (const auto *literal = dynamic_cast<const unsigned_literal *>(&node))
+				return literal->value;
+			return {};
+		}
+
+		static bool is_integer_literal(const ast_node &node)
+		{
+			if (integer_magnitude(node))
+				return true;
+			const auto *unary = dynamic_cast<const unary_expression *>(&node);
+			return unary && (unary->op == operator_t::add_ || unary->op == operator_t::sub_) &&
+				integer_magnitude(*unary->operand).has_value();
+		}
+
+		std::shared_ptr<hir_literal_expr> integer(const ast_node &node, std::uint64_t magnitude, bool negative,
+			const std::shared_ptr<hir_type> &expected)
+		{
+			auto type = expected && expected->is_integer() ? expected : _module->type_int32;
+			const auto &format = *integer_format_of(type->base_type);
+			if (magnitude > format.max_magnitude(negative) || (negative && !format.is_signed))
+				fail(node, std::format("integer literal is out of range for {}", format.name));
 			auto result = at<hir_literal_expr>(node);
-			result->value = value;
-			result->result_type = _module->type_int32;
+			if (format.is_signed)
+				result->value = std::bit_cast<std::int64_t>(negative ? std::uint64_t{0} - magnitude : magnitude);
+			else
+				result->value = magnitude;
+			result->literal_type = format.type;
+			result->result_type = std::move(type);
 			return result;
 		}
 
@@ -1594,6 +1621,7 @@ namespace
 		{
 			hir_function *function;
 			std::vector<std::shared_ptr<hir_expression>> arguments;
+			std::size_t contextual_literals = 0;
 		};
 
 		static bool more_specific(const hir_function &left, const hir_function &right)
@@ -1662,7 +1690,8 @@ namespace
 				{
 					const auto &expected = function->parameters[i]->type;
 					auto argument = inferred[i];
-					if (!argument)
+					const bool contextual_integer = expected->is_integer() && is_integer_literal(*arguments[i]);
+					if (!argument || (contextual_integer && !assignable(argument->result_type, expected)))
 					{
 						auto [entry, inserted] = contextual[i].try_emplace(expected.get());
 						if (inserted)
@@ -1671,6 +1700,8 @@ namespace
 							catch (const diagnostic_error &) {}
 						}
 						argument = entry->second;
+						if (contextual_integer)
+							++possible.contextual_literals;
 					}
 					if (!argument || !assignable(argument->result_type, expected))
 						break;
@@ -1688,7 +1719,10 @@ namespace
 			for (auto &match : matches)
 			{
 				if (std::all_of(matches.begin(), matches.end(), [&](const auto &other)
-					{ return &match == &other || more_specific(*match.function, *other.function); }))
+					{
+						return &match == &other || match.contextual_literals < other.contextual_literals ||
+							(match.contextual_literals == other.contextual_literals && more_specific(*match.function, *other.function));
+					}))
 					return std::move(match);
 			}
 			fail(source, std::format("ambiguous overload for '{}'", name));
@@ -1733,6 +1767,8 @@ namespace
 				return {};
 			for (std::size_t i = 1; i < arguments.size(); ++i)
 			{
+				if (inferred[i])
+					continue;
 				try { inferred[i] = expression(*arguments[i]); }
 				catch (const diagnostic_error &) {}
 			}
@@ -2031,8 +2067,8 @@ namespace
 		{
 			switch (source.ast_type())
 			{
-			case astnode_t::integer_literal:
-				return integer(source, static_cast<const integer_literal &>(source).value);
+			case astnode_t::integer_literal: case astnode_t::unsigned_literal:
+				return integer(source, *integer_magnitude(source), false, expected);
 			case astnode_t::true_expression:
 			case astnode_t::false_expression:
 			{
@@ -2127,11 +2163,12 @@ namespace
 				const auto from = node->operand->result_type;
 				const auto to = node->target_type;
 				const bool reference_types = object_reference(from) && object_reference(to);
+				const bool integer_types = from->is_integer() && to->is_integer();
 				if (input.mode != cast_mode::checked_ && !reference_types)
 					fail(input, "'is' and 'as' require class or interface types");
-				if (!reference_types && !((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
+				if (!reference_types && !integer_types && !((from == _module->type_int32 && to->kind == type_kind_t::enum_) ||
 					(from->kind == type_kind_t::enum_ && to == _module->type_int32)))
-					fail(input, "casts require object references or a conversion between int32 and an enum");
+					fail(input, "casts require integer types, object references or a conversion between int32 and an enum");
 				node->result_type = input.mode == cast_mode::test_ ? _module->type_bool : to;
 				return node;
 			}
@@ -2166,9 +2203,9 @@ namespace
 				return node;
 			}
 			case astnode_t::binary_expression:
-				return lower_binary(static_cast<const binary_expression &>(source));
+				return lower_binary(static_cast<const binary_expression &>(source), expected);
 			case astnode_t::unary_expression:
-				return lower_unary(static_cast<const unary_expression &>(source));
+				return lower_unary(static_cast<const unary_expression &>(source), expected);
 			case astnode_t::assignment_expression:
 			{
 				const auto &input = static_cast<const assignment_expression &>(source);
@@ -2191,7 +2228,8 @@ namespace
 				case operator_t::divassign_: case operator_t::modassign_:
 				case operator_t::andassign_: case operator_t::orassign_: case operator_t::xorassign_:
 				case operator_t::sleftassign_: case operator_t::srightassign_:
-					require_type(source, node->result_type, _module->type_int32);
+					if (!node->result_type->is_integer())
+						require_type(source, node->result_type, _module->type_int32);
 					break;
 				default:
 					fail(source, "unsupported assignment operator");
@@ -2221,12 +2259,13 @@ namespace
 			}
 		}
 
-		std::shared_ptr<hir_expression> lower_unary(const unary_expression &input)
+		std::shared_ptr<hir_expression> lower_unary(const unary_expression &input, const std::shared_ptr<hir_type> &expected)
 		{
-			if (input.op == operator_t::sub_ && input.operand->ast_type() == astnode_t::integer_literal)
-				return integer(input, -static_cast<const integer_literal &>(*input.operand).value);
+			if (input.op == operator_t::sub_ || input.op == operator_t::add_)
+				if (const auto magnitude = integer_magnitude(*input.operand))
+					return integer(input, *magnitude, input.op == operator_t::sub_, expected);
 			auto node = at<hir_unary_expr>(input);
-			node->operand = expression(*input.operand);
+			node->operand = expression(*input.operand, expected);
 			const std::array arguments{std::static_pointer_cast<x::expression>(input.operand)};
 			std::array inferred{node->operand};
 			if (auto custom = lower_custom_operator(input, input.op, arguments, inferred))
@@ -2241,7 +2280,11 @@ namespace
 					fail(input, "increment or decrement requires a mutable variable, field or array element");
 				[[fallthrough]];
 			case operator_t::add_: case operator_t::sub_: case operator_t::bitnot_:
-				node->result_type = _module->type_int32;
+				node->result_type = node->operand->result_type;
+				if (!node->result_type->is_integer())
+					require_type(input, node->result_type, _module->type_int32);
+				if (input.op == operator_t::sub_ && node->result_type->is_unsigned())
+					fail(input, "unary '-' requires a signed integer");
 				break;
 			default:
 				fail(input, "unsupported unary operator");
@@ -2250,7 +2293,7 @@ namespace
 			return node;
 		}
 
-		std::shared_ptr<hir_expression> lower_binary(const binary_expression &input)
+		std::shared_ptr<hir_expression> lower_binary(const binary_expression &input, const std::shared_ptr<hir_type> &expected)
 		{
 			auto node = at<hir_binary_expr>(input);
 			if (input.left->ast_type() == astnode_t::null_expression)
@@ -2260,13 +2303,22 @@ namespace
 			}
 			else
 			{
-				node->left = expression(*input.left);
+				auto context = expected && expected->is_integer() ? expected : nullptr;
+				if (!context && is_integer_literal(*input.left) && !is_integer_literal(*input.right))
+				{
+					try { node->right = expression(*input.right); }
+					catch (const diagnostic_error &) {}
+					if (node->right && node->right->result_type->is_integer())
+						context = node->right->result_type;
+				}
+				node->left = expression(*input.left, context);
 				const std::array arguments{std::static_pointer_cast<x::expression>(input.left),
 					std::static_pointer_cast<x::expression>(input.right)};
-				std::array<std::shared_ptr<hir_expression>, 2> inferred{node->left, {}};
+				std::array inferred{node->left, node->right};
 				if (auto custom = lower_custom_operator(input, input.op, arguments, inferred))
 					return custom;
-				node->right = inferred[1] ? inferred[1] : expression(*input.right, node->left->result_type);
+				node->right = inferred[1] && !is_integer_literal(*input.right) ? inferred[1]
+					: expression(*input.right, node->left->result_type);
 			}
 			node->op = input.op;
 			auto type = node->left->result_type;
@@ -2286,11 +2338,13 @@ namespace
 			case operator_t::div_: case operator_t::mod_:
 			case operator_t::bitand_: case operator_t::bitor_: case operator_t::bitxor_:
 			case operator_t::sleft_: case operator_t::sright_:
-				require_type(input, type, _module->type_int32);
+				if (!type->is_integer())
+					require_type(input, type, _module->type_int32);
 				node->result_type = type;
 				break;
 			case operator_t::less_: case operator_t::lessequal_: case operator_t::gre_: case operator_t::greequal_:
-				require_type(input, type, _module->type_int32);
+				if (!type->is_integer())
+					require_type(input, type, _module->type_int32);
 				node->result_type = _module->type_bool;
 				break;
 			case operator_t::and_: case operator_t::or_:

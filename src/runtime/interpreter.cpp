@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "common/bytecode.h"
+#include "common/numeric.h"
 
 namespace
 {
@@ -55,7 +56,13 @@ namespace
 		std::int32_t number;
 		bool operator==(const enum_value &) const = default;
 	};
-	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value, object_ref, tuple_ref, closure_ref>;
+	struct wide_integer
+	{
+		basetype_t type;
+		std::uint64_t bits;
+		bool operator==(const wide_integer &) const = default;
+	};
+	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value, object_ref, tuple_ref, closure_ref, wide_integer>;
 
 	struct object_storage
 	{
@@ -187,6 +194,40 @@ namespace
 		throw std::runtime_error(reason);
 	}
 
+	const integer_format &checked_integer_format(std::uint32_t input)
+	{
+		if (const auto *format = integer_format_of(static_cast<basetype_t>(input)))
+			return *format;
+		invalid("invalid integer type in bytecode");
+	}
+
+	struct integer_parts
+	{
+		std::uint64_t magnitude;
+		bool negative;
+	};
+
+	integer_parts split_integer(const integer_format &format, std::uint64_t bits)
+	{
+		const bool negative = format.is_signed && std::bit_cast<std::int64_t>(bits) < 0;
+		return {negative ? std::uint64_t{0} - bits : bits, negative};
+	}
+
+	[[noreturn]] void integer_overflow(const integer_format &format)
+	{
+		throw std::runtime_error(std::string(format.name) + " arithmetic overflow");
+	}
+
+	value checked_integer(const integer_format &format, integer_parts parts)
+	{
+		if (parts.magnitude > format.max_magnitude(parts.negative))
+			integer_overflow(format);
+		const auto bits = parts.negative ? std::uint64_t{0} - parts.magnitude : parts.magnitude;
+		if (format.type == basetype_t::int32_)
+			return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(bits));
+		return wide_integer{format.type, bits};
+	}
+
 	struct function
 	{
 		const std::vector<std::byte> *code;
@@ -207,6 +248,7 @@ namespace
 		opcode op;
 		std::uint32_t operand = 0;
 		std::uint32_t extra = 0;
+		std::uint64_t literal = 0;
 	};
 
 	instruction decode(const std::vector<std::byte> &code, int &offset)
@@ -216,6 +258,13 @@ namespace
 		const auto op = static_cast<opcode>(byte);
 		switch (op)
 		{
+		case opcode::ldc_wide_integer_:
+		{
+			const auto type = read_u32(code, offset);
+			std::uint64_t bits;
+			offset += module::read_u64(code, offset, bits);
+			return {op, type, 0, bits};
+		}
 		case opcode::newclosure_:
 			return {op, read_u32(code, offset), read_u32(code, offset)};
 		case opcode::ldc_i32_: case opcode::ldc_str_:
@@ -227,6 +276,7 @@ namespace
 		case opcode::isinst_: case opcode::trycast_:
 		case opcode::newtuple_: case opcode::ldtuple_:
 		case opcode::call_indirect_:
+		case opcode::wide_integer_binary_: case opcode::wide_integer_unary_: case opcode::convert_integer_:
 		case opcode::enter_catch_: case opcode::enter_cleanup_: case opcode::call_cleanup_: case opcode::exception_matches_:
 			return {op, read_u32(code, offset)};
 		case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
@@ -254,7 +304,9 @@ namespace
 			invalid("invalid scalar type in module");
 
 		const auto &name = mod._string.strings[type->name];
-		if (name == "int32") return basetype_t::int32_;
+		for (const auto &format : integer_formats)
+			if (name == format.name)
+				return format.type;
 		if (name == "bool") return basetype_t::bool_;
 		if (name == "string") return basetype_t::string_;
 		invalid("unsupported scalar type in module");
@@ -380,7 +432,7 @@ namespace
 		while (static_cast<std::size_t>(offset) < code.size())
 		{
 			boundaries[offset] = true;
-			const auto [op, arg, extra] = decode(code, offset);
+			const auto [op, arg, extra, literal] = decode(code, offset);
 			switch (op)
 			{
 			case opcode::ldloc_: case opcode::stloc_:
@@ -410,6 +462,26 @@ namespace
 				break;
 			case opcode::call_indirect_:
 				function_signature(mod, arg);
+				break;
+			case opcode::ldc_wide_integer_:
+			{
+				const auto &format = checked_integer_format(arg);
+				const auto parts = split_integer(format, literal);
+				if (format.type == basetype_t::int32_ || parts.magnitude > format.max_magnitude(parts.negative))
+					invalid("invalid wide integer literal");
+				break;
+			}
+			case opcode::wide_integer_binary_:
+				if (arg >= static_cast<std::uint32_t>(integer_operation::negate))
+					invalid("invalid binary integer operation");
+				break;
+			case opcode::wide_integer_unary_:
+				if (arg < static_cast<std::uint32_t>(integer_operation::negate) ||
+					arg > static_cast<std::uint32_t>(integer_operation::complement))
+					invalid("invalid unary integer operation");
+				break;
+			case opcode::convert_integer_:
+				checked_integer_format(arg);
 				break;
 			case opcode::callnative_:
 				if (arg != static_cast<std::uint32_t>(builtin_function::println))
@@ -482,6 +554,7 @@ namespace
 	value_type type_of(const value &input)
 	{
 		if (std::holds_alternative<std::int32_t>(input)) return {basetype_t::int32_};
+		if (const auto *number = std::get_if<wide_integer>(&input)) return {number->type};
 		if (std::holds_alternative<bool>(input)) return {basetype_t::bool_};
 		if (std::holds_alternative<string_value>(input)) return {basetype_t::string_};
 		if (const auto *array = std::get_if<array_ref>(&input))
@@ -556,7 +629,10 @@ namespace
 		case basetype_t::int32_: return std::int32_t{0};
 		case basetype_t::bool_: return false;
 		case basetype_t::string_: return string_value{};
-		default: invalid("unsupported type for default initialization");
+		default:
+			if (integer_format_of(type.base))
+				return wide_integer{type.base, 0};
+			invalid("unsupported type for default initialization");
 		}
 	}
 
@@ -654,13 +730,14 @@ namespace
 			for (;;)
 			{
 				auto &frame = _frames.back();
-				const auto [op, arg, extra] = decode(*frame.target->code, frame.pc);
+				const auto [op, arg, extra, literal] = decode(*frame.target->code, frame.pc);
 				switch (op)
 				{
 				case opcode::ldc_true_: push(true); break;
 				case opcode::ldc_false_: push(false); break;
 				case opcode::ldc_null_: push(static_cast<object_ref>(nullptr)); break;
 				case opcode::ldc_i32_: push(std::bit_cast<std::int32_t>(arg)); break;
+				case opcode::ldc_wide_integer_: push(wide_integer{static_cast<basetype_t>(arg), literal}); break;
 				case opcode::ldc_str_: push(string_value{_module._string.strings[arg]}); break;
 				case opcode::ldloc_:
 					if (std::holds_alternative<std::monostate>(frame.locals[arg]))
@@ -771,6 +848,9 @@ namespace
 				case opcode::conv_i32_:
 					push(pop_as<enum_value>().number);
 					break;
+				case opcode::convert_integer_: convert_integer(checked_integer_format(arg)); break;
+				case opcode::wide_integer_binary_: wide_binary(static_cast<integer_operation>(arg)); break;
+				case opcode::wide_integer_unary_: wide_unary(static_cast<integer_operation>(arg)); break;
 				case opcode::arrlen_:
 					push(static_cast<std::int32_t>(pop_as<array_ref>()->elements.size()));
 					break;
@@ -1256,6 +1336,113 @@ namespace
 				invalid("string allocation limit exceeded");
 			auto storage = std::make_shared<string_storage>(left.text, right.text, _string_bytes);
 			push(string_value{storage->text, storage});
+		}
+
+		void convert_integer(const integer_format &target)
+		{
+			const auto source = pop();
+			if (const auto *integer = std::get_if<std::int32_t>(&source))
+			{
+				const auto bits = static_cast<std::uint64_t>(static_cast<std::int64_t>(*integer));
+				push(checked_integer(target, split_integer(*integer_format_of(basetype_t::int32_), bits)));
+			}
+			else if (const auto *integer = std::get_if<wide_integer>(&source))
+				push(checked_integer(target, split_integer(*integer_format_of(integer->type), integer->bits)));
+			else
+				invalid("integer conversion requires an integer");
+		}
+
+		void wide_unary(integer_operation op)
+		{
+			const auto input = pop_as<wide_integer>();
+			const auto &format = *integer_format_of(input.type);
+			if (op == integer_operation::complement)
+			{
+				push(wide_integer{input.type, ~input.bits & (format.is_signed ? UINT64_MAX : format.mask())});
+				return;
+			}
+			if (!format.is_signed)
+				invalid("negation requires a signed integer");
+			auto parts = split_integer(format, input.bits);
+			parts.negative = !parts.negative;
+			push(checked_integer(format, parts));
+		}
+
+		void wide_binary(integer_operation op)
+		{
+			const auto rhs = pop_as<wide_integer>();
+			const auto lhs = pop_as<wide_integer>();
+			if (lhs.type != rhs.type)
+				invalid("integer operands must have the same type");
+			const auto &format = *integer_format_of(lhs.type);
+			auto a = split_integer(format, lhs.bits);
+			auto b = split_integer(format, rhs.bits);
+			switch (op)
+			{
+			case integer_operation::subtract:
+				b.negative = !b.negative;
+				[[fallthrough]];
+			case integer_operation::add:
+				if (a.negative == b.negative)
+				{
+					const auto limit = format.max_magnitude(a.negative);
+					if (a.magnitude > limit || b.magnitude > limit - a.magnitude)
+						integer_overflow(format);
+					push(checked_integer(format, {a.magnitude + b.magnitude, a.negative}));
+				}
+				else if (a.magnitude >= b.magnitude)
+					push(checked_integer(format, {a.magnitude - b.magnitude, a.negative}));
+				else
+					push(checked_integer(format, {b.magnitude - a.magnitude, b.negative}));
+				return;
+			case integer_operation::multiply:
+			{
+				const bool negative = a.negative != b.negative;
+				if (a.magnitude && b.magnitude > format.max_magnitude(negative) / a.magnitude)
+					integer_overflow(format);
+				push(checked_integer(format, {a.magnitude * b.magnitude, negative}));
+				return;
+			}
+			case integer_operation::divide: case integer_operation::remainder:
+				if (!b.magnitude)
+					invalid(op == integer_operation::divide ? "division by zero" : "remainder by zero");
+				if (op == integer_operation::divide)
+					push(checked_integer(format, {a.magnitude / b.magnitude, a.negative != b.negative}));
+				else
+					push(checked_integer(format, {a.magnitude % b.magnitude, a.negative}));
+				return;
+			case integer_operation::and_bits: push(wide_integer{lhs.type, lhs.bits & rhs.bits}); return;
+			case integer_operation::or_bits: push(wide_integer{lhs.type, lhs.bits | rhs.bits}); return;
+			case integer_operation::xor_bits: push(wide_integer{lhs.type, lhs.bits ^ rhs.bits}); return;
+			case integer_operation::shift_left: case integer_operation::shift_right:
+				if (b.negative || b.magnitude >= format.bits)
+					invalid("shift count is out of range for integer width");
+				if (op == integer_operation::shift_left)
+				{
+					if (a.magnitude > (format.max_magnitude(a.negative) >> b.magnitude))
+						integer_overflow(format);
+					push(checked_integer(format, {a.magnitude << b.magnitude, a.negative}));
+				}
+				else if (format.is_signed)
+					push(wide_integer{lhs.type, static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(lhs.bits) >> b.magnitude)});
+				else
+					push(wide_integer{lhs.type, lhs.bits >> b.magnitude});
+				return;
+			case integer_operation::less: case integer_operation::less_equal:
+			case integer_operation::greater: case integer_operation::greater_equal:
+			{
+				const bool less = format.is_signed ? std::bit_cast<std::int64_t>(lhs.bits) < std::bit_cast<std::int64_t>(rhs.bits)
+					: lhs.bits < rhs.bits;
+				const bool equal = lhs.bits == rhs.bits;
+				if (op == integer_operation::less) push(less);
+				else if (op == integer_operation::less_equal) push(less || equal);
+				else if (op == integer_operation::greater) push(!less && !equal);
+				else push(!less);
+				return;
+			}
+			default:
+				invalid("invalid binary integer operation");
+			}
 		}
 
 		void arithmetic(opcode op)

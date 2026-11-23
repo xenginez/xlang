@@ -468,6 +468,10 @@ namespace x
 		ldtuple_,
 		newclosure_,
 		call_indirect_,
+		ldc_wide_integer_,
+		wide_integer_binary_,
+		wide_integer_unary_,
+		convert_integer_,
 	};
 
 	enum class cast_mode

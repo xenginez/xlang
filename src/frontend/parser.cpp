@@ -2478,12 +2478,15 @@ std::shared_ptr<x::expression> x::parser::parse_primary()
 		auto literal = std::make_shared<x::integer_literal>(tk.line(), tk.column());
 		const auto value = tk.value();
 		const auto result = std::from_chars(value.data(), value.data() + value.size(), literal->value);
-		if (result.ec != std::errc{})
+		if (result.ec == std::errc{})
+			return literal;
+		auto wide = std::make_shared<x::unsigned_literal>(tk.line(), tk.column());
+		if (std::from_chars(value.data(), value.data() + value.size(), wide->value).ec != std::errc{})
 		{
 			error("integer literal is out of range");
 			return nullptr;
 		}
-		return literal;
+		return wide;
 	}
 	else if (peek().is_unsigned())
 	{

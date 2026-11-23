@@ -1475,3 +1475,61 @@ class Item {}
 func main() { var a = [Item()]; var b = [other.Item()]; a = b; }
 ]=])
 expect_command(1 "" "incompatible declarations of type" "${XC}" foreign_array_types.x)
+
+file(WRITE "${work}/integer_widths.x" [=[
+using Large = uint64;
+var const maximum: Large = 18446744073709551615;
+var const minimum: int64 = -9223372036854775808;
+class Numbers { public var small: int8; public var wide: uint32; }
+func pick(n: int8) -> int32 { return 0; }
+func pick(n: int32) -> int32 { return n; }
+func accept(n: int16) -> int32 { return cast<int32>(n); }
+
+func main() -> int32 {
+	var n = Numbers();
+	if (n.small != 0 || n.wide != 0) { return 0; }
+	n.small = -128;
+	n.small++;
+	if (n.small != -127 || (n.small >> 1) != -64) { return 0; }
+	var u8: uint8 = 255;
+	var u16: uint16 = 65535;
+	var b: byte = ~0;
+	var u32: uint32 = 4294967295;
+	if ((u8 & 15) != 15 || (u16 ^ 65534) != 1 || b != 255 || u32 / 3 != 1431655765) { return 0; }
+	if (maximum / 3 != 6148914691236517205 || maximum % 3 != 0) { return 0; }
+	if (minimum / 2 != -4611686018427387904 || minimum % -1 != 0 || 1 < minimum) { return 0; }
+	var samples = new int64[](2);
+	samples[1] = (40 + 1) + 1;
+	var total: int64 = 0;
+	foreach (item : samples) { total += item; }
+	switch (total) {
+		case 42: return accept(40) + pick(2);
+		default: return 0;
+	}
+}
+]=])
+expect_command(0 "" "^$" "${XC}" integer_widths.x)
+expect_command(42 "" "^$" "${X}" run integer_widths.xmod)
+
+file(WRITE "${work}/integer_literal_range.x" "func main() { var x: int8 = 128; }")
+expect_command(1 "" "integer literal is out of range for int8" "${XC}" integer_literal_range.x)
+
+file(WRITE "${work}/integer_add_overflow.x" "func main() { var x: uint64 = 18446744073709551615; x++; }")
+expect_command(0 "" "^$" "${XC}" integer_add_overflow.x)
+expect_command(1 "" "uint64 arithmetic overflow" "${X}" run integer_add_overflow.xmod)
+
+file(WRITE "${work}/integer_mul_overflow.x" "func main() { var x: int64 = -4611686018427387904; x *= -3; }")
+expect_command(0 "" "^$" "${XC}" integer_mul_overflow.x)
+expect_command(1 "" "int64 arithmetic overflow" "${X}" run integer_mul_overflow.xmod)
+
+file(WRITE "${work}/integer_div_overflow.x" "func main() { var x: int64 = -9223372036854775808; x /= -1; }")
+expect_command(0 "" "^$" "${XC}" integer_div_overflow.x)
+expect_command(1 "" "int64 arithmetic overflow" "${X}" run integer_div_overflow.xmod)
+
+file(WRITE "${work}/integer_cast_overflow.x" "func main() { var x: int16 = -1; var n = cast<uint16>(x); }")
+expect_command(0 "" "^$" "${XC}" integer_cast_overflow.x)
+expect_command(1 "" "uint16 arithmetic overflow" "${X}" run integer_cast_overflow.xmod)
+
+file(WRITE "${work}/integer_shift_width.x" "func main() { var x: uint8 = 1; x <<= 8; }")
+expect_command(0 "" "^$" "${XC}" integer_shift_width.x)
+expect_command(1 "" "shift count is out of range for integer width" "${X}" run integer_shift_width.xmod)
