@@ -109,7 +109,8 @@ namespace
 			code[position + byte] = static_cast<std::byte>((value >> (byte * 8)) & 0xff);
 	}
 
-	void relocate_code(std::vector<std::byte> &code, const module_indices &indices)
+	void relocate_code(std::vector<std::byte> &code, const module_indices &indices,
+		const std::map<std::uint32_t, std::uint32_t> &imported_globals)
 	{
 		for (int pc = bytecode_header_size; static_cast<std::size_t>(pc) < code.size();)
 		{
@@ -121,8 +122,11 @@ namespace
 				replace_word(code, position, indices.strings(inst.operand));
 				break;
 			case opcode::ldglobal_: case opcode::stglobal_:
-				replace_word(code, position, indices.globals(inst.operand));
+			{
+				const auto imported = imported_globals.find(inst.operand);
+				replace_word(code, position, imported == imported_globals.end() ? indices.globals(inst.operand) : imported->second);
 				break;
+			}
 			case opcode::ldfield_: case opcode::stfield_:
 				replace_word(code, position, indices.members(inst.operand));
 				break;
@@ -170,12 +174,17 @@ namespace
 
 	private:
 		using symbol_key = std::tuple<std::string, module_signature, bool>;
-		using bindings = std::map<std::uint32_t, std::pair<std::uint32_t, std::size_t>>;
+		struct bindings
+		{
+			std::map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> functions;
+			std::map<std::uint32_t, std::uint32_t> globals;
+		};
 
 		struct library
 		{
 			bool visiting = true;
-			std::map<symbol_key, std::uint32_t> exports;
+			std::map<symbol_key, std::uint32_t> functions;
+			std::map<std::string, std::pair<module_global_signature, std::uint32_t>> globals;
 		};
 
 		const library &load_library(const fs_path &path, unsigned depth)
@@ -197,12 +206,17 @@ namespace
 				throw std::runtime_error("linked xlang modules exceed 64 MiB");
 			_decoded_size += size;
 			const auto exports = module_exports(*input);
-			const auto initializer = *module_function_record(*input, module_initializer_section_name);
 			const auto imports = resolve_imports(*input, path, depth);
 			const auto indices = append_module(*input, path, imports);
-			_initializers.push_back(indices.functions(initializer));
-			for (const auto &symbol : exports)
-				result.exports.emplace(symbol_key{symbol.name, symbol.signature, symbol.is_async}, indices.functions(symbol.index));
+			_initializers.push_back(indices.functions(exports.initializer));
+			for (const auto &symbol : exports.functions)
+				result.functions.emplace(symbol_key{symbol.name, symbol.signature, symbol.is_async}, indices.functions(symbol.index));
+			for (const auto &symbol : exports.globals)
+			{
+				if (imports.globals.contains(symbol.index))
+					throw std::runtime_error("cannot re-export an imported global");
+				result.globals.emplace(symbol.name, std::pair{symbol.signature, indices.globals(symbol.index)});
+			}
 			result.visiting = false;
 			return result;
 		}
@@ -220,19 +234,28 @@ namespace
 					if (import.version != module_version)
 						throw std::runtime_error("unsupported imported module version");
 					const auto dependency = (path.parent_path() / relative_module_path(name)).lexically_normal();
-					const auto &symbols = load_library(dependency, depth + 1).exports;
+					const auto &symbols = load_library(dependency, depth + 1);
 					for (const auto &item : import.entries)
 					{
 						using kind = module::import_section::import_t;
+						const auto &symbol = input._string.strings.at(item.name);
+						if (item.type == kind::global_)
+						{
+							const auto target = symbols.globals.find(symbol);
+							if (target == symbols.globals.end() || target->second.first != module_global_type(input, item.index))
+								throw std::runtime_error("no compatible global export for '" + symbol + "'");
+							if (!result.globals.emplace(item.index, target->second.second).second)
+								throw std::runtime_error("duplicate module global import");
+							continue;
+						}
 						if (item.type != kind::function_ && item.type != kind::async_function_)
 							throw std::runtime_error("unsupported module import kind");
-						const auto &symbol = input._string.strings.at(item.name);
 						const auto signature = module_function_signature(input, item.index);
-						const auto target = symbols.find({symbol, signature, item.type == kind::async_function_});
-						if (target == symbols.end())
+						const auto target = symbols.functions.find({symbol, signature, item.type == kind::async_function_});
+						if (target == symbols.functions.end())
 							throw std::runtime_error("no compatible export for '" + symbol + "'");
 						const auto code = input._function.entries.at(item.index).code_index;
-						if (!result.emplace(code, std::pair{target->second, signature.parameters.size()}).second)
+						if (!result.functions.emplace(code, std::pair{target->second, signature.parameters.size()}).second)
 							throw std::runtime_error("duplicate module function import");
 					}
 				}
@@ -272,8 +295,8 @@ namespace
 				entry.type_index = indices.types(entry.type_index);
 			}
 			for (auto &entry : input._code.entries)
-				relocate_code(entry.code, indices);
-			for (const auto &[index, binding] : imports)
+				relocate_code(entry.code, indices, imports.globals);
+			for (const auto &[index, binding] : imports.functions)
 			{
 				auto &code = input._code.entries.at(index).code;
 				if (code.size() != bytecode_header_size + 1 || code.back() != static_cast<std::byte>(opcode::halt_) ||

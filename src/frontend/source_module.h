@@ -28,7 +28,7 @@ namespace x
 		{
 			std::string runtime_path;
 			std::filesystem::path file;
-			std::shared_ptr<const std::vector<module_function_export>> exports;
+			std::shared_ptr<const module_library_interface> exports;
 		};
 		std::map<std::string, binary_import> binary_libraries;
 	};

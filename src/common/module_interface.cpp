@@ -41,7 +41,7 @@ namespace
 			if (name == "string") return basetype_t::string_;
 			if (name == "object") return basetype_t::object_;
 		}
-		throw std::runtime_error("module function signature requires primitive types");
+	throw std::runtime_error("module exports require primitive types");
 	}
 }
 
@@ -73,12 +73,17 @@ x::module_signature x::module_function_signature(const module &mod, std::uint32_
 	return result;
 }
 
-std::vector<x::module_function_export> x::module_exports(const module &mod)
+x::module_global_signature x::module_global_type(const module &mod, std::uint32_t index)
 {
-	const auto initializer = module_function_record(mod, module_initializer_section_name);
-	if (!initializer || module_function_record(mod, entry_section_name) ||
-		module_function_signature(mod, *initializer) != module_signature{})
-		throw std::runtime_error("expected an xlang library module");
+	const auto &global = mod._global.entries.at(index);
+	if (global.is_thread || global.data_index != no_module_index)
+		throw std::runtime_error("invalid module global metadata");
+	return {signature_type(mod, global.type_index), global.is_mutable};
+}
+
+static std::vector<x::module_function_export> read_functions(const x::module &mod, std::uint32_t initializer)
+{
+	using namespace x;
 	std::vector<module_function_export> result;
 	const auto *section = find_record(mod, function_exports_section_name);
 	if (!section)
@@ -103,6 +108,40 @@ std::vector<x::module_function_export> x::module_exports(const module &mod)
 		result.push_back({name, std::move(signature), function_index, flags != 0});
 	}
 	return result;
+}
+
+static std::vector<x::module_global_export> read_globals(const x::module &mod)
+{
+	using namespace x;
+	std::vector<module_global_export> result;
+	const auto *section = find_record(mod, global_exports_section_name);
+	if (!section)
+		return result;
+	if (section->data.size() % (2 * sizeof(std::uint32_t)) != 0)
+		throw std::runtime_error("invalid module global export records");
+	std::set<std::string_view> names;
+	std::set<std::uint32_t> indices;
+	for (int offset = 0; static_cast<std::size_t>(offset) < section->data.size();)
+	{
+		std::uint32_t name_index, global_index;
+		offset += module::read_u32(section->data, offset, name_index);
+		offset += module::read_u32(section->data, offset, global_index);
+		const auto &name = mod._string.strings.at(name_index);
+		if (name.empty() || name.find('\0') != std::string::npos ||
+			!indices.insert(global_index).second || !names.insert(name).second)
+			throw std::runtime_error("invalid or duplicate module global export");
+		result.push_back({name, module_global_type(mod, global_index), global_index});
+	}
+	return result;
+}
+
+x::module_library_interface x::module_exports(const module &mod)
+{
+	const auto initializer = module_function_record(mod, module_initializer_section_name);
+	if (!initializer || module_function_record(mod, entry_section_name) ||
+		module_function_signature(mod, *initializer) != module_signature{})
+		throw std::runtime_error("expected an xlang library module");
+	return {*initializer, read_functions(mod, *initializer), read_globals(mod)};
 }
 
 std::filesystem::path x::relative_module_path(std::string_view name)

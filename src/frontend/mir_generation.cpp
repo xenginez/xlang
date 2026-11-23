@@ -855,6 +855,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	{
 		auto slot = std::make_shared<mir_global_operand>();
 		slot->name = source->name;
+		slot->imported_module = source->imported_module;
+		slot->imported_symbol = source->imported_symbol;
 		slot->index = static_cast<std::uint32_t>(result->globals.size());
 		slot->is_mutable = !(source->qualified & qualified_t::const_);
 		slot->set_type(result->find_type(source->type->fullname));
@@ -870,6 +872,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		result->initializer = functions.at(hir.initializer);
 	for (const auto &[name, function] : hir.function_exports)
 		result->function_exports.emplace_back(name, functions.at(function));
+	for (const auto &[name, global] : hir.global_exports)
+		result->global_exports.emplace_back(name, static_cast<const mir_global_operand &>(*globals.at(global)).index);
 	result->module_imports = hir.module_imports;
 	return result;
 }

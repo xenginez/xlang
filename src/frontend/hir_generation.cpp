@@ -36,7 +36,7 @@ namespace
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
 			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
-			  _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
+			  _module_globals(sources.size()), _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
@@ -61,7 +61,8 @@ namespace
 			else
 			{
 				_module->entry = select_entry();
-				if (!_module->globals.empty())
+				if (std::any_of(_global_definitions.begin(), _global_definitions.end(),
+					[](const auto &definitions) { return !definitions.empty(); }))
 					_module->entry = build_entry(_module->entry);
 			}
 
@@ -751,7 +752,7 @@ namespace
 			const auto &library = _sources[_source_index].binary_libraries.at(declaration.alias);
 			if (_import_paths.insert(library.runtime_path).second)
 				_module->module_imports.push_back(library.runtime_path);
-			for (const auto &symbol : *library.exports)
+			for (const auto &symbol : library.exports->functions)
 			{
 				const auto name = declaration.alias + "." + symbol.name;
 				auto function = std::make_shared<hir_function>(name);
@@ -771,6 +772,18 @@ namespace
 				}
 				_module_functions[_source_index][name].push_back(function.get());
 				_module->add_function(std::move(function));
+			}
+			for (const auto &symbol : library.exports->globals)
+			{
+				auto slot = at<hir_local_stmt>(declaration);
+				slot->name = declaration.alias + "." + symbol.name;
+				slot->type = type(base_type(symbol.signature.type, declaration.line(), declaration.column()), false);
+				slot->access = access_modifier_t::public_;
+				slot->qualified = symbol.signature.is_mutable ? qualified_t::none_ : qualified_t::const_;
+				slot->imported_module = library.runtime_path;
+				slot->imported_symbol = symbol.name;
+				_module_globals[_source_index].emplace(slot->name, slot.get());
+				_module->globals.push_back(std::move(slot));
 			}
 		}
 
@@ -829,6 +842,9 @@ namespace
 							[](const auto &parameter) { return parameter->type->is_base(); }))
 						_module->function_exports.emplace_back(name, function);
 			}
+			for (const auto &[name, slot] : _globals.front())
+				if (slot->access == access_modifier_t::public_ && slot->type->is_base())
+					_module->global_exports.emplace_back(name, slot);
 		}
 
 		hir_function *build_entry(hir_function *main)
@@ -1468,7 +1484,12 @@ namespace
 		{
 			const auto [entry, imported] = find_name(name, _globals);
 			if (!entry)
+			{
+				const auto &binary = _module_globals[_source_index];
+				if (const auto slot = binary.find(name); slot != binary.end())
+					return variable_reference(source, name, slot->second, slot->second->type);
 				return {};
+			}
 			auto *slot = *entry;
 			if (imported && slot->access != access_modifier_t::public_)
 				fail(source, std::format("global variable '{}' is private to its source module", name));
@@ -3013,6 +3034,7 @@ namespace
 		std::map<std::pair<const hir_function *, const closure_expression *>, std::shared_ptr<hir_expression>> _closures;
 		std::map<const hir_type *, std::size_t> _aggregate_depths;
 		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
+		std::vector<std::map<std::string, hir_local_stmt *>> _module_globals;
 		std::vector<std::vector<global_definition>> _global_definitions;
 		std::deque<class_definition> _class_definitions;
 		std::deque<interface_definition> _interface_definitions;

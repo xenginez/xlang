@@ -78,6 +78,16 @@ namespace
 					module::write_u8(exports.data, function->is_async);
 				}
 			}
+			if (!mir.global_exports.empty())
+			{
+				auto &exports = _module._custom.entries.emplace_back();
+				exports.name = global_exports_section_name;
+				for (const auto &[name, index] : mir.global_exports)
+				{
+					module::write_u32(exports.data, string_index(name));
+					module::write_u32(exports.data, index);
+				}
+			}
 
 			for (const auto &function : mir.functions)
 				write_function(*function);
@@ -94,8 +104,17 @@ namespace
 			return _functions.at(function);
 		}
 
+		std::uint32_t global_index(const mir_operand &operand)
+		{
+			const auto &global = static_cast<const mir_global_operand &>(operand);
+			if (!global.imported_module.empty())
+				_used_global_imports.insert(global.index);
+			return global.index;
+		}
+
 		void write_imports(const mir_module &mir)
 		{
+			using kind = module::import_section::import_t;
 			std::unordered_map<std::string, std::size_t> libraries;
 			for (const auto &path : mir.module_imports)
 			{
@@ -105,10 +124,15 @@ namespace
 			for (const auto &function : mir.functions)
 				if (_used_imports.contains(function.get()))
 				{
-					using kind = module::import_section::import_t;
 					auto &library = _module._import.modules.at(libraries.at(function->imported_module));
 					library.entries.push_back({function->is_async ? kind::async_function_ : kind::function_,
 						string_index(function->imported_symbol), _functions.at(function.get())});
+				}
+			for (const auto &global : mir.globals)
+				if (_used_global_imports.contains(global->index))
+				{
+					auto &library = _module._import.modules.at(libraries.at(global->imported_module));
+					library.entries.push_back({kind::global_, string_index(global->imported_symbol), global->index});
 				}
 		}
 
@@ -292,7 +316,7 @@ namespace
 					write(opcode::ldarg_, static_cast<const mir_param_operand &>(operand).index);
 					return;
 				case instruction::operand_global:
-					write(opcode::ldglobal_, static_cast<const mir_global_operand &>(operand).index);
+					write(opcode::ldglobal_, _owner.global_index(operand));
 					return;
 				case instruction::operand_temp:
 					write(opcode::ldloc_, temporary_slot(operand));
@@ -342,7 +366,7 @@ namespace
 					write(opcode::starg_, static_cast<const mir_param_operand &>(operand).index);
 					return;
 				case instruction::operand_global:
-					write(opcode::stglobal_, static_cast<const mir_global_operand &>(operand).index);
+					write(opcode::stglobal_, _owner.global_index(operand));
 					return;
 				case instruction::operand_temp:
 					write(opcode::stloc_, temporary_slot(operand));
@@ -655,6 +679,7 @@ namespace
 		std::unordered_map<std::string, std::uint32_t> _types;
 		std::unordered_map<const mir_function *, std::uint32_t> _functions;
 		std::unordered_set<const mir_function *> _used_imports;
+		std::unordered_set<std::uint32_t> _used_global_imports;
 		std::unordered_set<const mir_type *> _class_layouts;
 		std::vector<std::uint32_t> _public_fields;
 	};

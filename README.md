@@ -32,9 +32,11 @@ ctest --test-dir build -C Debug --output-on-failure
 
 使用 `import "./helper.x" as helper;` 导入相对路径下的源码，然后用 `helper.funcName()` 调用其中声明为 `public` 的函数。依赖随入口文件一起编译，运行时只需要生成的模块。
 
-`xc --library helper.x -o helper.xmod` 可单独编译库模块。库模块包含全局初始化代码，以及根源文件中使用基本类型签名的公开函数信息，并且无需声明 `main`。
+`xc --library helper.x -o helper.xmod` 可单独编译库模块。库模块包含全局初始化代码，并且无需声明 `main`。
 
-`import "./helper.xmod", type=module as helper;` 导入已编译的库。编译器从源码位置读取库的签名，运行时从导入方 `.xmod` 所在目录查找依赖。发布时保留相对路径布局，并一起提供可执行模块与所有库模块。库可导入其他库，共用的库只初始化一次。运行时在执行入口前检查缺失的依赖、循环和签名不匹配。当前模块边界支持基本类型签名的公开函数，包括重载、命名空间函数和 `async` 函数。
+`import "./helper.xmod", type=module as helper;` 导入已编译的库。编译器从源码位置读取库的签名，运行时从导入方 `.xmod` 所在目录查找依赖。发布时保留相对路径布局，并一起提供可执行模块与所有库模块。库可导入其他库，共用的库只初始化一次。运行时在执行入口前检查缺失的依赖、循环和签名不匹配。
+
+库导出根源文件中使用基本类型签名的公开函数，以及基本类型的公开全局变量。公开函数支持重载、命名空间和 `async`。`helper.counter += 1` 更新库中的同一个变量，其他导入方也能读到更新后的值。导入的 `const` 变量可读取，赋值会报编译错误。
 
 在模块或命名空间中可用 `using Count = int32;` 为已有类型声明别名。别名与原类型可互换，`public using` 可通过导入访问，循环别名会报编译错误。
 
@@ -127,7 +129,7 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 
 `template<T> class Box { public var value: T; }` 和 `template<T> interface Reader { func read() -> T; }` 声明泛型类和接口。类也可用 `template Box<T> { ... }` 写法。使用 `Box<int32>` 指定类型，构造可写成 `new Box<int32>()` 或 `Box<int32>()`。不同类型实参生成不同的类型，泛型类可继承或实现带具体类型实参的基类和接口。
 
-下文记录完整语言设计。跨编译模块的类型和全局变量导出仍待实现。
+下文记录完整语言设计。跨编译模块的具名类型导出仍待实现。
 
 1. 概述
 xlang 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态类型的灵活性。它设计为堆栈式虚拟机，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。xlang 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。
