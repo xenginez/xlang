@@ -5,6 +5,7 @@
 
 #include "common/module_file.h"
 #include "frontend/compiler.h"
+#include "runtime/jit_compiler.h"
 
 int main(int argc, char **argv)
 {
@@ -14,11 +15,13 @@ int main(int argc, char **argv)
 	std::string entry;
 	bool check_only = false;
 	bool library = false;
+	bool aot = false;
 	app.add_option("source", input_name, "Path to an xlang source file")->required();
 	auto *output_option = app.add_option("-o,--output", output_name, "Output module path (default: source.xmod)");
-	app.add_flag("--check", check_only, "Validate the source without writing a module")->excludes(output_option);
+	auto *check = app.add_flag("--check", check_only, "Validate the source without writing a module")->excludes(output_option);
 	auto *library_flag = app.add_flag("--library", library, "Compile a library module without an executable entry function");
 	app.add_option("--entry", entry, "Qualified name of the application entry function")->excludes(library_flag);
+	app.add_flag("--aot", aot, "Emit a native object file for the system linker")->excludes(check)->excludes(library_flag);
 	app.set_version_flag("--version", x::version);
 	CLI11_PARSE(app, argc, app.ensure_utf8(argv));
 
@@ -30,7 +33,23 @@ int main(int argc, char **argv)
 		{
 			output = output_name.empty() ? input : x::utf8_path(output_name);
 			if (output_name.empty())
-				output->replace_extension(".xmod");
+			{
+#ifdef _WIN32
+				const auto native_extension = ".obj";
+#else
+				const auto native_extension = ".o";
+#endif
+				output->replace_extension(aot ? native_extension : ".xmod");
+			}
+		}
+		if (aot)
+		{
+			const auto artifact = x::compile_source(input, input_name, {.entry = entry});
+			if (!artifact)
+				return 1;
+			x::validate_output(*artifact, *output);
+			x::write_file_atomically(*output, x::emit_native_object(artifact->bytecode));
+			return 0;
 		}
 		return x::compile_file(input, input_name, output, {.library = library, .entry = entry}) ? 0 : 1;
 	}

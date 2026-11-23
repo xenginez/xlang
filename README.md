@@ -39,6 +39,8 @@ output = "build/hello.xmod"
 
 `xc` 和 `xb build` 会复用指纹匹配的已有 `.xmod`，保留其修改时间。编译器仍解析源码以发现导入，按项目对源码、库依赖和编译选项做内容校验，跳过未变化项目的类型检查和代码生成。删除产物后会完整重编译。
 
+用 `XLANG_ENABLE_AOT=ON` 和 LLVM 21 构建后，`xc --aot source.x` 生成主机的原生对象文件，Windows 扩展名为 `.obj`，其他平台为 `.o`。可使用 Visual Studio 开发者命令行中的 `cl source.obj` 或 `cc source.o -o app` 链接生成可执行文件。当前 AOT 支持 `int32`、`bool`、控制流和直接调用。入口接受零个参数，返回 `int32` 或 `void`。运行时算术错误和超过 128 层调用深度都以退出码 1 结束。
+
 `xf source.x` 将格式化结果输出到标准输出，`xf --write source.x` 写回文件。`xf --check source.x` 在需要格式化时返回 1，读取或词法错误返回 2。格式化使用制表符缩进，调整常见的行内空格，并保留字符串、注释、UTF-8 BOM 和已有的 LF/CRLF 换行风格。
 
 `xd disasm app.xmod` 离线查看模块的函数、入口、局部变量槽和字节码。`--function N` 按函数索引筛选。指令位置和跳转目标都是从函数字节码开头计算的十进制偏移，包含开头的 4 字节局部变量槽计数。旧模块也可以反汇编，缺少名称的函数用索引标识。

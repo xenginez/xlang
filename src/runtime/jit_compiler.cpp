@@ -2,7 +2,7 @@
 
 #include <stdexcept>
 
-#ifdef XLANG_ENABLE_JIT
+#if defined(XLANG_ENABLE_JIT) || defined(XLANG_ENABLE_AOT)
 #include <algorithm>
 #include <limits>
 #include <optional>
@@ -18,6 +18,9 @@
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 
+#include "common/bytecode.h"
+#include "common/module_interface.h"
+
 namespace
 {
 	using namespace x;
@@ -29,9 +32,16 @@ namespace
 		int push;
 	};
 
-	std::optional<stack_effect> effect(op operation, basetype_t result)
+	struct call_target
 	{
-		switch (operation)
+		LLVMValueRef function = nullptr;
+		int parameters = 0;
+		basetype_t result = basetype_t::void_;
+	};
+
+	std::optional<stack_effect> effect(const jit_instruction &inst, basetype_t result, std::span<const call_target> calls)
+	{
+		switch (inst.opcode)
 		{
 		case op::ldc_i32_: case op::ldc_true_: case op::ldc_false_: case op::ldloc_: case op::ldarg_:
 			return stack_effect{0, 1};
@@ -39,6 +49,10 @@ namespace
 			return stack_effect{1, 0};
 		case op::jmp_: return stack_effect{0, 0};
 		case op::ret_: return stack_effect{result == basetype_t::void_ ? 0 : 1, 0};
+		case op::call_:
+			if (inst.operand < calls.size() && calls[inst.operand].function)
+				return stack_effect{calls[inst.operand].parameters, calls[inst.operand].result == basetype_t::void_ ? 0 : 1};
+			return {};
 		case op::neg_i32_: case op::not_: return stack_effect{1, 1};
 		case op::add_i32_: case op::sub_i32_: case op::mul_i32_: case op::div_i32_: case op::mod_i32_:
 		case op::and_: case op::or_: case op::xor_: case op::shl_: case op::shr_:
@@ -63,14 +77,14 @@ namespace
 	};
 
 	std::optional<stack_layout> analyze(std::span<const jit_instruction> instructions,
-		std::uint32_t locals, std::size_t parameters, basetype_t result)
+		std::uint32_t locals, std::size_t parameters, basetype_t result, std::span<const call_target> calls = {})
 	{
 		constexpr std::size_t max_slots = 1024;
 		if (instructions.empty() || instructions.size() > jit_instruction_limit || locals + parameters > max_slots)
 			return {};
 		for (const auto &inst : instructions)
 		{
-			if (!effect(inst.opcode, result))
+			if (!effect(inst, result, calls))
 				return {};
 			if ((inst.opcode == op::ldloc_ || inst.opcode == op::stloc_) && inst.operand >= locals)
 				return {};
@@ -85,7 +99,7 @@ namespace
 			const auto index = pending.back();
 			pending.pop_back();
 			const auto &inst = instructions[index];
-			const auto [pop, push] = *effect(inst.opcode, result);
+			const auto [pop, push] = *effect(inst, result, calls);
 			const auto before = layout.depths[index];
 			const auto after = before - pop + push;
 			if (before < pop || (inst.opcode == op::ret_ && before != pop))
@@ -112,25 +126,34 @@ namespace
 		return layout;
 	}
 
+	LLVMTypeRef scalar_abi(LLVMContextRef context, bool with_depth = false)
+	{
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		const auto i32 = LLVMInt32TypeInContext(context);
+		LLVMTypeRef parameters[] = {pointer, pointer, i32};
+		return LLVMFunctionType(i32, parameters, with_depth ? 3 : 2, false);
+	}
+
 	class ir_function
 	{
 	public:
 		ir_function(LLVMContextRef context, LLVMModuleRef module, const char *name,
 			std::span<const jit_instruction> instructions, const stack_layout &layout,
-			std::uint32_t locals, std::span<const basetype_t> parameters, basetype_t result)
+			std::uint32_t locals, std::span<const basetype_t> parameters, basetype_t result,
+			LLVMValueRef declaration = nullptr, std::span<const call_target> calls = {})
 			: _context(context), _builder(LLVMCreateBuilderInContext(context), LLVMDisposeBuilder),
 			  _i32(LLVMInt32TypeInContext(context)), _i64(LLVMInt64TypeInContext(context)),
-			  _instructions(instructions), _parameters(parameters), _result(result),
+			  _instructions(instructions), _parameters(parameters), _calls(calls), _result(result),
 			  _operand_base(static_cast<std::uint32_t>(parameters.size()) + locals)
 		{
-			const auto pointer = LLVMPointerTypeInContext(context, 0);
-			LLVMTypeRef signature[] = {pointer, pointer};
-			_function = LLVMAddFunction(module, name, LLVMFunctionType(_i32, signature, 2, false));
+			_function = declaration ? declaration : LLVMAddFunction(module, name, scalar_abi(context));
 			const auto entry = block("entry");
 			for (auto depth : layout.depths)
 				_blocks.push_back(depth < 0 ? nullptr : block("instruction"));
 
 			at(entry);
+			if (declaration)
+				guard(compare(LLVMIntULT, LLVMGetParam(_function, 2), constant(_i32, 128)), jit_status::stack_limit);
 			const auto count = std::max(std::uint32_t{1}, _operand_base + static_cast<std::uint32_t>(layout.max_depth));
 			_slots = LLVMBuildArrayAlloca(builder(), _i64, constant(_i32, count), "slots");
 			for (std::uint32_t i = 0; i < parameters.size(); ++i)
@@ -279,6 +302,21 @@ namespace
 				break;
 			}
 			case op::stloc_: store(static_cast<std::uint32_t>(_parameters.size()) + arg, load(top - 1)); break;
+			case op::call_:
+			{
+				const auto &target = _calls[arg];
+				const auto base = address(_slots, top - static_cast<std::uint32_t>(target.parameters));
+				const auto depth = LLVMBuildAdd(builder(), LLVMGetParam(_function, 2), constant(_i32, 1), "");
+				LLVMValueRef args[] = {base, base, depth};
+				const auto status = LLVMBuildCall2(builder(), scalar_abi(_context, true), target.function, args, 3, "");
+				const auto success = block("call.succeeded");
+				const auto failed = block("call.failed");
+				LLVMBuildCondBr(builder(), compare(LLVMIntEQ, status, constant(_i32, 0)), success, failed);
+				at(failed);
+				LLVMBuildRet(builder(), status);
+				at(success);
+				break;
+			}
 			case op::jmp_:
 				LLVMBuildBr(builder(), _blocks[find_offset(_instructions, arg)]);
 				return;
@@ -319,6 +357,7 @@ namespace
 		LLVMTypeRef _i64;
 		std::span<const jit_instruction> _instructions;
 		std::span<const basetype_t> _parameters;
+		std::span<const call_target> _calls;
 		basetype_t _result;
 		std::uint32_t _operand_base;
 		LLVMValueRef _function;
@@ -326,7 +365,183 @@ namespace
 		std::vector<LLVMBasicBlockRef> _blocks;
 	};
 }
+#endif
 
+#ifdef XLANG_ENABLE_AOT
+namespace
+{
+	struct scalar_function
+	{
+		std::vector<jit_instruction> instructions;
+		std::vector<basetype_t> parameters;
+		basetype_t result = basetype_t::void_;
+		std::uint32_t locals = 0;
+	};
+
+	basetype_t scalar_type(const module &source, std::uint32_t index)
+	{
+		const auto *type = std::get_if<module::type_section::base_type>(&source._type.entries.at(index).info);
+		if (type)
+		{
+			const auto &name = source._string.strings.at(type->name);
+			if (name == "int32") return basetype_t::int32_;
+			if (name == "bool") return basetype_t::bool_;
+		}
+		throw std::runtime_error("native compilation supports only int32 and bool in function signatures");
+	}
+
+	scalar_function read_scalar_function(const module &source, std::uint32_t index)
+	{
+		const auto &entry = source._function.entries.at(index);
+		const auto &signature = std::get<module::type_section::function_type>(source._type.entries.at(entry.type_index).info);
+		if (signature.results.size() > 1 || signature.params.size() > 1024)
+			throw std::runtime_error("unsupported native function signature");
+		scalar_function function;
+		for (auto parameter : signature.params)
+			function.parameters.push_back(scalar_type(source, parameter));
+		if (!signature.results.empty())
+			function.result = scalar_type(source, signature.results.front());
+		const auto &code = source._code.entries.at(entry.code_index).code;
+		int position = module::read_u32(code, 0, function.locals);
+		while (position < static_cast<int>(code.size()))
+		{
+			if (function.instructions.size() >= jit_instruction_limit)
+				throw std::runtime_error("native function exceeds the instruction limit");
+			const auto offset = static_cast<std::uint32_t>(position);
+			const auto instruction = decode_instruction(code, position);
+			function.instructions.push_back({offset, instruction.op, instruction.operand});
+		}
+		return function;
+	}
+
+	void define_main(LLVMContextRef context, LLVMModuleRef module, const call_target &entry)
+	{
+		const auto i32 = LLVMInt32TypeInContext(context);
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto main = LLVMAddFunction(module, "main", LLVMFunctionType(i32, nullptr, 0, false));
+		const auto block = LLVMAppendBasicBlockInContext(context, main, "entry");
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> builder(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		LLVMPositionBuilderAtEnd(builder.get(), block);
+		const auto result = LLVMBuildAlloca(builder.get(), i64, "result");
+		LLVMBuildStore(builder.get(), LLVMConstInt(i64, 0, false), result);
+		LLVMValueRef arguments[] = {LLVMConstNull(LLVMPointerTypeInContext(context, 0)), result, LLVMConstInt(i32, 0, false)};
+		const auto status = LLVMBuildCall2(builder.get(), scalar_abi(context, true), entry.function, arguments, 3, "");
+		const auto succeeded = LLVMBuildICmp(builder.get(), LLVMIntEQ, status, LLVMConstInt(i32, 0, false), "");
+		const auto encoded = LLVMBuildLoad2(builder.get(), i64, result, "");
+		const auto exit_code = LLVMBuildTrunc(builder.get(), encoded, i32, "");
+		LLVMBuildRet(builder.get(), LLVMBuildSelect(builder.get(), succeeded, exit_code, LLVMConstInt(i32, 1, false), ""));
+	}
+}
+
+std::vector<std::byte> x::emit_native_object(const module &source)
+{
+	const auto entry = module_function_record(source, entry_section_name);
+	if (!entry || !source._import.modules.empty())
+		throw std::runtime_error("native compilation requires an application without binary module imports");
+
+	const auto names = module_function_names(source);
+	const auto count = source._function.entries.size();
+	std::vector<std::optional<scalar_function>> functions(count);
+	std::vector<std::uint32_t> pending{*entry};
+	for (std::size_t i = 0; i < pending.size(); ++i)
+	{
+		const auto index = pending[i];
+		if (functions.at(index))
+			continue;
+		functions[index] = read_scalar_function(source, index);
+		for (const auto &instruction : functions[index]->instructions)
+			if (instruction.opcode == op::call_)
+				pending.push_back(instruction.operand);
+	}
+	const auto &entry_signature = *functions[*entry];
+	if (!entry_signature.parameters.empty() || entry_signature.result == basetype_t::bool_)
+		throw std::runtime_error("native entry must take no arguments and return int32 or void");
+
+	static const bool initialized = !LLVMInitializeNativeTarget() && !LLVMInitializeNativeAsmPrinter();
+	if (!initialized)
+		throw std::runtime_error("could not initialize the native LLVM target");
+	const std::unique_ptr<LLVMOpaqueContext, decltype(&LLVMContextDispose)> context(LLVMContextCreate(), LLVMContextDispose);
+	const std::unique_ptr<LLVMOpaqueModule, decltype(&LLVMDisposeModule)> module(
+		LLVMModuleCreateWithNameInContext("xlang_aot", context.get()), LLVMDisposeModule);
+	const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> triple(LLVMGetDefaultTargetTriple(), LLVMDisposeMessage);
+	LLVMSetTarget(module.get(), triple.get());
+	if (std::string_view(triple.get()).find("windows-msvc") != std::string_view::npos)
+	{
+		constexpr std::string_view option = "/DEFAULTLIB:libcmt";
+		auto library = LLVMMDStringInContext2(context.get(), option.data(), option.size());
+		const auto directives = LLVMMDNodeInContext2(context.get(), &library, 1);
+		LLVMAddNamedMetadataOperand(module.get(), "llvm.linker.options", LLVMMetadataAsValue(context.get(), directives));
+	}
+
+	LLVMTargetRef target;
+	char *error = nullptr;
+	if (LLVMGetTargetFromTriple(triple.get(), &target, &error))
+	{
+		const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> message(error, LLVMDisposeMessage);
+		throw std::runtime_error(std::string("could not find native LLVM target: ") + message.get());
+	}
+	const std::unique_ptr<LLVMOpaqueTargetMachine, decltype(&LLVMDisposeTargetMachine)> machine(
+		LLVMCreateTargetMachine(target, triple.get(), "generic", "", LLVMCodeGenLevelDefault, LLVMRelocPIC,
+			LLVMCodeModelDefault), LLVMDisposeTargetMachine);
+	if (!machine)
+		throw std::runtime_error("could not create a native LLVM target machine");
+	const std::unique_ptr<LLVMOpaqueTargetData, decltype(&LLVMDisposeTargetData)> data_layout(
+		LLVMCreateTargetDataLayout(machine.get()), LLVMDisposeTargetData);
+	LLVMSetModuleDataLayout(module.get(), data_layout.get());
+
+	std::vector<call_target> calls(count);
+	for (std::size_t i = 0; i < count; ++i)
+		if (functions[i])
+		{
+			const auto name = "xlang_function_" + std::to_string(i);
+			const auto function = LLVMAddFunction(module.get(), name.c_str(), scalar_abi(context.get(), true));
+			LLVMSetLinkage(function, LLVMInternalLinkage);
+			calls[i] = {function, static_cast<int>(functions[i]->parameters.size()), functions[i]->result};
+		}
+	for (std::size_t i = 0; i < count; ++i)
+		if (functions[i])
+		{
+			const auto &function = *functions[i];
+			const auto layout = analyze(function.instructions, function.locals, function.parameters.size(), function.result, calls);
+			if (!layout)
+				throw std::runtime_error("unsupported native bytecode in function '" + std::string(names[i]) + "'");
+			ir_function body(context.get(), module.get(), "", function.instructions, *layout,
+				function.locals, function.parameters, function.result, calls[i].function, calls);
+		}
+	define_main(context.get(), module.get(), calls[*entry]);
+
+	error = nullptr;
+	const auto invalid = LLVMVerifyModule(module.get(), LLVMReturnStatusAction, &error);
+	const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> diagnostic(error, LLVMDisposeMessage);
+	if (invalid)
+		throw std::runtime_error(std::string("invalid LLVM AOT IR: ") + diagnostic.get());
+	const auto options = LLVMCreatePassBuilderOptions();
+	const auto failed = LLVMRunPasses(module.get(), "function(sroa,instcombine,simplifycfg)", machine.get(), options);
+	LLVMDisposePassBuilderOptions(options);
+	if (failed)
+	{
+		const std::unique_ptr<char, decltype(&LLVMDisposeErrorMessage)> message(LLVMGetErrorMessage(failed), LLVMDisposeErrorMessage);
+		throw std::runtime_error(std::string("LLVM AOT optimization failed: ") + message.get());
+	}
+	error = nullptr;
+	LLVMMemoryBufferRef output = nullptr;
+	const auto failed_emit = LLVMTargetMachineEmitToMemoryBuffer(machine.get(), module.get(), LLVMObjectFile, &error, &output);
+	const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> message(error, LLVMDisposeMessage);
+	const std::unique_ptr<LLVMOpaqueMemoryBuffer, decltype(&LLVMDisposeMemoryBuffer)> buffer(output, LLVMDisposeMemoryBuffer);
+	if (failed_emit)
+		throw std::runtime_error(std::string("could not emit a native object: ") + message.get());
+	const auto *bytes = reinterpret_cast<const std::byte *>(LLVMGetBufferStart(buffer.get()));
+	return {bytes, bytes + LLVMGetBufferSize(buffer.get())};
+}
+#else
+std::vector<std::byte> x::emit_native_object(const module &)
+{
+	throw std::runtime_error("native compilation requires a build with XLANG_ENABLE_AOT");
+}
+#endif
+
+#ifdef XLANG_ENABLE_JIT
 struct x::jit_compiler::state
 {
 	LLVMContextRef context = LLVMContextCreate();

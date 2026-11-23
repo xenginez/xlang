@@ -1,12 +1,17 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include "common/global.h"
 
 namespace x
 {
+	class module;
+	std::vector<std::byte> emit_native_object(const module &source);
+
 	enum class jit_status : std::int32_t
 	{
 		success,
@@ -16,7 +21,8 @@ namespace x
 		overflow,
 		division_by_zero,
 		remainder_by_zero,
-		bad_shift
+		bad_shift,
+		stack_limit
 	};
 
 	using jit_function = jit_status (*)(const std::uint64_t *arguments, std::uint64_t *result);
