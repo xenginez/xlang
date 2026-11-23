@@ -1833,3 +1833,54 @@ expect_command(1 "" "cannot overwrite a const field" "${X}" run const_dynamic_fi
 file(WRITE "${work}/dynamic_field_type.x" "class C { public var v: int32 = 1; } func main() { var c: object = C(); c.v = true; }")
 expect_command(0 "" "^$" "${XC}" dynamic_field_type.x)
 expect_command(1 "" "value does not match the dynamic field type" "${X}" run dynamic_field_type.xmod)
+
+file(WRITE "${work}/garbage_collection.x" [=[
+class Cell {
+	public var item: object;
+	construct(item: object) { this.item = item; }
+}
+
+var const oldArray = new object[](2);
+var const oldCell = Cell(null);
+
+func churn(count: int32) {
+	for (var i = 0; i < count; i++) {
+		var cycle = new object[](40000);
+		var node = Cell(cycle);
+		var callback = func([node]) -> object { return node; };
+		cycle[0] = (node, callback);
+	}
+}
+
+func allocate_while_unwinding() {
+	defer { churn(10); }
+	throw ["x" + "lang"];
+}
+
+func main() -> int32 {
+	churn(6);
+	oldArray[0] = Cell(39);
+	churn(2);
+	var dynamicCell: object = oldCell;
+	dynamicCell.item = Cell(2);
+	churn(2);
+	oldCell.item = Cell(cast<int32>(cast<Cell>(oldCell.item).item) + 1);
+	churn(30);
+	try {
+		allocate_while_unwinding();
+	} catch (message: string[]) {
+		if (message[0] != "xlang") { return 0; }
+	}
+	var left = "xl" + "ang";
+	var right = "v" + "m";
+	churn(4);
+	if (left + right != "xlangvm") { return 0; }
+	return cast<int32>(cast<Cell>(oldArray[0]).item) + cast<int32>(cast<Cell>(oldCell.item).item);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" garbage_collection.x)
+expect_command(42 "" "^$" "${X}" run garbage_collection.xmod)
+
+file(WRITE "${work}/live_heap_limit.x" "func main() { var a = new int32[](600000); var b = new int32[](600000); }")
+expect_command(0 "" "^$" "${XC}" live_heap_limit.x)
+expect_command(1 "" "array allocation limit exceeded" "${X}" run live_heap_limit.xmod)

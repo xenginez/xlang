@@ -1,6 +1,7 @@
 #include "interpreter.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <limits>
 #include <optional>
@@ -8,9 +9,11 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 #include "common/bytecode.h"
 #include "common/numeric.h"
+#include "gc.h"
 
 namespace
 {
@@ -20,33 +23,27 @@ namespace
 	struct object_storage;
 	struct tuple_storage;
 	struct closure_storage;
-	using array_ref = std::shared_ptr<array_storage>;
+	using array_ref = array_storage *;
 	using object_ref = object_storage *;
-	using tuple_ref = std::shared_ptr<const tuple_storage>;
-	using closure_ref = std::shared_ptr<const closure_storage>;
-	struct string_storage
+	using tuple_ref = tuple_storage *;
+	using closure_ref = closure_storage *;
+	struct string_storage : gc_node
 	{
 		std::string text;
-		std::size_t &live_bytes;
 
 		string_storage(std::string_view left, std::string_view right, std::size_t &used)
-			: live_bytes(used)
+			: gc_node(used, left.size() + right.size())
 		{
 			text.reserve(left.size() + right.size());
 			text.append(left);
 			text.append(right);
-			live_bytes += text.size();
 		}
-
-		string_storage(const string_storage &) = delete;
-		string_storage &operator=(const string_storage &) = delete;
-		~string_storage() { live_bytes -= text.size(); }
 	};
 	struct string_value
 	{
 		std::string_view text;
-		// Literals borrow module storage. Concatenated strings share their allocation.
-		std::shared_ptr<const string_storage> storage;
+		// Literals borrow module storage. Allocated strings keep their heap node.
+		string_storage *storage = nullptr;
 
 		bool operator==(const string_value &other) const { return text == other.text; }
 	};
@@ -71,74 +68,36 @@ namespace
 	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value,
 		object_ref, tuple_ref, closure_ref, wide_integer, floating_value>;
 
-	struct object_storage
+	void trace_values(std::span<const value> values, const gc_visitor &visit);
+
+	struct object_storage : gc_node
 	{
 		std::uint32_t type_index;
 		std::vector<value> fields;
+		object_storage(std::uint32_t type, std::size_t count, std::size_t &used)
+			: gc_node(used, count + 1), type_index(type) { fields.reserve(count); }
+		void trace(const gc_visitor &visit) const override { trace_values(fields, visit); }
 	};
 
-	struct owned_storage
-	{
-		virtual ~owned_storage() = default;
-		owned_storage *next_to_delete = nullptr;
-	};
-
-	struct delete_owned_storage
-	{
-		void operator()(owned_storage *storage) const noexcept
-		{
-			// Releasing shared storage may release many nested values.
-			// Queue those releases so destruction does not grow the native stack.
-			static thread_local owned_storage *pending = nullptr;
-			static thread_local bool draining = false;
-			storage->next_to_delete = pending;
-			pending = storage;
-			if (draining)
-				return;
-			draining = true;
-			while (pending)
-			{
-				auto *next = pending;
-				pending = next->next_to_delete;
-				delete next;
-			}
-			draining = false;
-		}
-	};
-
-	struct tuple_storage : owned_storage
+	struct tuple_storage : gc_node
 	{
 		std::uint32_t type_index;
 		std::vector<value> elements;
-		std::size_t &live_elements;
 
 		tuple_storage(std::uint32_t type, std::span<const value> values, std::size_t &used)
-			: type_index(type), elements(values.begin(), values.end()), live_elements(used)
-		{
-			live_elements += elements.size();
-		}
-
-		tuple_storage(const tuple_storage &) = delete;
-		tuple_storage &operator=(const tuple_storage &) = delete;
-		~tuple_storage() override { live_elements -= elements.size(); }
+			: gc_node(used, values.size()), type_index(type), elements(values.begin(), values.end()) {}
+		void trace(const gc_visitor &visit) const override { trace_values(elements, visit); }
 	};
 
-	struct closure_storage : owned_storage
+	struct closure_storage : gc_node
 	{
 		std::uint32_t type_index;
 		std::uint32_t target_index;
 		std::vector<value> captures;
-		std::size_t &live_slots;
 
 		closure_storage(std::uint32_t type, std::uint32_t target, std::span<const value> values, std::size_t &used)
-			: type_index(type), target_index(target), captures(values.begin(), values.end()), live_slots(used)
-		{
-			live_slots += captures.size() + 1;
-		}
-
-		closure_storage(const closure_storage &) = delete;
-		closure_storage &operator=(const closure_storage &) = delete;
-		~closure_storage() override { live_slots -= captures.size() + 1; }
+			: gc_node(used, values.size() + 1), type_index(type), target_index(target), captures(values.begin(), values.end()) {}
+		void trace(const gc_visitor &visit) const override { trace_values(captures, visit); }
 	};
 
 	struct value_type
@@ -157,45 +116,36 @@ namespace
 		}
 	};
 
-	struct array_storage : owned_storage
+	struct array_storage : gc_node
 	{
 		std::uint32_t type_index;
 		value_type element_type;
 		std::vector<value> elements;
-		std::size_t &live_elements;
-		const std::size_t slot_count;
-		array_storage *next;
-		array_storage **previous;
 
-		array_storage(std::uint32_t index, value_type type, std::size_t count, const value &initial,
-			std::size_t &used, array_storage *&head)
-			: type_index(index), element_type(type), elements(count, initial), live_elements(used),
-			  slot_count(count), next(head), previous(&head)
-		{
-			live_elements += count;
-			if (next)
-				next->previous = &next;
-			head = this;
-		}
-
-		array_storage(const array_storage &) = delete;
-		array_storage &operator=(const array_storage &) = delete;
-		~array_storage() override
-		{
-			unlink();
-			live_elements -= slot_count;
-		}
-
-		void unlink()
-		{
-			if (!previous)
-				return;
-			*previous = next;
-			if (next)
-				next->previous = previous;
-			previous = nullptr;
-		}
+		array_storage(std::uint32_t index, value_type type, std::size_t count, const value &initial, std::size_t &used)
+			: gc_node(used, std::max(std::size_t{1}, count)), type_index(index), element_type(type), elements(count, initial) {}
+		void trace(const gc_visitor &visit) const override { trace_values(elements, visit); }
 	};
+
+	gc_node *heap_reference(const value &input)
+	{
+		return std::visit([](const auto &item) -> gc_node * {
+			using type = std::decay_t<decltype(item)>;
+			if constexpr (std::is_pointer_v<type>)
+				return item;
+			else if constexpr (std::is_same_v<type, string_value>)
+				return item.storage;
+			else
+				return nullptr;
+		}, input);
+	}
+
+	void trace_values(std::span<const value> values, const gc_visitor &visit)
+	{
+		for (const auto &item : values)
+			if (auto *node = heap_reference(item))
+				visit(node);
+	}
 
 	constexpr std::size_t max_frames = 1024;
 	constexpr std::size_t max_values = 1024 * 1024;
@@ -655,7 +605,7 @@ namespace
 
 		using pair = std::pair<const tuple_storage *, const tuple_storage *>;
 		std::set<pair> visited;
-		std::vector<pair> pending{{first->get(), second->get()}};
+		std::vector<pair> pending{{*first, *second}};
 		while (!pending.empty())
 		{
 			const auto [a, b] = pending.back();
@@ -674,7 +624,7 @@ namespace
 				const auto *y_tuple = std::get_if<tuple_ref>(&y);
 				if (!x_tuple || !y_tuple)
 					return false;
-				pending.emplace_back(x_tuple->get(), y_tuple->get());
+				pending.emplace_back(*x_tuple, *y_tuple);
 			}
 		}
 		return true;
@@ -790,19 +740,6 @@ namespace
 			call(entry);
 		}
 
-		~interpreter()
-		{
-			// A closure can capture an array that stores the closure itself.
-			// Remove the array edges at shutdown while storage counters are still alive.
-			while (_live_arrays)
-			{
-				auto *array = _live_arrays;
-				array->unlink();
-				std::vector<value> released;
-				released.swap(array->elements);
-			}
-		}
-
 		std::int32_t run()
 		{
 			for (;;)
@@ -888,12 +825,13 @@ namespace
 				case opcode::stfield_:
 				{
 					const auto input = pop();
-					auto &field = field_at(pop_as<object_ref>(), arg);
+					auto *object = pop_as<object_ref>();
+					auto &field = field_at(object, arg);
 					const auto &declaration = _module._member.entries[arg];
 					expect_type(_module, input, read_type(_module, declaration.type_index));
 					if (!declaration.is_mutable && !std::holds_alternative<std::monostate>(field))
 						invalid("cannot overwrite a const field");
-					field = input;
+					write_managed(*object, field, input);
 					break;
 				}
 				case opcode::ld_dynamic_field_:
@@ -919,7 +857,7 @@ namespace
 					const bool accepts_null = (type.object_index || type.is_dynamic()) && reference && !*reference;
 					if (!accepts_null && !matches_type(input, type))
 						invalid("value does not match the dynamic field type");
-					field_at(object, index) = std::move(input);
+					write_managed(*object, field_at(object, index), std::move(input));
 					break;
 				}
 				case opcode::cast_:
@@ -990,7 +928,7 @@ namespace
 					const auto index = pop_as<std::int32_t>();
 					const auto array = pop_as<array_ref>();
 					expect_type(_module, input, array->element_type);
-					element_at(array, index) = input;
+					write_managed(*array, element_at(array, index), input);
 					break;
 				}
 				case opcode::newtuple_: allocate_tuple(arg); break;
@@ -1078,6 +1016,60 @@ namespace
 		}
 
 	private:
+		void prepare_allocation(std::size_t cost, const std::size_t &used, std::size_t limit,
+			const char *failure, std::span<const value> extra_roots = {})
+		{
+			if (cost > limit)
+				invalid(failure);
+			const bool near_limit = cost > limit - used;
+			if (near_limit || _allocation_debt >= _collection_threshold)
+			{
+				// Allocation is the only safepoint. Slots and pending exception values
+				// remain rooted until the allocating instruction has finished.
+				_heap.collect([&](const gc_visitor &visit) {
+					trace_values(_globals, visit);
+					trace_values(_stack, visit);
+					trace_values(extra_roots, visit);
+					for (const auto &frame : _frames)
+					{
+						trace_values(frame.arguments, visit);
+						trace_values(frame.locals, visit);
+						for (const auto &cleanup : frame.cleanups)
+							if (cleanup.exception)
+								visit(heap_reference(*cleanup.exception));
+					}
+				}, near_limit);
+				const auto live = _object_slots + _array_slots + _tuple_slots + _closure_slots + _string_bytes;
+				_collection_threshold = std::max(std::size_t{1024}, live / 2);
+				_allocation_debt = 0;
+			}
+			if (cost > limit - used)
+				invalid(failure);
+			_allocation_debt += cost;
+		}
+
+		template<class Storage>
+		Storage *keep(std::unique_ptr<Storage> node)
+		{
+			auto *result = node.get();
+			_heap.add(std::move(node));
+			return result;
+		}
+
+		void write_managed(gc_node &owner, value &destination, value input)
+		{
+			_heap.write_barrier(owner, heap_reference(input));
+			destination = std::move(input);
+		}
+
+		string_storage *allocate_string(std::string_view left, std::string_view right,
+			std::span<const value> extra_roots = {})
+		{
+			prepare_allocation(left.size() + right.size(), _string_bytes, module::max_file_size,
+				"string allocation limit exceeded", extra_roots);
+			return keep(std::make_unique<string_storage>(left, right, _string_bytes));
+		}
+
 		object_ref pop_dynamic_object()
 		{
 			const auto input = pop();
@@ -1147,7 +1139,7 @@ namespace
 			if (depth >= max_inheritance_depth)
 				invalid("reflected type nesting limit exceeded");
 			const auto append = [&](std::string_view part) {
-				if (part.size() > module::max_file_size - _string_bytes - text.size())
+				if (part.size() > module::max_file_size - text.size())
 					invalid("string allocation limit exceeded");
 				text.append(part);
 			};
@@ -1214,7 +1206,7 @@ namespace
 			}
 			std::string text;
 			append_type_name(text, type_of(input), 0);
-			auto storage = std::make_shared<string_storage>(text, std::string_view{}, _string_bytes);
+			auto *storage = allocate_string(text, {});
 			push(string_value{storage->text, storage});
 		}
 
@@ -1385,10 +1377,8 @@ namespace
 				invalid("cannot instantiate abstract class");
 			const auto &layout = class_type(_module, index).member_indices;
 			const auto slots = layout.size() + 1;
-			if (slots > max_values - _object_slots)
-				invalid("object allocation limit exceeded");
-			auto object = std::make_unique<object_storage>();
-			object->type_index = index;
+			prepare_allocation(slots, _object_slots, max_values, "object allocation limit exceeded");
+			auto object = std::make_unique<object_storage>(index, layout.size(), _object_slots);
 			for (auto member : layout)
 			{
 				const auto &field = _module._member.entries[member];
@@ -1398,10 +1388,7 @@ namespace
 				else
 					object->fields.push_back(default_value(type));
 			}
-			auto *result = object.get();
-			_objects.push_back(std::move(object));
-			_object_slots += slots;
-			return result;
+			return keep(std::move(object));
 		}
 
 		value &field_at(object_ref object, std::uint32_t index)
@@ -1487,13 +1474,10 @@ namespace
 			if (length < 0)
 				invalid("array length cannot be negative");
 			const auto count = static_cast<std::size_t>(length);
-			if (count > max_values - _array_slots)
-				invalid("array allocation limit exceeded");
+			prepare_allocation(std::max(std::size_t{1}, count), _array_slots, max_values, "array allocation limit exceeded");
 			const auto &layout = std::get<module::type_section::array_type>(_module._type.entries[index].info);
 			const auto type = read_type(_module, layout.type_index);
-			array_ref array(new array_storage(index, type, count, default_value(type), _array_slots, _live_arrays),
-				delete_owned_storage{});
-			push(std::move(array));
+			push(keep(std::make_unique<array_storage>(index, type, count, default_value(type), _array_slots)));
 		}
 
 		void allocate_tuple(std::uint32_t index)
@@ -1502,15 +1486,14 @@ namespace
 			const auto count = layout.element_types.size();
 			if (count > _stack.size() - _frames.back().stack_base)
 				invalid("not enough operands to construct tuple");
-			if (count > max_values - _tuple_slots)
-				invalid("tuple allocation limit exceeded");
+			prepare_allocation(count, _tuple_slots, max_values, "tuple allocation limit exceeded");
 			const auto base = _stack.size() - count;
 			const auto elements = std::span<const value>(_stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, elements[i], read_type(_module, layout.element_types[i]));
-			tuple_ref tuple(new tuple_storage(index, elements, _tuple_slots), delete_owned_storage{});
+			auto *tuple = keep(std::make_unique<tuple_storage>(index, elements, _tuple_slots));
 			_stack.resize(base);
-			push(std::move(tuple));
+			push(tuple);
 		}
 
 		void allocate_closure(std::uint32_t target_index, std::uint32_t type_index)
@@ -1526,16 +1509,14 @@ namespace
 					invalid("closure target does not match the function signature");
 			if (count > _stack.size() - _frames.back().stack_base)
 				invalid("not enough operands to capture");
-			if (count + 1 > max_values - _closure_slots)
-				invalid("closure allocation limit exceeded");
+			prepare_allocation(count + 1, _closure_slots, max_values, "closure allocation limit exceeded");
 			const auto base = _stack.size() - count;
 			const auto captures = std::span<const value>(_stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, captures[i], target.parameters[i]);
-			closure_ref closure(new closure_storage(type_index, target_index, captures, _closure_slots),
-				delete_owned_storage{});
+			auto *closure = keep(std::make_unique<closure_storage>(type_index, target_index, captures, _closure_slots));
 			_stack.resize(base);
-			push(std::move(closure));
+			push(closure);
 		}
 
 		void call_indirect(std::uint32_t type_index)
@@ -1607,10 +1588,8 @@ namespace
 				push(left.text.empty() ? right : left);
 				return;
 			}
-			constexpr auto max_string_bytes = module::max_file_size;
-			if (left.text.size() + right.text.size() > max_string_bytes - _string_bytes)
-				invalid("string allocation limit exceeded");
-			auto storage = std::make_shared<string_storage>(left.text, right.text, _string_bytes);
+			const std::array<value, 2> operands{left, right};
+			auto *storage = allocate_string(left.text, right.text, operands);
 			push(string_value{storage->text, storage});
 		}
 
@@ -1807,13 +1786,13 @@ namespace
 		std::vector<bool> _abstract_classes;
 		std::vector<bool> _public_fields;
 		std::size_t _object_slots = 0;
-		// Shared storage updates these counters when its last reference is released.
 		std::size_t _array_slots = 0;
-		array_storage *_live_arrays = nullptr;
 		std::size_t _string_bytes = 0;
 		std::size_t _tuple_slots = 0;
 		std::size_t _closure_slots = 0;
-		std::vector<std::unique_ptr<object_storage>> _objects;
+		gc_heap _heap;
+		std::size_t _allocation_debt = 0;
+		std::size_t _collection_threshold = 1024;
 		std::vector<value_type> _global_types;
 		std::vector<value> _globals;
 		std::vector<frame> _frames;
