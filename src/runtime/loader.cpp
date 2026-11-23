@@ -63,10 +63,18 @@ namespace
 
 	struct module_indices
 	{
-		index_range strings, types, functions, code, tables, globals, members;
+		struct type_indices
+		{
+			std::vector<std::uint32_t> values;
+			std::uint32_t operator()(std::uint32_t index) const { return values.at(index); }
+			std::uint32_t optional(std::uint32_t index) const { return index == no_module_index ? index : (*this)(index); }
+		};
+		index_range strings;
+		type_indices types;
+		index_range functions, code, tables, globals, members;
 	};
 
-	void remap(std::vector<std::uint32_t> &list, index_range indices)
+	void remap(std::vector<std::uint32_t> &list, const auto &indices)
 	{
 		for (auto &id : list)
 			id = indices(id);
@@ -164,8 +172,9 @@ namespace
 			if (!entry || module_function_record(root, module_initializer_section_name))
 				throw std::runtime_error("library module has no executable entry function");
 			_loaded.try_emplace(std::filesystem::canonical(path));
-			const auto imports = resolve_imports(root, path, 0);
-			const auto indices = append_module(root, path, imports);
+			module_interface_reader reader(root, _type_pool);
+			const auto imports = resolve_imports(root, path, 0, reader);
+			const auto indices = append_module(root, path, imports, reader);
 			const auto linked_entry = append_entry(indices.functions(*entry));
 			_result->_custom.entries.push_back({std::string(entry_section_name), {}});
 			module::write_u32(_result->_custom.entries.back().data, linked_entry);
@@ -206,9 +215,10 @@ namespace
 			if (size > 4 * module::max_file_size - _decoded_size)
 				throw std::runtime_error("linked xlang modules exceed 64 MiB");
 			_decoded_size += size;
-			const auto exports = module_exports(*input);
-			const auto imports = resolve_imports(*input, path, depth);
-			const auto indices = append_module(*input, path, imports);
+			module_interface_reader reader(*input, _type_pool);
+			const auto exports = reader.exports();
+			const auto imports = resolve_imports(*input, path, depth, reader);
+			const auto indices = append_module(*input, path, imports, reader);
 			_initializers.push_back(indices.functions(exports.initializer));
 			for (const auto &symbol : exports.functions)
 				result.functions.emplace(symbol_key{symbol.name, symbol.signature, symbol.is_async}, indices.functions(symbol.index));
@@ -222,7 +232,7 @@ namespace
 			return result;
 		}
 
-		bindings resolve_imports(const module &input, const fs_path &path, unsigned depth)
+		bindings resolve_imports(const module &input, const fs_path &path, unsigned depth, module_interface_reader &reader)
 		{
 			if (input._version != module_version || !input._data.entries.empty())
 				throw std::runtime_error("unsupported xlang module version or data section");
@@ -243,7 +253,8 @@ namespace
 						if (item.type == kind::global_)
 						{
 							const auto target = symbols.globals.find(symbol);
-							if (target == symbols.globals.end() || target->second.first != module_global_type(input, item.index))
+							const auto signature = reader.global_signature(item.index);
+							if (!signature || target == symbols.globals.end() || target->second.first != *signature)
 								throw std::runtime_error("no compatible global export for '" + symbol + "'");
 							if (!result.globals.emplace(item.index, target->second.second).second)
 								throw std::runtime_error("duplicate module global import");
@@ -251,12 +262,13 @@ namespace
 						}
 						if (item.type != kind::function_ && item.type != kind::async_function_)
 							throw std::runtime_error("unsupported module import kind");
-						const auto signature = module_function_signature(input, item.index);
-						const auto target = symbols.functions.find({symbol, signature, item.type == kind::async_function_});
+						const auto signature = reader.function_signature(item.index);
+						const auto target = signature ? symbols.functions.find({symbol, *signature, item.type == kind::async_function_})
+							: symbols.functions.end();
 						if (target == symbols.functions.end())
 							throw std::runtime_error("no compatible export for '" + symbol + "'");
 						const auto code = input._function.entries.at(item.index).code_index;
-						if (!result.functions.emplace(code, std::pair{target->second, signature.parameters.size()}).second)
+						if (!result.functions.emplace(code, std::pair{target->second, signature->parameters.size()}).second)
 							throw std::runtime_error("duplicate module function import");
 					}
 				}
@@ -268,11 +280,29 @@ namespace
 			return result;
 		}
 
-		module_indices append_module(module &input, const fs_path &path, const bindings &imports)
+		module_indices::type_indices type_indices_for(const module &input, module_interface_reader &reader)
+		{
+			const auto range = index_of(_result->_type.entries, input._type.entries);
+			module_indices::type_indices indices;
+			indices.values.reserve(range.count);
+			for (std::uint32_t local = 0; local < range.count; ++local)
+			{
+				auto linked = range(local);
+				const auto &info = input._type.entries[local].info;
+				if (std::holds_alternative<module::type_section::array_type>(info) ||
+					std::holds_alternative<module::type_section::tuple_type>(info))
+					if (auto shape = reader.type(local))
+						linked = _canonical_types.try_emplace(std::move(shape), linked).first->second;
+				indices.values.push_back(linked);
+			}
+			return indices;
+		}
+
+		module_indices append_module(module &input, const fs_path &path, const bindings &imports, module_interface_reader &reader)
 		{
 			auto &out = *_result;
 			const module_indices indices{
-				index_of(out._string.strings, input._string.strings), index_of(out._type.entries, input._type.entries),
+				index_of(out._string.strings, input._string.strings), type_indices_for(input, reader),
 				index_of(out._function.entries, input._function.entries), index_of(out._code.entries, input._code.entries),
 				index_of(out._vtable.entries, input._vtable.entries), index_of(out._global.entries, input._global.entries),
 				index_of(out._member.entries, input._member.entries)};
@@ -340,7 +370,8 @@ namespace
 				{
 					std::uint32_t index;
 					offset += module::read_u32(record.data, offset, index);
-					module::write_u32(dest, (foreign ? indices.functions : abstract ? indices.types : indices.members)(index));
+				const auto linked = foreign ? indices.functions(index) : abstract ? indices.types(index) : indices.members(index);
+				module::write_u32(dest, linked);
 					if (foreign)
 					{
 						std::uint32_t library, symbol;
@@ -390,6 +421,8 @@ namespace
 		fs_path _root_directory;
 		std::size_t _decoded_size;
 		std::shared_ptr<module> _result = std::make_shared<module>();
+		module_type_pool _type_pool;
+		std::map<module_type_ref, std::uint32_t> _canonical_types;
 		std::map<fs_path, library> _loaded;
 		std::map<std::string, std::vector<std::byte>> _metadata;
 		std::vector<std::uint32_t> _initializers;

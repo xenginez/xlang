@@ -122,3 +122,60 @@ expect_command(0 "" "^$" "${XC}" --library cycle_a.x)
 file(WRITE "${work}/cycle_app.x" "import \"./cycle_a.xmod\", type=module as dependency; func main() {}")
 expect_command(0 "" "^$" "${XC}" cycle_app.x)
 expect_command(1 "" "cyclic xlang module import" "${X}" run cycle_app.xmod)
+
+file(MAKE_DIRECTORY "${work}/aggregate")
+file(WRITE "${work}/aggregate/lib.x" [=[
+using Vector = int32[];
+public var const numbers: Vector = [1, 2];
+public func read() -> int32 { return numbers[0]; }
+public func update(items: Vector, n: int32) -> Vector, bool {
+	items[0] += n;
+	return items, true;
+}
+public func unpack(pair: (int32[][], bool)) -> int32[][] {
+	var grid: int32[][] = [];
+	var enabled = false;
+	tuple(grid, enabled) = pair;
+	if (enabled) { return grid; }
+	return [];
+}
+class Marker {}
+public func marker() -> object { return new Marker(); }
+public func accepts(value: object) -> bool { return value is Marker; }
+]=])
+file(WRITE "${work}/aggregate/other.x" [=[
+class Marker {}
+public func marker() -> object { return new Marker(); }
+]=])
+file(WRITE "${work}/aggregate/app.x" [=[
+import "./lib.xmod", type=module as lib;
+import "./other.xmod", type=module as other;
+func main() -> int32 {
+	if (!lib.accepts(lib.marker()) || lib.accepts(other.marker())) { return 0; }
+	lib.numbers[0] = 20;
+	if (lib.read() != 20) { return 0; }
+	var input: int32[] = [1];
+	var output = lib.update(input, lib.numbers[0]);
+	if (output != (input, true) || input[0] != 21) { return 0; }
+	var nested: int32[][] = [input, lib.numbers];
+	var roundtrip = lib.unpack((nested, true));
+	var boxed: object = roundtrip;
+	if (!(boxed is int32[][]) || roundtrip != nested) { return 0; }
+	return roundtrip[0][0] + input[0];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" --library aggregate/lib.x)
+expect_command(0 "" "^$" "${XC}" --library aggregate/other.x)
+expect_command(0 "" "^$" "${XC}" aggregate/app.x)
+expect_command(42 "" "^$" "${X}" run aggregate/app.xmod)
+
+file(WRITE "${work}/aggregate/shape.x" "public func read() -> (int32[], bool) { return ([42], true); }")
+file(WRITE "${work}/aggregate/shape_app.x" [=[
+import "./shape.xmod", type=module as shape;
+func main() { shape.read(); }
+]=])
+expect_command(0 "" "^$" "${XC}" --library aggregate/shape.x)
+expect_command(0 "" "^$" "${XC}" aggregate/shape_app.x)
+file(WRITE "${work}/aggregate/shape.x" "public func read() -> (int32[], int32) { return ([42], 1); }")
+expect_command(0 "" "^$" "${XC}" --library aggregate/shape.x)
+expect_command(1 "" "no compatible export for 'read'" "${X}" run aggregate/shape_app.xmod)

@@ -1,8 +1,7 @@
 #include "module_interface.h"
 
-#include <set>
+#include <algorithm>
 #include <stdexcept>
-#include <tuple>
 
 #include "bytecode.h"
 #include "module_file.h"
@@ -25,24 +24,80 @@ namespace
 		return found;
 	}
 
-	basetype_t signature_type(const module &mod, std::uint32_t index)
+	std::optional<basetype_t> primitive_type(std::string_view name)
 	{
-		const auto *base = std::get_if<module::type_section::base_type>(&mod._type.entries.at(index).info);
-		if (base)
-		{
-			const auto &name = mod._string.strings.at(base->name);
-			for (const auto &format : integer_formats)
-				if (name == format.name)
-					return format.type;
-			for (const auto &format : floating_formats)
-				if (name == format.name)
-					return format.type;
-			if (name == "bool") return basetype_t::bool_;
-			if (name == "string") return basetype_t::string_;
-			if (name == "object") return basetype_t::object_;
-		}
-	throw std::runtime_error("module exports require primitive types");
+		for (const auto &format : integer_formats)
+			if (name == format.name)
+				return format.type;
+		for (const auto &format : floating_formats)
+			if (name == format.name)
+				return format.type;
+		if (name == "bool") return basetype_t::bool_;
+		if (name == "string") return basetype_t::string_;
+		if (name == "object") return basetype_t::object_;
+		return {};
 	}
+}
+
+x::module_type_ref x::module_type_pool::intern(module_type type)
+{
+	return *_types.insert(std::make_shared<const module_type>(std::move(type))).first;
+}
+
+x::module_interface_reader::module_interface_reader(const module &mod, module_type_pool &pool)
+	: _module(mod), _pool(pool), _cache(mod._type.entries.size()) {}
+
+x::module_type_ref x::module_interface_reader::type(std::uint32_t index)
+{
+	return read_type(index, 0);
+}
+
+x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, std::size_t depth)
+{
+	using types = module::type_section;
+	auto &entry = _cache.at(index);
+	if (entry.status == state::visiting || depth > max_inheritance_depth)
+		throw std::runtime_error("invalid or excessively nested module type");
+	if (entry.status == state::complete)
+		return entry.type;
+	entry.status = state::visiting;
+	const auto &info = _module._type.entries[index].info;
+	if (const auto *base = std::get_if<types::base_type>(&info))
+	{
+		if (const auto scalar = primitive_type(_module._string.strings.at(base->name)))
+			entry.type = _pool.intern({module_type_kind::primitive, *scalar});
+	}
+	else if (const auto *array = std::get_if<types::array_type>(&info))
+	{
+		if (array->dimensions != 1)
+			throw std::runtime_error("unsupported module array dimensions");
+		entry.type = read_children(module_type_kind::array, std::span(&array->type_index, 1), depth);
+	}
+	else if (const auto *tuple = std::get_if<types::tuple_type>(&info))
+	{
+		if (tuple->element_types.size() < 2)
+			throw std::runtime_error("invalid module tuple size");
+		entry.type = read_children(module_type_kind::tuple, tuple->element_types, depth);
+	}
+	entry.status = state::complete;
+	return entry.type;
+}
+
+x::module_type_ref x::module_interface_reader::read_children(module_type_kind kind,
+	std::span<const std::uint32_t> children, std::size_t depth)
+{
+	module_type result{kind};
+	for (auto index : children)
+	{
+		auto child = read_type(index, depth + 1);
+		if (!child)
+			return {};
+		result.depth = std::max(result.depth, child->depth + 1);
+		result.children.push_back(std::move(child));
+	}
+	if (result.depth > max_inheritance_depth)
+		throw std::runtime_error("module type nesting limit exceeded");
+	return _pool.intern(std::move(result));
 }
 
 std::optional<std::uint32_t> x::module_function_record(const module &mod, std::string_view name)
@@ -59,39 +114,49 @@ std::optional<std::uint32_t> x::module_function_record(const module &mod, std::s
 	return index;
 }
 
-x::module_signature x::module_function_signature(const module &mod, std::uint32_t index)
+std::optional<x::module_signature> x::module_interface_reader::function_signature(std::uint32_t index)
 {
-	const auto &entry = mod._function.entries.at(index);
-	const auto *sig = std::get_if<module::type_section::function_type>(&mod._type.entries.at(entry.type_index).info);
+	const auto &entry = _module._function.entries.at(index);
+	const auto *sig = std::get_if<module::type_section::function_type>(&_module._type.entries.at(entry.type_index).info);
 	if (!sig || sig->results.size() > 1)
 		throw std::runtime_error("invalid module function signature");
 	module_signature result;
 	for (auto param : sig->params)
-		result.parameters.push_back(signature_type(mod, param));
+	{
+		auto parameter = type(param);
+		if (!parameter)
+			return {};
+		result.parameters.push_back(std::move(parameter));
+	}
 	if (!sig->results.empty())
-		result.result = signature_type(mod, sig->results.front());
+	{
+		result.result = type(sig->results.front());
+		if (!result.result)
+			return {};
+	}
 	return result;
 }
 
-x::module_global_signature x::module_global_type(const module &mod, std::uint32_t index)
+std::optional<x::module_global_signature> x::module_interface_reader::global_signature(std::uint32_t index)
 {
-	const auto &global = mod._global.entries.at(index);
+	const auto &global = _module._global.entries.at(index);
 	if (global.is_thread || global.data_index != no_module_index)
 		throw std::runtime_error("invalid module global metadata");
-	return {signature_type(mod, global.type_index), global.is_mutable};
+	if (auto shape = type(global.type_index))
+		return module_global_signature{std::move(shape), global.is_mutable};
+	return {};
 }
 
-static std::vector<x::module_function_export> read_functions(const x::module &mod, std::uint32_t initializer)
+std::vector<x::module_function_export> x::module_interface_reader::read_functions(std::uint32_t initializer)
 {
-	using namespace x;
 	std::vector<module_function_export> result;
-	const auto *section = find_record(mod, function_exports_section_name);
+	const auto *section = find_record(_module, function_exports_section_name);
 	if (!section)
 		return result;
 	constexpr auto record_size = 2 * sizeof(std::uint32_t) + sizeof(std::uint8_t);
 	if (section->data.size() % record_size != 0)
 		throw std::runtime_error("invalid module function export records");
-	std::set<std::pair<std::string, std::vector<basetype_t>>> names;
+	std::set<std::pair<std::string, std::vector<module_type_ref>>> names;
 	std::set<std::uint32_t> indices;
 	for (int offset = 0; static_cast<std::size_t>(offset) < section->data.size();)
 	{
@@ -100,21 +165,20 @@ static std::vector<x::module_function_export> read_functions(const x::module &mo
 		offset += module::read_u32(section->data, offset, name_index);
 		offset += module::read_u32(section->data, offset, function_index);
 		offset += module::read_u8(section->data, offset, flags);
-		const auto &name = mod._string.strings.at(name_index);
-		auto signature = module_function_signature(mod, function_index);
-		if (name.empty() || name.find('\0') != std::string::npos || flags > 1 || function_index == initializer ||
-			!indices.insert(function_index).second || !names.emplace(name, signature.parameters).second)
+		const auto &name = _module._string.strings.at(name_index);
+		auto signature = function_signature(function_index);
+		if (!signature || name.empty() || name.find('\0') != std::string::npos || flags > 1 || function_index == initializer ||
+			!indices.insert(function_index).second || !names.emplace(name, signature->parameters).second)
 			throw std::runtime_error("invalid or duplicate module function export");
-		result.push_back({name, std::move(signature), function_index, flags != 0});
+		result.push_back({name, std::move(*signature), function_index, flags != 0});
 	}
 	return result;
 }
 
-static std::vector<x::module_global_export> read_globals(const x::module &mod)
+std::vector<x::module_global_export> x::module_interface_reader::read_globals()
 {
-	using namespace x;
 	std::vector<module_global_export> result;
-	const auto *section = find_record(mod, global_exports_section_name);
+	const auto *section = find_record(_module, global_exports_section_name);
 	if (!section)
 		return result;
 	if (section->data.size() % (2 * sizeof(std::uint32_t)) != 0)
@@ -126,22 +190,23 @@ static std::vector<x::module_global_export> read_globals(const x::module &mod)
 		std::uint32_t name_index, global_index;
 		offset += module::read_u32(section->data, offset, name_index);
 		offset += module::read_u32(section->data, offset, global_index);
-		const auto &name = mod._string.strings.at(name_index);
-		if (name.empty() || name.find('\0') != std::string::npos ||
+		const auto &name = _module._string.strings.at(name_index);
+		auto signature = global_signature(global_index);
+		if (!signature || name.empty() || name.find('\0') != std::string::npos ||
 			!indices.insert(global_index).second || !names.insert(name).second)
 			throw std::runtime_error("invalid or duplicate module global export");
-		result.push_back({name, module_global_type(mod, global_index), global_index});
+		result.push_back({name, std::move(*signature), global_index});
 	}
 	return result;
 }
 
-x::module_library_interface x::module_exports(const module &mod)
+x::module_library_interface x::module_interface_reader::exports()
 {
-	const auto initializer = module_function_record(mod, module_initializer_section_name);
-	if (!initializer || module_function_record(mod, entry_section_name) ||
-		module_function_signature(mod, *initializer) != module_signature{})
+	const auto initializer = module_function_record(_module, module_initializer_section_name);
+	if (!initializer || module_function_record(_module, entry_section_name) ||
+		function_signature(*initializer) != module_signature{})
 		throw std::runtime_error("expected an xlang library module");
-	return {*initializer, read_functions(mod, *initializer), read_globals(mod)};
+	return {*initializer, read_functions(*initializer), read_globals()};
 }
 
 std::filesystem::path x::relative_module_path(std::string_view name)

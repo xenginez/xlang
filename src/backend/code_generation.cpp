@@ -9,6 +9,7 @@
 #include "common/bytecode.h"
 #include "common/mir_node.h"
 #include "common/module.h"
+#include "common/module_interface.h"
 #include "common/numeric.h"
 
 namespace
@@ -67,27 +68,7 @@ namespace
 			auto &entry = _module._custom.entries.emplace_back();
 			entry.name = mir.entry ? entry_section_name : module_initializer_section_name;
 			module::write_u32(entry.data, _functions.at(mir.entry ? mir.entry : mir.initializer));
-			if (!mir.function_exports.empty())
-			{
-				auto &exports = _module._custom.entries.emplace_back();
-				exports.name = function_exports_section_name;
-				for (const auto &[name, function] : mir.function_exports)
-				{
-					module::write_u32(exports.data, string_index(name));
-					module::write_u32(exports.data, _functions.at(function));
-					module::write_u8(exports.data, function->is_async);
-				}
-			}
-			if (!mir.global_exports.empty())
-			{
-				auto &exports = _module._custom.entries.emplace_back();
-				exports.name = global_exports_section_name;
-				for (const auto &[name, index] : mir.global_exports)
-				{
-					module::write_u32(exports.data, string_index(name));
-					module::write_u32(exports.data, index);
-				}
-			}
+			write_exports(mir);
 
 			for (const auto &function : mir.functions)
 				write_function(*function);
@@ -97,6 +78,36 @@ namespace
 		x::module result() { return std::move(_module); }
 
 	private:
+		void write_exports(const mir_module &mir)
+		{
+			if (mir.function_exports.empty() && mir.global_exports.empty())
+				return;
+			module_type_pool types;
+			module_interface_reader reader(_module, types);
+			module::custom_section::entry functions{std::string(function_exports_section_name), {}};
+			module::custom_section::entry globals{std::string(global_exports_section_name), {}};
+			for (const auto &[name, function] : mir.function_exports)
+			{
+				const auto index = _functions.at(function);
+				if (reader.function_signature(index))
+				{
+					module::write_u32(functions.data, string_index(name));
+					module::write_u32(functions.data, index);
+					module::write_u8(functions.data, function->is_async);
+				}
+			}
+			for (const auto &[name, index] : mir.global_exports)
+				if (reader.global_signature(index))
+				{
+					module::write_u32(globals.data, string_index(name));
+					module::write_u32(globals.data, index);
+				}
+			if (!functions.data.empty())
+				_module._custom.entries.push_back(std::move(functions));
+			if (!globals.data.empty())
+				_module._custom.entries.push_back(std::move(globals));
+		}
+
 		std::uint32_t call_target(const mir_function *function)
 		{
 			if (!function->imported_module.empty())

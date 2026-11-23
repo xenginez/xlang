@@ -47,7 +47,7 @@ namespace
 				const auto compiled = module::load_from_memory(read_file(file));
 				if (!compiled || compiled->_version != module_version)
 					throw std::runtime_error("invalid or unsupported xlang library module");
-				exports = std::make_shared<const module_library_interface>(module_exports(*compiled));
+				exports = std::make_shared<const module_library_interface>(module_interface_reader(*compiled, _export_types).exports());
 			}
 			const auto utf8 = relative.generic_u8string();
 			return {std::string(utf8.begin(), utf8.end()), file, exports};
@@ -161,6 +161,7 @@ namespace
 
 		std::map<std::filesystem::path, file_record> _files;
 		std::filesystem::path _root_directory;
+		module_type_pool _export_types;
 		std::map<std::filesystem::path, std::shared_ptr<const module_library_interface>> _library_exports;
 		std::vector<source_module> _sources;
 		std::size_t _source_bytes = 0;

@@ -747,6 +747,34 @@ namespace
 			overloads.push_back(function.get());
 		}
 
+		std::shared_ptr<hir_type> imported_type(const ast_node &source, const module_type_ref &shape)
+		{
+			if (!shape)
+				return _module->type_void;
+			if (const auto known = _imported_types.find(shape.get()); known != _imported_types.end())
+				return known->second;
+			std::shared_ptr<hir_type> result;
+			switch (shape->kind)
+			{
+			case module_type_kind::primitive:
+				result = type(base_type(shape->primitive, source.line(), source.column()), false);
+				break;
+			case module_type_kind::array:
+				result = array_type_for(source, imported_type(source, shape->children.front()));
+				break;
+			case module_type_kind::tuple:
+			{
+				std::vector<std::shared_ptr<hir_type>> elements;
+				for (const auto &child : shape->children)
+					elements.push_back(imported_type(source, child));
+				result = tuple_type_for(source, elements);
+				break;
+			}
+			}
+			_imported_types.emplace(shape.get(), result);
+			return result;
+		}
+
 		void declare_module_import(const import_node &declaration)
 		{
 			const auto &library = _sources[_source_index].binary_libraries.at(declaration.alias);
@@ -762,12 +790,12 @@ namespace
 				function->is_async = symbol.is_async;
 				function->imported_module = library.runtime_path;
 				function->imported_symbol = symbol.name;
-				function->return_type = type(base_type(symbol.signature.result, declaration.line(), declaration.column()), true);
-				for (auto parameter_type : symbol.signature.parameters)
+				function->return_type = imported_type(declaration, symbol.signature.result);
+				for (const auto &parameter_type : symbol.signature.parameters)
 				{
 					auto parameter = at<hir_parameter>(declaration);
 					parameter->index = static_cast<std::uint32_t>(function->parameters.size());
-					parameter->type = type(base_type(parameter_type, declaration.line(), declaration.column()), false);
+					parameter->type = imported_type(declaration, parameter_type);
 					function->parameters.push_back(std::move(parameter));
 				}
 				_module_functions[_source_index][name].push_back(function.get());
@@ -777,7 +805,7 @@ namespace
 			{
 				auto slot = at<hir_local_stmt>(declaration);
 				slot->name = declaration.alias + "." + symbol.name;
-				slot->type = type(base_type(symbol.signature.type, declaration.line(), declaration.column()), false);
+				slot->type = imported_type(declaration, symbol.signature.type);
 				slot->access = access_modifier_t::public_;
 				slot->qualified = symbol.signature.is_mutable ? qualified_t::none_ : qualified_t::const_;
 				slot->imported_module = library.runtime_path;
@@ -837,13 +865,11 @@ namespace
 				if (name.find(' ') != std::string::npos)
 					continue; // Operators do not have an importable function name.
 				for (auto *function : overloads)
-					if (function->access == access_modifier_t::public_ && function->return_type->is_base() &&
-						std::all_of(function->parameters.begin(), function->parameters.end(),
-							[](const auto &parameter) { return parameter->type->is_base(); }))
+					if (function->access == access_modifier_t::public_)
 						_module->function_exports.emplace_back(name, function);
 			}
 			for (const auto &[name, slot] : _globals.front())
-				if (slot->access == access_modifier_t::public_ && slot->type->is_base())
+				if (slot->access == access_modifier_t::public_)
 					_module->global_exports.emplace_back(name, slot);
 		}
 
@@ -3030,6 +3056,7 @@ namespace
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, overload_set>> _module_functions;
+		std::map<const module_type *, std::shared_ptr<hir_type>> _imported_types;
 		std::set<std::string> _import_paths;
 		std::vector<std::map<std::string, named_type>> _named_types;
 		std::vector<std::map<std::string, function_template>> _function_templates;
