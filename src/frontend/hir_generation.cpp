@@ -1549,6 +1549,8 @@ namespace
 				case operator_t::assign_: break;
 				case operator_t::addassign_: case operator_t::subassign_: case operator_t::mulassign_:
 				case operator_t::divassign_: case operator_t::modassign_:
+				case operator_t::andassign_: case operator_t::orassign_: case operator_t::xorassign_:
+				case operator_t::sleftassign_: case operator_t::srightassign_:
 					require_type(source, node->result_type, _module->type_int32);
 					break;
 				default:
@@ -1594,7 +1596,7 @@ namespace
 				if (!node->operand->is_lvalue)
 					fail(input, "increment or decrement requires a mutable variable, field or array element");
 				[[fallthrough]];
-			case operator_t::add_: case operator_t::sub_:
+			case operator_t::add_: case operator_t::sub_: case operator_t::bitnot_:
 				node->result_type = _module->type_int32;
 				break;
 			default:
@@ -1626,6 +1628,8 @@ namespace
 			{
 			case operator_t::add_: case operator_t::sub_: case operator_t::mul_:
 			case operator_t::div_: case operator_t::mod_:
+			case operator_t::bitand_: case operator_t::bitor_: case operator_t::bitxor_:
+			case operator_t::sleft_: case operator_t::sright_:
 				require_type(input, type, _module->type_int32);
 				node->result_type = type;
 				break;

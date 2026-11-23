@@ -279,6 +279,12 @@ namespace
 				case instruction::inst_div: return opcode::div_i32_;
 				case instruction::inst_mod: return opcode::mod_i32_;
 				case instruction::inst_neg: return opcode::neg_i32_;
+				case instruction::inst_and: return opcode::and_;
+				case instruction::inst_or: return opcode::or_;
+				case instruction::inst_xor: return opcode::xor_;
+				case instruction::inst_not: return opcode::not_;
+				case instruction::inst_shl: return opcode::shl_;
+				case instruction::inst_shr: return opcode::shr_;
 				case instruction::inst_eq: return opcode::eq_;
 				case instruction::inst_ne: return opcode::ne_;
 				case instruction::inst_lt: return opcode::lt_;

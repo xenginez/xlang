@@ -334,6 +334,11 @@ namespace
 			case operator_t::mul_: case operator_t::mulassign_: return _builder.create_mul(left, right)->result;
 			case operator_t::div_: case operator_t::divassign_: return _builder.create_div(left, right)->result;
 			case operator_t::mod_: case operator_t::modassign_: return _builder.create_mod(left, right)->result;
+			case operator_t::bitand_: case operator_t::andassign_: return _builder.create_and(left, right)->result;
+			case operator_t::bitor_: case operator_t::orassign_: return _builder.create_or(left, right)->result;
+			case operator_t::bitxor_: case operator_t::xorassign_: return _builder.create_xor(left, right)->result;
+			case operator_t::sleft_: case operator_t::sleftassign_: return _builder.create_shl(left, right)->result;
+			case operator_t::sright_: case operator_t::srightassign_: return _builder.create_shr(left, right)->result;
 			case operator_t::equal_: return _builder.create_eq(left, right)->result;
 			case operator_t::notequal_: return _builder.create_ne(left, right)->result;
 			case operator_t::less_: return _builder.create_lt(left, right)->result;
@@ -483,6 +488,7 @@ namespace
 				{
 				case operator_t::add_: return value;
 				case operator_t::sub_: return _builder.create_neg(value)->result;
+				case operator_t::bitnot_: return _builder.create_not(value)->result;
 				case operator_t::not_: return _builder.create_eq(value, _builder.create_const_bool(false))->result;
 				default: throw std::logic_error("unsupported HIR unary operator in MIR generation");
 				}

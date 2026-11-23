@@ -953,3 +953,32 @@ interface B : A {}
 func main() { var parent: A = null; var child: B = parent; }
 ]=])
 expect_command(1 "" "expected B, got A" "${XC}" implicit_interface_downcast.x)
+
+file(WRITE "${work}/bitwise.x" [=[
+func main() -> int32 {
+	var masks = [0];
+	var i = 0;
+	masks[i++] |= 42;
+	masks[0] ^= 2;
+	masks[0] &= ~1;
+	masks[0] <<= 2;
+	masks[0] >>= 1;
+	if (i == 1 && (-8 >> 2) == -2 && (10 ^ 8 | 4 & 6) == 6) {
+		return (masks[0] >> 1) | (1 << 1);
+	}
+	return 0;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" bitwise.x)
+expect_command(42 "" "^$" "${X}" run bitwise.xmod)
+
+file(WRITE "${work}/bad_shift.x" "func main() -> int32 { return 1 >> 32; }")
+expect_command(0 "" "^$" "${XC}" bad_shift.x)
+expect_command(1 "" "shift count must be between 0 and 31" "${X}" run bad_shift.xmod)
+
+file(WRITE "${work}/overflow_shift.x" "func main() -> int32 { return 1 << 31; }")
+expect_command(0 "" "^$" "${XC}" overflow_shift.x)
+expect_command(1 "" "int32 arithmetic overflow" "${X}" run overflow_shift.xmod)
+
+file(WRITE "${work}/bad_bitwise.x" "func main() { var x = ~true; }")
+expect_command(1 "" "expected int32, got bool" "${XC}" bad_bitwise.x)

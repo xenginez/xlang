@@ -105,6 +105,8 @@ namespace
 		case opcode::ret_: case opcode::halt_: case opcode::ldc_true_: case opcode::ldc_false_: case opcode::ldc_null_:
 		case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_:
 		case opcode::div_i32_: case opcode::mod_i32_: case opcode::neg_i32_:
+		case opcode::and_: case opcode::or_: case opcode::xor_: case opcode::not_:
+		case opcode::shl_: case opcode::shr_:
 		case opcode::eq_: case opcode::ne_: case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
 		case opcode::arrlen_: case opcode::ldelem_: case opcode::stelem_: case opcode::conv_i32_:
 			return {op};
@@ -573,6 +575,7 @@ namespace
 					break;
 				}
 				case opcode::neg_i32_: push(checked_int(-static_cast<std::int64_t>(pop_as<std::int32_t>()))); break;
+				case opcode::not_: push(~pop_as<std::int32_t>()); break;
 				default: arithmetic(op); break;
 				}
 			}
@@ -807,6 +810,15 @@ namespace
 			case opcode::le_: push(left <= right); return;
 			case opcode::gt_: push(left > right); return;
 			case opcode::ge_: push(left >= right); return;
+			case opcode::and_: push(static_cast<std::int32_t>(left & right)); return;
+			case opcode::or_: push(static_cast<std::int32_t>(left | right)); return;
+			case opcode::xor_: push(static_cast<std::int32_t>(left ^ right)); return;
+			case opcode::shl_: case opcode::shr_:
+				if (right < 0 || right >= 32)
+					invalid("shift count must be between 0 and 31");
+				push(op == opcode::shl_ ? checked_int(left * (std::int64_t{1} << right))
+					: static_cast<std::int32_t>(left >> right));
+				return;
 			default: invalid("unsupported arithmetic instruction");
 			}
 		}
