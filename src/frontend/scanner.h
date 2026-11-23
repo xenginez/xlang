@@ -10,10 +10,16 @@
 
 #include <vector>
 
-#include "token.h"
+#include "common/token.h"
 
 namespace x
 {
+	struct token_span
+	{
+		std::size_t begin;
+		std::size_t end;
+	};
+
 	class scanner
 	{
 	public:
@@ -24,11 +30,10 @@ namespace x
 		~scanner() = default;
 
 	public:
-		std::vector<x::token> tokens(std::string_view path, std::string_view source);
+		std::vector<x::token> tokens(std::string_view path, std::string_view source, std::vector<token_span> *spans = nullptr);
 
 	private:
 		x::token next_token();
-		x::token peek_token();
 		bool is_eof() const;
 
 	private:

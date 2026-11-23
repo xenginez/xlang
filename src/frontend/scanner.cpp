@@ -17,7 +17,7 @@ namespace
 	}
 }
 
-std::vector<x::token> x::scanner::tokens(std::string_view path, std::string_view source)
+std::vector<x::token> x::scanner::tokens(std::string_view path, std::string_view source, std::vector<token_span> *spans)
 {
 	_path = path;
 	_source = source;
@@ -26,10 +26,25 @@ std::vector<x::token> x::scanner::tokens(std::string_view path, std::string_view
 	_column = 1;
 
 	std::vector<x::token> tokens;
+	if (spans)
+		spans->clear();
 
 	while (true)
 	{
+		skip_whitespace();
+		const auto begin = _pos;
 		tokens.push_back(next_token());
+		if (spans)
+		{
+			auto end = _pos;
+			if (tokens.back().is_comment() && source.substr(begin, 2) == "//" && source[end - 1] == '\n')
+			{
+				--end;
+				if (source[end - 1] == '\r')
+					--end;
+			}
+			spans->push_back({begin, end});
+		}
 		if (tokens.back().is(x::token_t::end_of_file))
 			break;
 	}
@@ -41,7 +56,6 @@ x::token x::scanner::next_token()
 {
 	x::token token;
 
-	skip_whitespace();
 	if (is_eof())
 	{
 		return {x::token_t::end_of_file, "", _path, _line, _column};
@@ -87,18 +101,6 @@ x::token x::scanner::next_token()
 		token = {x::token_t::unknown, message, _path, line, column};
 	}
 
-	return token;
-}
-
-x::token x::scanner::peek_token()
-{
-	size_t pos = _pos;
-	size_t line = _line;
-	size_t column = _column;
-	x::token token = next_token();
-	_pos = pos;
-	_line = line;
-	_column = column;
 	return token;
 }
 

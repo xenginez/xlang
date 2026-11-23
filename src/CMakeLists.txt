@@ -27,6 +27,10 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXB=$<TARGET_FILE:xb> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/project_build.cmake)
+	add_test(NAME xlang.formatter
+		COMMAND ${CMAKE_COMMAND}
+		-DXC=$<TARGET_FILE:xc> -DXF=$<TARGET_FILE:xf> -DX=$<TARGET_FILE:x>
+		-P ${PROJECT_SOURCE_DIR}/tests/formatter.cmake)
 	if(XLANG_ENABLE_FFI)
 		add_library(xlang_foreign_fixture SHARED ../tests/foreign_fixture.c)
 		add_test(NAME xlang.foreign_calls
