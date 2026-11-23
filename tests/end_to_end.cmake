@@ -1120,3 +1120,51 @@ expect_command(1 "" "'return' cannot leave a defer block" "${XC}" defer_return.x
 
 file(WRITE "${work}/defer_continue.x" "func main() { while (true) { defer { continue; } } }")
 expect_command(1 "" "'continue' requires a loop" "${XC}" defer_continue.x)
+
+file(WRITE "${work}/dependencies/global_state.x" [=[
+import "std.io" as io;
+namespace state {
+	public var counter: int32 = start();
+	var secret = 1;
+	func start() -> int32 { io.println("dependency"); return 38; }
+	public func increment() { counter += secret; }
+}
+]=])
+file(WRITE "${work}/globals.x" [=[
+import "./dependencies/global_state.x" as dep;
+import "./dependencies/global_state.x" as same;
+import "std.io" as io;
+
+class Key {}
+var const key: Key = Key();
+var const counts = [dep.state.counter];
+namespace main_state {
+	var value = init();
+	func init() -> int32 { io.println("root"); return dep.state.counter; }
+	func read() -> int32 { return value; }
+}
+func main() -> int32 {
+	var value = 0;
+	value++;
+	same.state.counter += value;
+	dep.state.increment();
+	counts[0]++;
+	if (key == null || counts[0] != 39 || main_state.read() != 38) { return 0; }
+	return same.state.counter + 2;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" globals.x)
+expect_command(42 "dependency\nroot\n" "^$" "${X}" run globals.xmod)
+
+file(WRITE "${work}/private_global.x" [=[
+import "./dependencies/global_state.x" as dep;
+func main() -> int32 { return dep.state.secret; }
+]=])
+expect_command(1 "" "global variable 'dep.state.secret' is private" "${XC}" private_global.x)
+
+file(WRITE "${work}/const_global.x" "var const value = 1; func main() { value = 2; }")
+expect_command(1 "" "assignment target must be a mutable variable" "${XC}" const_global.x)
+
+file(WRITE "${work}/forward_global.x" "var first = second; var second: int32 = 2; func main() {}")
+expect_command(0 "" "^$" "${XC}" forward_global.x)
+expect_command(1 "" "read of uninitialized global variable" "${X}" run forward_global.xmod)

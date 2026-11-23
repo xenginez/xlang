@@ -152,6 +152,8 @@ namespace x
 	public:
 		std::string name;
 		std::string fullname;
+		std::uint32_t index = 0;
+		bool is_mutable = true;
 	};
 
 	// Field operand
@@ -354,7 +356,6 @@ namespace x
 
 	public:
 		void add_function(std::shared_ptr<mir_function> func);
-		void add_global(std::string_view name, std::shared_ptr<mir_type> type);
 		void add_type(std::shared_ptr<mir_type> type);
 
 		mir_function *find_function(std::string_view fullname) const;
@@ -382,7 +383,7 @@ namespace x
 		std::vector<std::shared_ptr<mir_function>> functions;
 		mir_function *entry = nullptr;
 		std::map<std::string, std::shared_ptr<mir_type>> types;
-		std::vector<std::pair<std::string, std::shared_ptr<mir_type>>> globals;
+		std::vector<std::shared_ptr<mir_global_operand>> globals;
 
 	private:
 		void init_builtin_types();

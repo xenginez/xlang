@@ -14,13 +14,14 @@ namespace
 {
 	using namespace x;
 	using operand = std::shared_ptr<mir_operand>;
+	using global_slots = std::unordered_map<const hir_node *, operand>;
 
 	class function_lowering
 	{
 	public:
 		function_lowering(const hir_function &source, mir_function &target,
-			const std::unordered_map<const hir_function *, mir_function *> &functions)
-			: _builder(&target), _target(target), _functions(functions)
+			const std::unordered_map<const hir_function *, mir_function *> &functions, const global_slots &globals)
+			: _builder(&target), _target(target), _functions(functions), _globals(globals)
 		{
 			for (const auto &parameter : source.parameters)
 				_variables.emplace(parameter.get(), target.parameters[parameter->index]);
@@ -58,6 +59,8 @@ namespace
 
 		operand local_slot(const hir_local_stmt &local, const std::shared_ptr<mir_type> &type)
 		{
+			if (const auto global = _globals.find(&local); global != _globals.end())
+				return global->second;
 			const auto [entry, inserted] = _variables.try_emplace(&local);
 			if (inserted)
 				entry->second = _target.create_local(local.name, type);
@@ -402,7 +405,10 @@ namespace
 				const auto &member = static_cast<const hir_member_expr &>(value);
 				return {expression(*member.object), {}, member.field_index};
 			}
-			return {_variables.at(static_cast<const hir_identifier_expr &>(value).resolved), {}};
+			const auto *declaration = static_cast<const hir_identifier_expr &>(value).resolved;
+			if (const auto local = _variables.find(declaration); local != _variables.end())
+				return {local->second, {}};
+			return {_globals.at(declaration), {}};
 		}
 
 		operand load(const address &target)
@@ -582,6 +588,7 @@ namespace
 		mir_builder _builder;
 		mir_function &_target;
 		const std::unordered_map<const hir_function *, mir_function *> &_functions;
+		const global_slots &_globals;
 		std::unordered_map<const hir_node *, operand> _variables;
 		std::vector<control_target> _control_targets;
 		std::vector<std::vector<const hir_statement *>> _defer_scopes;
@@ -672,9 +679,20 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 			type->interface_methods.push_back(functions.at(signature.get()));
 	}
 
+	global_slots globals;
+	for (const auto &source : hir.globals)
+	{
+		auto slot = std::make_shared<mir_global_operand>();
+		slot->name = source->name;
+		slot->index = static_cast<std::uint32_t>(result->globals.size());
+		slot->is_mutable = !(source->qualified & qualified_t::const_);
+		slot->set_type(result->find_type(source->type->fullname));
+		globals.emplace(source.get(), slot);
+		result->globals.push_back(std::move(slot));
+	}
 	for (const auto &source : hir.functions)
 		if (!source->is_abstract)
-			function_lowering(*source, *functions.at(source.get()), functions);
+			function_lowering(*source, *functions.at(source.get()), functions, globals);
 	result->entry = functions.at(hir.entry);
 	return result;
 }

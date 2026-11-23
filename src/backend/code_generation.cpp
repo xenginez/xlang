@@ -35,6 +35,8 @@ namespace
 				}
 			if (!abstract_classes.data.empty())
 				_module._custom.entries.push_back(std::move(abstract_classes));
+			for (const auto &global : mir.globals)
+				_module._global.entries.push_back({false, global->is_mutable, type_index(*global->type()), no_module_index});
 			for (const auto &function : mir.functions)
 				write_signature(*function, _functions.at(function.get()));
 
@@ -203,6 +205,9 @@ namespace
 				case instruction::operand_param:
 					write(opcode::ldarg_, static_cast<const mir_param_operand &>(operand).index);
 					return;
+				case instruction::operand_global:
+					write(opcode::ldglobal_, static_cast<const mir_global_operand &>(operand).index);
+					return;
 				case instruction::operand_temp:
 					write(opcode::ldloc_, temporary_slot(operand));
 					return;
@@ -237,6 +242,9 @@ namespace
 					return;
 				case instruction::operand_param:
 					write(opcode::starg_, static_cast<const mir_param_operand &>(operand).index);
+					return;
+				case instruction::operand_global:
+					write(opcode::stglobal_, static_cast<const mir_global_operand &>(operand).index);
 					return;
 				case instruction::operand_temp:
 					write(opcode::stloc_, temporary_slot(operand));

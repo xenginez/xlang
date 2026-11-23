@@ -30,7 +30,8 @@ namespace
 	public:
 		explicit hir_lowering(std::span<const source_module> sources)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _named_types(sources.size()), _io_aliases(sources.size())
+			  _functions(sources.size()), _named_types(sources.size()), _globals(sources.size()),
+			  _global_definitions(sources.size()), _io_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
@@ -53,6 +54,8 @@ namespace
 				declare_members(definition);
 			_source_index = 0;
 			_module->entry = select_entry();
+			if (!_module->globals.empty())
+				initialize_globals();
 
 			for (const auto &definition : _definitions)
 			{
@@ -120,6 +123,13 @@ namespace
 			std::size_t source_index = 0;
 			std::string scope;
 			mutable bool resolving = false;
+		};
+
+		struct global_definition
+		{
+			const variable_declaration *source;
+			std::shared_ptr<hir_local_stmt> slot;
+			std::string scope;
 		};
 
 		[[noreturn]] void fail(const ast_node &node, std::string_view message) const
@@ -400,9 +410,14 @@ namespace
 			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration ||
 				node.ast_type() == astnode_t::interface_declaration || node.ast_type() == astnode_t::using_node)
 				return;
+			if (const auto *global = dynamic_cast<const variable_declaration *>(&node))
+			{
+				declare_global(*global, scope);
+				return;
+			}
 			const auto *source = dynamic_cast<const function_declaration *>(&node);
 			if (!source)
-				fail(node, "only functions, classes, interfaces, enums, type aliases, namespaces and imports are supported at module scope");
+				fail(node, "unsupported declaration at module scope");
 			if (source->is_constructor)
 				fail(node, "'construct' is only allowed inside a class");
 
@@ -413,6 +428,80 @@ namespace
 				[&](auto *other) { return same_parameters(*other, *function); }))
 				fail(node, std::format("duplicate function signature '{}'", fullname));
 			overloads.push_back(function.get());
+		}
+
+		void declare_global(const variable_declaration &source, const std::string &scope)
+		{
+			if (!source.attributes.empty())
+				fail(source, "global variable attributes are not supported");
+			if (!source.initializer)
+				fail(source, "global variables require an initializer");
+			auto slot = at<hir_local_stmt>(source);
+			slot->name = source.name;
+			slot->access = source.access_modifier;
+			slot->qualified = source.is_const ? qualified_t::const_ : qualified_t::none_;
+			_namespace = scope;
+			if (source.type)
+				slot->type = type(*source.type, false);
+			if (!_globals[_source_index].emplace(scope + source.name, slot.get()).second)
+				fail(source, std::format("duplicate global variable '{}'", scope + source.name));
+			_module->globals.push_back(slot);
+			_global_definitions[_source_index].push_back({&source, std::move(slot), scope});
+		}
+
+		void initialize_source_globals(std::size_t index, std::vector<bool> &initialized, hir_block_stmt &body)
+		{
+			if (initialized[index])
+				return;
+			initialized[index] = true;
+			const auto &source = _sources[index];
+			for (const auto &node : source.program->nodes)
+				if (const auto *import = dynamic_cast<const import_node *>(node.get()))
+					if (const auto dependency = source.dependencies.find(import->alias); dependency != source.dependencies.end())
+						initialize_source_globals(dependency->second, initialized, body);
+			_source_index = index;
+			for (const auto &[input, slot, scope] : _global_definitions[index])
+			{
+				_namespace = scope;
+				slot->init_value = expression(*input->initializer, slot->type);
+				if (!slot->type)
+					slot->type = slot->init_value->result_type;
+				if (slot->type->is_void())
+					fail(*input, "cannot initialize a global variable with a void expression");
+				require_type(*input, slot->init_value->result_type, slot->type);
+				body.statements.push_back(slot);
+			}
+		}
+
+		void initialize_globals()
+		{
+			auto *main = _module->entry;
+			auto entry = std::make_shared<hir_function>("<entry>");
+			entry->set_fullname("<entry>");
+			entry->return_type = main->return_type;
+			_function = entry.get();
+			auto body = std::make_shared<hir_block_stmt>();
+			std::vector<bool> initialized(_sources.size());
+			initialize_source_globals(0, initialized, *body);
+
+			auto call = std::make_shared<hir_call_expr>();
+			call->resolved_function = main;
+			call->result_type = main->return_type;
+			if (main->return_type->is_void())
+			{
+				auto invoke = std::make_shared<hir_expr_stmt>();
+				invoke->expression = std::move(call);
+				body->statements.push_back(std::move(invoke));
+			}
+			else
+			{
+				auto finish = std::make_shared<hir_return_stmt>();
+				finish->value = std::move(call);
+				body->statements.push_back(std::move(finish));
+			}
+			entry->body = std::move(body);
+			_module->entry = entry.get();
+			_module->add_function(std::move(entry));
 		}
 
 		std::shared_ptr<hir_function> declare_function(const function_declaration &source, const std::string &scope,
@@ -875,6 +964,31 @@ namespace
 					return owner + "." + member->member;
 			}
 			return {};
+		}
+
+		std::shared_ptr<hir_expression> variable_reference(const ast_node &source, const std::string &name,
+			hir_node *declaration, const std::shared_ptr<hir_type> &type)
+		{
+			if (!type)
+				fail(source, std::format("type of global variable '{}' is not yet known", name));
+			auto node = at<hir_identifier_expr>(source);
+			node->name = name;
+			node->resolved = declaration;
+			node->result_type = type;
+			const auto *local = dynamic_cast<const hir_local_stmt *>(declaration);
+			node->is_lvalue = !local || !(local->qualified & qualified_t::const_);
+			return node;
+		}
+
+		std::shared_ptr<hir_expression> global_reference(const ast_node &source, const std::string &name)
+		{
+			const auto [entry, imported] = find_name(name, _globals);
+			if (!entry)
+				return {};
+			auto *slot = *entry;
+			if (imported && slot->access != access_modifier_t::public_)
+				fail(source, std::format("global variable '{}' is private to its source module", name));
+			return variable_reference(source, name, slot, slot->type);
 		}
 
 		hir_class_decl *current_class() const
@@ -1496,22 +1610,20 @@ namespace
 			case astnode_t::identifier_expression:
 			{
 				const auto &input = static_cast<const identifier_expression &>(source);
-				const auto *variable = lookup(input.name);
-				if (!variable)
-					fail(source, std::format("unknown variable '{}'", input.name));
-				auto node = at<hir_identifier_expr>(source);
-				node->name = input.name;
-				node->resolved = variable->node;
-				node->result_type = variable->type;
-				const auto *local = dynamic_cast<const hir_local_stmt *>(variable->node);
-				node->is_lvalue = !local || !(local->qualified & qualified_t::const_);
-				return node;
+				if (const auto *variable = lookup(input.name))
+					return variable_reference(source, input.name, variable->node, variable->type);
+				if (auto global = global_reference(source, input.name))
+					return global;
+				fail(source, std::format("unknown variable '{}'", input.name));
 			}
 			case astnode_t::array_expression:
 				return array_literal(static_cast<const array_expression &>(source), expected);
 			case astnode_t::member_expression:
 			{
 				const auto &input = static_cast<const member_expression &>(source);
+				if (const auto fullname = qualified_name(input); !fullname.empty())
+					if (auto global = global_reference(source, fullname))
+						return global;
 				const auto name = qualified_name(*input.object);
 				const auto target = find_named_type(input, name);
 				if (target && target->kind == type_kind_t::enum_)
@@ -1738,6 +1850,8 @@ namespace
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, named_type>> _named_types;
+		std::vector<std::map<std::string, hir_local_stmt *>> _globals;
+		std::vector<std::vector<global_definition>> _global_definitions;
 		std::vector<class_definition> _class_definitions;
 		std::vector<interface_definition> _interface_definitions;
 		std::map<const hir_type *, hir_enum_decl *> _enum_types;

@@ -123,6 +123,7 @@ namespace
 		{
 		case opcode::ldc_i32_: case opcode::ldc_str_:
 		case opcode::ldloc_: case opcode::stloc_: case opcode::ldarg_: case opcode::starg_:
+		case opcode::ldglobal_: case opcode::stglobal_:
 		case opcode::jmp_: case opcode::jz_: case opcode::call_: case opcode::callvirt_: case opcode::callnative_:
 		case opcode::callinterface_:
 		case opcode::newarr_: case opcode::cast_: case opcode::newobj_: case opcode::ldfield_: case opcode::stfield_:
@@ -276,6 +277,10 @@ namespace
 				if (arg >= fn.parameters.size())
 					invalid("invalid argument index");
 				break;
+			case opcode::ldglobal_: case opcode::stglobal_:
+				if (arg >= mod._global.entries.size())
+					invalid("invalid global index");
+				break;
 			case opcode::ldc_str_:
 				if (arg >= mod._string.strings.size())
 					invalid("invalid string index");
@@ -402,11 +407,19 @@ namespace
 		{
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
-			if (!mod._import.modules.empty() || !mod._global.entries.empty()
-				|| !mod._data.entries.empty())
+			if (!mod._import.modules.empty() || !mod._data.entries.empty())
 				invalid("unsupported module section in the interpreter");
 			if (mod._function.entries.size() != mod._code.entries.size())
 				invalid("function and code section sizes differ");
+			if (mod._global.entries.size() > max_values)
+				invalid("global slot limit exceeded");
+			for (const auto &declaration : mod._global.entries)
+			{
+				if (declaration.is_thread || declaration.data_index != no_module_index)
+					invalid("unsupported global metadata");
+				_global_types.push_back(read_type(mod, declaration.type_index));
+			}
+			_globals.resize(_global_types.size());
 			read_abstract_classes();
 			for (std::uint32_t index = 0; index < mod._type.entries.size(); ++index)
 			{
@@ -464,6 +477,21 @@ namespace
 					push(frame.locals[arg]);
 					break;
 				case opcode::stloc_: frame.locals[arg] = pop(); break;
+				case opcode::ldglobal_:
+					if (std::holds_alternative<std::monostate>(_globals[arg]))
+						invalid("read of uninitialized global variable");
+					push(_globals[arg]);
+					break;
+				case opcode::stglobal_:
+				{
+					auto input = pop();
+					expect_type(_module, input, _global_types[arg]);
+					if (!_module._global.entries[arg].is_mutable &&
+						!std::holds_alternative<std::monostate>(_globals[arg]))
+						invalid("cannot update a const global variable");
+					_globals[arg] = std::move(input);
+					break;
+				}
 				case opcode::ldarg_: push(frame.arguments[arg]); break;
 				case opcode::starg_:
 				{
@@ -876,6 +904,8 @@ namespace
 		std::size_t _array_slots = 0;
 		std::size_t _string_bytes = 0;
 		std::vector<std::unique_ptr<object_storage>> _objects;
+		std::vector<value_type> _global_types;
+		std::vector<value> _globals;
 		std::vector<frame> _frames;
 		std::vector<value> _stack;
 		std::size_t _slot_count = 0;

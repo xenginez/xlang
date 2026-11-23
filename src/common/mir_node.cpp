@@ -563,11 +563,6 @@ void x::mir_module::add_function(std::shared_ptr<x::mir_function> func)
 	functions.push_back(std::move(func));
 }
 
-void x::mir_module::add_global(std::string_view name, std::shared_ptr<x::mir_type> type)
-{
-	globals.emplace_back(std::string(name), type);
-}
-
 void x::mir_module::add_type(std::shared_ptr<x::mir_type> type)
 {
 	types[type->name] = type;
