@@ -1019,3 +1019,57 @@ func main() {
 ]=])
 expect_command(0 "" "^$" "${XC}" string_limit.x)
 expect_command(1 "" "string allocation limit exceeded" "${X}" run string_limit.xmod)
+
+file(WRITE "${work}/dependencies/aliases.x" [=[
+public namespace model {
+	public using Box = Item;
+	public using Status = State;
+	using Number = int;
+	public using Items = Number[];
+	public class Item {
+		public var value: Number = 41;
+		public func static make() -> Box { return Box(); }
+	}
+	public enum State { Ready = 1 }
+}
+]=])
+file(WRITE "${work}/type_aliases.x" [=[
+import "./dependencies/aliases.x" as dep;
+using Box = dep.model.Box;
+using Done = void;
+namespace local {
+	using Box = int32;
+	func value(x: Box) -> Box { return x; }
+}
+func touch() -> Done {}
+func main() -> int32 {
+	touch();
+	var a: Box = Box.make();
+	var b: Box = new Box();
+	var values: dep.model.Items = [local.value(b.value)];
+	if (values[0] != a.value) { return 0; }
+	return a.value + cast<int32>(dep.model.Status.Ready);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" type_aliases.x)
+expect_command(42 "" "^$" "${X}" run type_aliases.xmod)
+
+file(WRITE "${work}/private_type_alias.x" [=[
+import "./dependencies/aliases.x" as dep;
+func main() { var n: dep.model.Number = 1; }
+]=])
+expect_command(1 "" "type alias 'dep.model.Number' is private" "${XC}" private_type_alias.x)
+
+file(WRITE "${work}/cyclic_type_alias.x" "using A = B[]; using B = A; func main() {}")
+expect_command(1 "" "cyclic type alias" "${XC}" cyclic_type_alias.x)
+
+file(WRITE "${work}/duplicate_type_alias.x" "class A {} using A = bool; func main() {}")
+expect_command(1 "" "duplicate type 'A'" "${XC}" duplicate_type_alias.x)
+
+file(WRITE "${work}/alias_overload.x" [=[
+using Count = int;
+func f(n: Count) {}
+func f(n: int32) {}
+func main() {}
+]=])
+expect_command(1 "" "duplicate function signature 'f'" "${XC}" alias_overload.x)

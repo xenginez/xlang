@@ -30,7 +30,7 @@ namespace x
 		std::shared_ptr<x::ast_node> parse_program();
 
 	private:
-		std::shared_ptr<x::ast_node> parse_using_node();
+		std::shared_ptr<x::declaration> parse_using_node();
 		std::shared_ptr<x::ast_node> parse_import_node();
 
 	private:

@@ -53,16 +53,7 @@ std::shared_ptr<x::ast_node> x::parser::parse_program()
 
 	while (!is_at_end())
 	{
-		if (check(x::keyword_t::using_))
-		{
-			auto using_node = parse_using_node();
-			if (using_node)
-			{
-				program->nodes.push_back(using_node);
-				continue;
-			}
-		}
-		else if (check(x::keyword_t::import_))
+		if (check(x::keyword_t::import_))
 		{
 			auto import_node = parse_import_node();
 			if (import_node)
@@ -91,7 +82,7 @@ std::shared_ptr<x::ast_node> x::parser::parse_program()
 	return program;
 }
 
-std::shared_ptr<x::ast_node> x::parser::parse_using_node()
+std::shared_ptr<x::declaration> x::parser::parse_using_node()
 {
 	if (!match(x::keyword_t::using_))
 	{
@@ -109,17 +100,16 @@ std::shared_ptr<x::ast_node> x::parser::parse_using_node()
 
 	using_node->name = prev().value();
 
-	if (match(x::operator_t::assign_))
+	if (!match(x::operator_t::assign_))
 	{
-		auto alias_type = parse_type_node();
-		if (!alias_type)
-		{
-			error("expected type after '=' in using declaration");
-
-			return using_node;
-		}
-		using_node->alias = alias_type;
+		error("expected '=' after type alias name");
+		return using_node;
 	}
+	using_node->alias = parse_type_node();
+	if (!using_node->alias)
+		error("expected type after '=' in using declaration");
+	else if (!match(x::operator_t::semicolon_))
+		error("expected ';' after type alias");
 
 	return using_node;
 }
@@ -623,6 +613,10 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 	else if (check(x::keyword_t::namespace_))
 	{
 		declaration = parse_namespace_declaration();
+	}
+	else if (check(x::keyword_t::using_))
+	{
+		declaration = parse_using_node();
 	}
 
 	if (declaration)

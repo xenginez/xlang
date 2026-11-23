@@ -24,6 +24,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 使用 `import "./helper.x" as helper;` 导入相对路径下的源码，然后用 `helper.funcName()` 调用其中声明为 `public` 的函数。依赖随入口文件一起编译，运行时只需要生成的模块。
 
+在模块或命名空间中可用 `using Count = int32;` 为已有类型声明别名。别名与原类型可互换，`public using` 可通过导入访问，循环别名会报编译错误。
+
 一维数组使用 `T[]`，元素类型可为 `int32`、`bool` 或 `string`。用 `[1, 2, 3]` 创建数组，或用 `new int32[](n)` 分配固定长度并初始化为零。布尔和字符串数组分别初始化为 `false` 和空字符串。空字面量 `[]` 需要明确的数组类型，例如 `var items: int32[] = [];`。
 
 数组支持 `len(items)`、从零开始的索引和元素赋值。赋值和传参共享同一个数组，`==` 比较是否为同一个数组。越界和负长度会报运行时错误。

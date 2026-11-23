@@ -775,6 +775,12 @@ void x::copy_visitor::visit(using_node &node)
 {
 	auto _node = std::make_shared<using_node>(node.line(), node.column());
 	_node->name = node.name;
+	_node->access_modifier = node.access_modifier;
+	for (const auto &attribute : node.attributes)
+	{
+		attribute->accept(*this);
+		_node->attributes.push_back(std::dynamic_pointer_cast<attribute_node>(pop()));
+	}
 	if (node.alias)
 	{
 		node.alias->accept(*this);

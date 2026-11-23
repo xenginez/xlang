@@ -125,15 +125,6 @@ namespace x
 		std::string _path;
 	};
 
-	class using_node : public ast_node
-	{
-	public:
-		using_node(size_t line, size_t column) : ast_node(x::astnode_t::using_node, line, column) {}
-		std::string name;
-		std::shared_ptr<x::type_node> alias;
-		void accept(ast_visitor &visitor) override;
-	};
-
 	class import_node : public ast_node
 	{
 	public:
@@ -256,6 +247,15 @@ namespace x
 		declaration(x::astnode_t type_node, size_t line, size_t column) : ast_node(type_node, line, column) {}
 		std::vector<std::shared_ptr<attribute_node>> attributes;
 		access_modifier_t access_modifier;
+	};
+
+	class using_node : public declaration
+	{
+	public:
+		using_node(size_t line, size_t column) : declaration(x::astnode_t::using_node, line, column) {}
+		std::string name;
+		std::shared_ptr<x::type_node> alias;
+		void accept(ast_visitor &visitor) override;
 	};
 
 	class enum_declaration : public declaration

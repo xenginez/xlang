@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "ast_node.h"
 #include "common/bytecode.h"
@@ -29,8 +30,7 @@ namespace
 	public:
 		explicit hir_lowering(std::span<const source_module> sources)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
-			  _functions(sources.size()), _enums(sources.size()), _classes(sources.size()),
-			  _interfaces(sources.size()), _io_aliases(sources.size())
+			  _functions(sources.size()), _named_types(sources.size()), _io_aliases(sources.size())
 		{
 			_module->set_path(sources.front().program->path());
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
@@ -38,6 +38,10 @@ namespace
 				for (const auto &node : sources[_source_index].program->nodes)
 					declare_types(*node, "");
 			}
+			for (const auto &source_types : _named_types)
+				for (const auto &[name, declared] : source_types)
+					if (declared.alias)
+						resolve_alias(declared);
 			for (_source_index = 0; _source_index < sources.size(); ++_source_index)
 			{
 				for (const auto &node : sources[_source_index].program->nodes)
@@ -108,6 +112,16 @@ namespace
 			std::shared_ptr<hir_type> type;
 		};
 
+		struct named_type
+		{
+			access_modifier_t access;
+			mutable std::shared_ptr<hir_type> type;
+			const using_node *alias = nullptr;
+			std::size_t source_index = 0;
+			std::string scope;
+			mutable bool resolving = false;
+		};
+
 		[[noreturn]] void fail(const ast_node &node, std::string_view message) const
 		{
 			throw diagnostic_error(std::format("{}({}:{}): {}",
@@ -162,12 +176,12 @@ namespace
 			{
 				if (name == "int")
 					return _module->type_int32;
-				if (const auto *enumeration = find_declaration(node, name, _enums, "enum"))
-					return enumeration->type;
-				if (const auto *object = find_declaration(node, name, _classes, "class"))
-					return object->type;
-				if (const auto *contract = find_declaration(node, name, _interfaces, "interface"))
-					return contract->type;
+				if (const auto resolved = find_named_type(node, name))
+				{
+					if (resolved->is_void() && !allow_void)
+						fail(node, "void is only allowed as a function return type");
+					return resolved;
+				}
 				fail(node, std::format("unknown type '{}'", name));
 			}
 			fail(node, "unsupported type");
@@ -278,10 +292,17 @@ namespace
 					declare_types(*member, scope + ns->name + ".");
 				return;
 			}
+			if (const auto *alias = dynamic_cast<const using_node *>(&node))
+			{
+				if (!alias->attributes.empty())
+					fail(node, "type alias attributes are not supported");
+				register_type(node, alias->name, scope + alias->name,
+					{alias->access_modifier, {}, alias, _source_index, scope});
+				return;
+			}
 			if (const auto *contract = dynamic_cast<const interface_declaration *>(&node))
 			{
 				const auto name = scope + contract->name;
-				check_type_name(node, contract->name, name);
 				if (!contract->attributes.empty())
 					fail(node, "interface attributes are not supported");
 				auto declaration = std::make_shared<hir_interface_decl>(contract->name);
@@ -290,7 +311,7 @@ namespace
 				declaration->access = contract->access_modifier;
 				declaration->type = std::make_shared<hir_type>(name, type_kind_t::interface_);
 				declaration->type->fullname = std::format("{}:{}", _source_index, name);
-				_interfaces[_source_index].emplace(name, declaration.get());
+				register_type(node, contract->name, name, {declaration->access, declaration->type});
 				_interface_types.emplace(declaration->type.get(), declaration.get());
 				_interface_indices.emplace(declaration.get(), _interface_definitions.size());
 				_interface_definitions.push_back({contract, declaration.get(), _source_index, scope});
@@ -301,7 +322,6 @@ namespace
 			if (const auto *object = dynamic_cast<const class_declaration *>(&node))
 			{
 				const auto name = scope + object->name;
-				check_type_name(node, object->name, name);
 				if (!object->attributes.empty())
 					fail(node, "class attributes are not supported");
 				auto declaration = std::make_shared<hir_class_decl>(object->name);
@@ -312,7 +332,7 @@ namespace
 				declaration->is_abstract = object->is_abstract;
 				declaration->type = std::make_shared<hir_type>(name, type_kind_t::class_);
 				declaration->type->fullname = std::format("{}:{}", _source_index, name);
-				_classes[_source_index].emplace(name, declaration.get());
+				register_type(node, object->name, name, {declaration->access, declaration->type});
 				_class_types.emplace(declaration->type.get(), declaration.get());
 				_class_indices.emplace(declaration.get(), _class_definitions.size());
 				_class_definitions.push_back({object, declaration.get(), _source_index, scope, {}});
@@ -328,7 +348,6 @@ namespace
 			if (source->name == "int")
 				fail(node, "enum names cannot use the built-in type alias 'int'");
 			const auto name = scope + source->name;
-			check_type_name(node, source->name, name);
 			if (source->values.empty())
 				fail(node, "enum requires at least one member");
 			auto enumeration = std::make_shared<hir_enum_decl>(source->name);
@@ -337,6 +356,7 @@ namespace
 			enumeration->access = source->access_modifier;
 			enumeration->type = std::make_shared<hir_type>(name, type_kind_t::enum_);
 			enumeration->type->fullname = std::format("{}:{}", _source_index, name);
+			register_type(node, source->name, name, {enumeration->access, enumeration->type});
 			std::int64_t next = 0;
 			for (const auto &member : source->values)
 			{
@@ -347,15 +367,15 @@ namespace
 				enumeration->values.emplace(member->name, value);
 				next = std::int64_t{value} + 1;
 			}
-			_enums[_source_index].emplace(name, enumeration.get());
+			_enum_types.emplace(enumeration->type.get(), enumeration.get());
 			_module->add_type(enumeration->type);
 			_module->enums.push_back(std::move(enumeration));
 		}
 
-		void check_type_name(const ast_node &source, const std::string &name, const std::string &fullname)
+		void register_type(const ast_node &source, const std::string &name, const std::string &fullname,
+			named_type declared)
 		{
-			if (name == "int" || _enums[_source_index].contains(fullname) || _classes[_source_index].contains(fullname)
-				|| _interfaces[_source_index].contains(fullname))
+			if (name == "int" || !_named_types[_source_index].emplace(fullname, std::move(declared)).second)
 				fail(source, std::format("duplicate type '{}'", fullname));
 		}
 
@@ -378,11 +398,11 @@ namespace
 			}
 
 			if (node.ast_type() == astnode_t::enum_declaration || node.ast_type() == astnode_t::class_declaration ||
-				node.ast_type() == astnode_t::interface_declaration)
+				node.ast_type() == astnode_t::interface_declaration || node.ast_type() == astnode_t::using_node)
 				return;
 			const auto *source = dynamic_cast<const function_declaration *>(&node);
 			if (!source)
-				fail(node, "only functions, classes, interfaces, enums, namespaces and imports are supported at module scope");
+				fail(node, "only functions, classes, interfaces, enums, type aliases, namespaces and imports are supported at module scope");
 			if (source->is_constructor)
 				fail(node, "'construct' is only allowed inside a class");
 
@@ -793,16 +813,39 @@ namespace
 			return {&target->second, true};
 		}
 
-		template<typename T>
-		T *find_declaration(const ast_node &node, const std::string &name,
-			const std::vector<std::map<std::string, T *>> &declarations, std::string_view kind) const
+		std::shared_ptr<hir_type> resolve_alias(const named_type &entry)
 		{
-			const auto [entry, imported] = find_name(name, declarations);
+			if (entry.type)
+				return entry.type;
+			const auto previous_source = std::exchange(_source_index, entry.source_index);
+			const auto previous_scope = std::exchange(_namespace, entry.scope);
+			if (entry.resolving)
+				fail(*entry.alias, "cyclic type alias");
+			if (_alias_depth >= 128)
+				fail(*entry.alias, "type alias depth exceeded");
+			entry.resolving = true;
+			++_alias_depth;
+			entry.type = type(*entry.alias->alias, true);
+			--_alias_depth;
+			entry.resolving = false;
+			_source_index = previous_source;
+			_namespace = previous_scope;
+			return entry.type;
+		}
+
+		std::shared_ptr<hir_type> find_named_type(const ast_node &node, const std::string &name)
+		{
+			const auto [entry, imported] = find_name(name, _named_types);
 			if (!entry)
-				return nullptr;
-			if (imported && (*entry)->access != access_modifier_t::public_)
+				return {};
+			if (imported && entry->access != access_modifier_t::public_)
+			{
+				const auto kind = entry->alias ? "type alias" :
+					entry->type->kind == type_kind_t::enum_ ? "enum" :
+					entry->type->kind == type_kind_t::class_ ? "class" : "interface";
 				fail(node, std::format("{} '{}' is private to its source module", kind, name));
-			return *entry;
+			}
+			return entry->alias ? resolve_alias(*entry) : entry->type;
 		}
 
 		overload_set find_functions(const ast_node &node, const std::string &name) const
@@ -1292,15 +1335,20 @@ namespace
 					set_call_target(*node, resolve_overload(input, name, functions, input.arguments));
 					return node;
 				}
-				if (auto *object = find_declaration(input, name, _classes, "class"))
-					return construct(input, *object, input.arguments);
-				if (find_declaration(input, name, _interfaces, "interface"))
-					fail(input, "cannot instantiate an interface");
+				if (const auto target = find_named_type(input, name))
+				{
+					if (target->kind == type_kind_t::class_)
+						return construct(input, *_class_types.at(target.get()), input.arguments);
+					if (target->kind == type_kind_t::interface_)
+						fail(input, "cannot instantiate an interface");
+				}
 				if (member)
 				{
 					const auto class_name = qualified_name(*member->object);
-					if (const auto *owner = find_declaration(*member, class_name, _classes, "class"))
+					const auto target = find_named_type(*member, class_name);
+					if (target && target->kind == type_kind_t::class_)
 					{
+						const auto *owner = _class_types.at(target.get());
 						set_call_target(*node, resolve_method(*member, owner->type, owner->methods, input.arguments, true));
 						return node;
 					}
@@ -1444,8 +1492,10 @@ namespace
 			{
 				const auto &input = static_cast<const member_expression &>(source);
 				const auto name = qualified_name(*input.object);
-				if (const auto *enumeration = find_declaration(input, name, _enums, "enum"))
+				const auto target = find_named_type(input, name);
+				if (target && target->kind == type_kind_t::enum_)
 				{
+					const auto *enumeration = _enum_types.at(target.get());
 					const auto member = enumeration->values.find(input.member);
 					if (member == enumeration->values.end())
 						fail(input, std::format("enum '{}' has no member '{}'", name, input.member));
@@ -1666,11 +1716,10 @@ namespace
 		std::shared_ptr<hir_module> _module;
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
-		std::vector<std::map<std::string, hir_enum_decl *>> _enums;
-		std::vector<std::map<std::string, hir_class_decl *>> _classes;
-		std::vector<std::map<std::string, hir_interface_decl *>> _interfaces;
+		std::vector<std::map<std::string, named_type>> _named_types;
 		std::vector<class_definition> _class_definitions;
 		std::vector<interface_definition> _interface_definitions;
+		std::map<const hir_type *, hir_enum_decl *> _enum_types;
 		std::map<const hir_type *, hir_class_decl *> _class_types;
 		std::map<const hir_type *, hir_interface_decl *> _interface_types;
 		std::map<const hir_class_decl *, std::size_t> _class_indices;
@@ -1679,6 +1728,7 @@ namespace
 		std::vector<std::map<std::string, binding>> _scopes;
 		hir_function *_function = nullptr;
 		std::size_t _source_index = 0;
+		std::size_t _alias_depth = 0;
 		std::string _namespace;
 		std::size_t _loop_depth = 0;
 		std::size_t _switch_depth = 0;
