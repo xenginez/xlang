@@ -16,7 +16,7 @@ function(expect_command expected output_pattern error_pattern)
 	endif()
 endfunction()
 
-foreach(module IN ITEMS io numeric encoding fmt)
+foreach(module IN ITEMS io numeric encoding fmt container json)
 	expect_command(0 "^$" "^$" "${XC}" --library "${LIB}/${module}.x" -o "compiled/${module}.xmod")
 endforeach()
 
@@ -43,3 +43,41 @@ func main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" core.x)
 expect_command(42 "^[{]A文😀[}] count=3\n$" "^$" "${X}" run core.xmod)
+
+file(WRITE "${work}/collections.x" [=[
+import "std.container" as containers;
+import "./compiled/json.xmod", type=module as json;
+func main() -> int32 {
+	var list = containers.List<int32>();
+	foreach (index : 0..32) { list.push(index); }
+	if (list.removeAt(8) != 8 || list.pop() != 31 || list.get(8) != 9) { return 1; }
+	var copy = list.toArray();
+	list.set(0, 42);
+	if (copy[0] != 0) { return 2; }
+	var fifo = containers.Queue<string>();
+	fifo.enqueue("first");
+	fifo.enqueue("second");
+	if (fifo.peek() != "first" || fifo.dequeue() != "first" || fifo.dequeue() != "second") { return 3; }
+	var stack = containers.Stack<int32>();
+	stack.push(40);
+	stack.push(42);
+	if (stack.pop() != 42 || stack.peek() != 40) { return 4; }
+	var map = containers.StringMap<int32>();
+	map.set("a", 1);
+	map.set("b", 2);
+	map.set("a", 42);
+	if (map.keyAt(0) != "a" || map.get("a") != 42 || !map.remove("b") || map.contains("b")) { return 5; }
+
+	var tree = json.parse('{"message":"\\uD83D\\uDE00","items":[true,null,-1.25e+7],"escape":"a\\n\\"b"}');
+	if (!tree.get("items").at(0).asBoolean() || tree.get("items").at(1).kind() != json.Kind.Null ||
+		tree.get("items").at(2).numberText() != "-1.25e+7" || tree.get("message").asString() != "😀") { return 6; }
+	var decoded = json.parse(json.encode(tree));
+	if (decoded.get("escape").asString() != "a\n\"b" || decoded.keyAt(0) != "message") { return 7; }
+	foreach (invalid : ["01", "[1,]", '{"a":1,"a":2}', '"\\uD800"', "true false"]) {
+		try { json.parse(invalid); return 8; } catch (error: string) {}
+	}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" collections.x)
+expect_command(42 "^$" "^$" "${X}" run collections.xmod)
