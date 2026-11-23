@@ -44,6 +44,8 @@ ctest --test-dir build -C Debug --output-on-failure
 
 `public interface` 可跨 `.xmod` 导出。导入方可以继承或实现该接口，也可以调用由库对象实现的方法。接口继承、方法重载和动态分派在跨模块调用时仍然有效。链接器在运行入口前校验库的接口签名。
 
+`public class` 可跨 `.xmod` 导出。导入方可调用可访问的构造器和成员，继承非 `final` 类并重写虚方法。字段访问权限、`const` 和抽象方法规则与同文件声明一致。链接器会校验类的基类、接口、字段布局和方法签名。库模块可以导出已实例化的具体类型，模板声明仍采用源码导入。
+
 在模块或命名空间中可用 `using Count = int32;` 为已有类型声明别名。别名与原类型可互换，`public using` 可通过导入访问，循环别名会报编译错误。
 
 模块和命名空间可以声明全局 `var` 和 `var const`。全局变量需要初始化表达式，可省略类型。依赖中的全局变量先初始化，各模块内按声明顺序初始化，完成后再进入 `main`。导入方可通过别名访问 `public` 全局变量。
@@ -137,7 +139,7 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 
 `template<T> class Box { public var value: T; }` 和 `template<T> interface Reader { func read() -> T; }` 声明泛型类和接口。类也可用 `template Box<T> { ... }` 写法。使用 `Box<int32>` 指定类型，构造可写成 `new Box<int32>()` 或 `Box<int32>()`。不同类型实参生成不同的类型，泛型类可继承或实现带具体类型实参的基类和接口。
 
-下文记录完整语言设计。跨编译模块的类导出仍待实现。
+下文记录完整语言设计。
 
 1. 概述
 xlang 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态类型的灵活性。它设计为堆栈式虚拟机，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。xlang 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。

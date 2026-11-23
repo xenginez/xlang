@@ -284,12 +284,15 @@ void x::module_interface_reader::read_enum_contracts(const std::filesystem::path
 		offset += module::read_u32(section->data, offset, library_index);
 		offset += module::read_u32(section->data, offset, name_index);
 		offset += module::read_u32(section->data, offset, count);
+		const bool is_public = !(count & hidden_enum_contract);
+		count &= ~hidden_enum_contract;
 		const auto *entry = std::get_if<module::type_section::enum_type>(&_module._type.entries.at(index).info);
 		if (!entry || count == 0 || count > (section->data.size() - offset) / (2 * sizeof(std::uint32_t)))
 			throw std::runtime_error("invalid module enum contract");
 		const bool imported = library_index != no_module_index;
 		const auto &name = _module._string.strings.at(name_index);
-		if (name.empty() || name.find('\0') != std::string::npos || name != _module._string.strings.at(entry->name) ||
+		const auto &display_name = _module._string.strings.at(entry->name);
+		if (name.empty() || name.find('\0') != std::string::npos || (is_public && name != display_name) ||
 			(!imported && !exported_names.insert(name).second))
 			throw std::runtime_error("invalid module enum name");
 		const auto [location, first] = paths.try_emplace(library_index);
@@ -299,7 +302,7 @@ void x::module_interface_reader::read_enum_contracts(const std::filesystem::path
 			path = imported ? (file.parent_path() / relative_module_path(_module._string.strings.at(library_index))).lexically_normal() : file;
 			owner = file.empty() ? path : std::filesystem::weakly_canonical(path);
 		}
-		module_enum_type enumeration{owner, path, name, {}};
+		module_enum_type enumeration{owner, path, display_name, {}, name, is_public};
 		std::vector<std::int32_t> values;
 		for (std::uint32_t member = 0; member < count; ++member)
 		{
@@ -335,10 +338,17 @@ bool x::module_method_contract::same_layout(const module_method_contract &other)
 	return name == other.name && signature == other.signature && flags == other.flags;
 }
 
+bool x::module_field_contract::same_layout(const module_field_contract &other) const
+{
+	return name == other.name && type == other.type && access == other.access && is_mutable == other.is_mutable;
+}
+
 bool x::module_object_contract::same_layout(const module_object_contract &other) const
 {
 	return type == other.type && name == other.name && flags == other.flags && bases == other.bases &&
 		std::equal(methods.begin(), methods.end(), other.methods.begin(), other.methods.end(),
+			[](const auto &a, const auto &b) { return a.same_layout(b); }) &&
+		std::equal(fields.begin(), fields.end(), other.fields.begin(), other.fields.end(),
 			[](const auto &a, const auto &b) { return a.same_layout(b); });
 }
 
@@ -375,9 +385,12 @@ void x::module_interface_reader::read_object_contracts(const std::filesystem::pa
 		const auto &symbol = name();
 		const auto flags = word();
 		using types = module::type_section;
-		const auto *layout = std::get_if<types::interface_type>(&_module._type.entries.at(index).info);
-		if (!layout || (flags & ~public_object_contract))
-			throw std::runtime_error("invalid module interface contract");
+		const auto &info = _module._type.entries.at(index).info;
+		const auto *interface = std::get_if<types::interface_type>(&info);
+		const auto *object = std::get_if<types::class_type>(&info);
+		const auto valid_flags = public_object_contract | (object ? final_object_contract | abstract_object_contract : 0);
+		if ((!interface && !object) || (flags & ~valid_flags))
+			throw std::runtime_error("invalid module object contract");
 		const auto [location, first] = paths.try_emplace(library);
 		auto &[path, owner] = location->second;
 		const bool imported = library != no_module_index;
@@ -386,20 +399,46 @@ void x::module_interface_reader::read_object_contracts(const std::filesystem::pa
 			path = imported ? (file.parent_path() / relative_module_path(_module._string.strings.at(library))).lexically_normal() : file;
 			owner = file.empty() ? path : std::filesystem::weakly_canonical(path);
 		}
-		module_type shape{module_type_kind::interface_};
+		module_type shape{object ? module_type_kind::class_ : module_type_kind::interface_};
 		shape.nominal = module_nominal_type{owner, path, symbol};
-		object_record contract{_pool.intern(std::move(shape)), _module._string.strings.at(layout->name), flags, imported};
+		object_record contract{_pool.intern(std::move(shape)), _module._string.strings.at(object ? object->name : interface->name), flags, imported};
 		for (auto bases = count(1); bases != 0; --bases)
 			contract.bases.push_back(word());
 		const auto methods = count(3);
-		if (methods != layout->function_indices.size())
+		if (interface && methods != interface->function_indices.size())
 			throw std::runtime_error("module interface method table does not match its contract");
 		for (std::uint32_t slot = 0; slot < methods; ++slot)
 		{
 			object_record::method method{name(), word(), word()};
-			if (method.index != layout->function_indices[slot] || method.flags != 0)
+			if (interface && (method.index != interface->function_indices[slot] || method.flags != 0))
 				throw std::runtime_error("invalid module interface method");
 			contract.methods.push_back(std::move(method));
+		}
+		if (object)
+		{
+			const auto fields = count(2);
+			std::vector<std::uint32_t> expected_bases;
+			std::size_t inherited_fields = 0;
+			if (object->base_index != no_module_index)
+			{
+				expected_bases.push_back(object->base_index);
+				const auto *base = std::get_if<types::class_type>(&_module._type.entries.at(object->base_index).info);
+				if (!base)
+					throw std::runtime_error("invalid module class base");
+				inherited_fields = base->member_indices.size();
+			}
+			expected_bases.insert(expected_bases.end(), object->interface_indices.begin(), object->interface_indices.end());
+			if (contract.bases != expected_bases || inherited_fields + fields != object->member_indices.size())
+				throw std::runtime_error("module class layout does not match its contract");
+			for (std::size_t i = 0; i < fields; ++i)
+			{
+				const auto member = word();
+				const auto access = word();
+				if (member != object->member_indices[inherited_fields + i] || access > static_cast<unsigned>(access_modifier_t::protected_) ||
+					_module._member.entries.at(member).offset != inherited_fields + i)
+					throw std::runtime_error("invalid module class field");
+				contract.fields.emplace_back(member, static_cast<access_modifier_t>(access));
+			}
 		}
 		if (!seen.insert(contract.type).second || !_objects.emplace(index, std::move(contract)).second)
 			throw std::runtime_error("duplicate module object contract");
@@ -417,21 +456,40 @@ x::module_object_contract x::module_interface_reader::object_contract(std::uint3
 	const auto &record = _objects.at(index);
 	module_object_contract result{record.type, record.name, index, record.flags, record.imported};
 	std::set<module_type_ref> bases;
+	const auto *layout = std::get_if<module::type_section::class_type>(&_module._type.entries[index].info);
 	for (auto base : record.bases)
 	{
 		auto shape = type(base);
-		if (!shape || shape->kind != module_type_kind::interface_ || !bases.insert(shape).second)
+		const auto expected = layout && base == layout->base_index ? module_type_kind::class_ : module_type_kind::interface_;
+		if (!shape || shape->kind != expected || !bases.insert(shape).second)
 			throw std::runtime_error("invalid base in module interface contract");
 		result.bases.push_back(std::move(shape));
 	}
 	std::set<std::pair<std::string, std::vector<module_type_ref>>> signatures;
+	std::set<std::uint32_t> method_indices;
 	for (const auto &method : record.methods)
 	{
 		auto signature = function_signature(method.index);
-		if (!signature || signature->parameters.empty() || signature->parameters.front() != record.type ||
-			!signatures.emplace(method.name, signature->parameters).second)
-			throw std::runtime_error("unsupported or duplicate module interface method '" + record.name + "." + method.name + "'");
-		result.methods.push_back({method.name, std::move(*signature), method.index, method.flags});
+		if (!signature)
+			throw std::runtime_error("unsupported module method signature in '" + record.name + "'");
+		module_method_contract member{method.name, std::move(*signature), method.index, method.flags};
+		const auto qualifiers = member.qualifiers();
+		const auto valid_flags = static_cast<std::uint32_t>(method_qualifiers) | (3u << method_access_shift) | method_constructor;
+		if ((method.flags & ~valid_flags) || member.access() > access_modifier_t::protected_ ||
+			(!(qualifiers & qualified_t::static_) && (member.signature.parameters.empty() || member.signature.parameters.front() != record.type)) ||
+			(member.is_constructor() && (qualifiers != qualified_t::none_ || member.signature.result)) ||
+			!method_indices.insert(method.index).second || !signatures.emplace(method.name, member.signature.parameters).second)
+			throw std::runtime_error("invalid or duplicate module method '" + record.name + "." + method.name + "'");
+		result.methods.push_back(std::move(member));
+	}
+	for (const auto &[member, access] : record.fields)
+	{
+		const auto &field = _module._member.entries.at(member);
+		auto shape = type(field.type_index);
+		const auto &name = _module._string.strings.at(field.name);
+		if (!shape || field.is_thread || name.empty() || name.find('\0') != std::string::npos)
+			throw std::runtime_error("invalid module field in '" + record.name + "'");
+		result.fields.push_back({name, std::move(shape), member, access, field.is_mutable});
 	}
 	return result;
 }

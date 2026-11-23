@@ -195,6 +195,7 @@ namespace
 			std::map<std::uint32_t, std::uint32_t> enums;
 			std::map<std::uint32_t, std::uint32_t> objects;
 			std::map<std::uint32_t, std::uint32_t> methods;
+			std::map<std::uint32_t, std::uint32_t> fields;
 		};
 
 		struct library
@@ -238,13 +239,15 @@ namespace
 				result.globals.emplace(symbol.name, std::pair{symbol.signature, indices.globals(symbol.index)});
 			}
 			for (const auto &symbol : exports.enums)
-				result.enums.emplace(symbol.type->enumeration->name, std::pair{symbol.type, indices.types(symbol.index)});
+				result.enums.emplace(symbol.type->enumeration->symbol, std::pair{symbol.type, indices.types(symbol.index)});
 			for (auto contract : exports.objects)
 				if (!contract.imported)
 				{
 					contract.index = indices.types(contract.index);
 					for (auto &method : contract.methods)
 						method.index = indices.functions(method.index);
+					for (auto &field : contract.fields)
+						field.index = indices.members(field.index);
 					const auto symbol = contract.type->nominal->symbol;
 					result.objects.emplace(symbol, std::move(contract));
 				}
@@ -320,13 +323,17 @@ namespace
 		{
 			const auto target = dependency.objects.find(symbol);
 			if (target == dependency.objects.end() || !contract.same_layout(target->second))
-				throw std::runtime_error("no compatible interface export for '" + symbol + "'");
+				throw std::runtime_error(std::string(contract.type->kind == module_type_kind::class_
+					? "no compatible class export for '" : "no compatible interface export for '") + symbol + "'");
 			const auto &provider = target->second;
 			if (!result.objects.emplace(contract.index, provider.index).second)
-				throw std::runtime_error("duplicate module interface import");
+				throw std::runtime_error("duplicate module object import");
 			for (std::size_t i = 0; i < contract.methods.size(); ++i)
 				if (!result.methods.emplace(contract.methods[i].index, provider.methods[i].index).second)
-					throw std::runtime_error("duplicate imported interface method index");
+					throw std::runtime_error("duplicate imported method index");
+			for (std::size_t i = 0; i < contract.fields.size(); ++i)
+				if (!result.fields.emplace(contract.fields[i].index, provider.fields[i].index).second)
+					throw std::runtime_error("duplicate imported field index");
 		}
 
 		module_indices::type_indices type_indices_for(const module &input, const bindings &imports, module_interface_reader &reader)
@@ -348,7 +355,7 @@ namespace
 			{
 				const auto target = imports.objects.find(local);
 				if (target == imports.objects.end())
-					throw std::runtime_error("missing module interface import");
+					throw std::runtime_error("missing module object import");
 				linked = target->second;
 			}
 				else if (auto shape = reader.type(local); shape && shape->kind != module_type_kind::primitive)
@@ -361,12 +368,14 @@ namespace
 		module_indices append_module(module &input, const fs_path &path, const bindings &imports, module_interface_reader &reader)
 		{
 			auto &out = *_result;
+			const auto physical_types = index_of(out._type.entries, input._type.entries);
 			module_indices indices{
 				index_of(out._string.strings, input._string.strings), type_indices_for(input, imports, reader),
 				index_of(out._function.entries, input._function.entries), index_of(out._code.entries, input._code.entries),
 				index_of(out._vtable.entries, input._vtable.entries), index_of(out._global.entries, input._global.entries),
 				index_of(out._member.entries, input._member.entries)};
 			indices.functions.aliases = &imports.methods;
+			indices.members.aliases = &imports.fields;
 			for (auto &entry : input._type.entries)
 				relocate_type(entry, indices);
 			for (auto &entry : input._function.entries)
@@ -376,7 +385,7 @@ namespace
 			}
 			for (auto &entry : input._vtable.entries)
 			{
-				entry.type_index = indices.types(entry.type_index);
+				entry.type_index = physical_types(entry.type_index);
 				remap(entry.function_indices, indices.functions);
 			}
 			for (auto &entry : input._global.entries)

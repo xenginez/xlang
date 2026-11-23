@@ -34,7 +34,7 @@ namespace
 				if (type->kind == type_kind_t::class_)
 				{
 					write_class_fields(*type);
-					if (type->is_abstract)
+					if (type->is_abstract && type->imported_object_module.empty())
 						module::write_u32(abstract_classes.data, type_index(*type));
 				}
 			if (!abstract_classes.data.empty())
@@ -85,22 +85,53 @@ namespace
 			module::custom_section::entry section{std::string(object_contracts_section_name), {}};
 			for (const auto &[name, type] : mir.types)
 			{
-				if (type->kind != type_kind_t::interface_ || (!mir.initializer && type->imported_object_module.empty()))
+				const auto is_class = type->kind == type_kind_t::class_;
+				if ((!is_class && type->kind != type_kind_t::interface_) || (!mir.initializer && type->imported_object_module.empty()))
 					continue;
-				module::write_u32(section.data, type_index(*type));
+				const auto index = type_index(*type);
+				module::write_u32(section.data, index);
 				module::write_u32(section.data, type->imported_object_module.empty() ? no_module_index
 					: string_index(type->imported_object_module));
 				module::write_u32(section.data, string_index(type->object_symbol));
-				module::write_u32(section.data, type->object_exported ? public_object_contract : 0);
-				module::write_u32(section.data, static_cast<std::uint32_t>(type->interface_bases.size()));
-				for (const auto &base : type->interface_bases)
-					module::write_u32(section.data, type_index(*base));
-				module::write_u32(section.data, static_cast<std::uint32_t>(type->interface_methods.size()));
-				for (const auto *method : type->interface_methods)
+				const auto flags = (type->object_exported ? public_object_contract : 0) |
+					(type->is_final ? final_object_contract : 0) | (type->is_abstract ? abstract_object_contract : 0);
+				module::write_u32(section.data, flags);
+				const auto *layout = std::get_if<module::type_section::class_type>(&_module._type.entries[index].info);
+				if (layout)
+				{
+					const auto has_base = layout->base_index != no_module_index;
+					module::write_u32(section.data, static_cast<std::uint32_t>(layout->interface_indices.size() + has_base));
+					if (has_base)
+						module::write_u32(section.data, layout->base_index);
+					for (auto contract : layout->interface_indices)
+						module::write_u32(section.data, contract);
+				}
+				else
+				{
+					module::write_u32(section.data, static_cast<std::uint32_t>(type->interface_bases.size()));
+					for (const auto &base : type->interface_bases)
+						module::write_u32(section.data, type_index(*base));
+				}
+				const auto &methods = is_class ? type->class_methods : type->interface_methods;
+				module::write_u32(section.data, static_cast<std::uint32_t>(methods.size()));
+				for (const auto *method : methods)
 				{
 					module::write_u32(section.data, string_index(method->name()));
 					module::write_u32(section.data, _functions.at(method));
-					module::write_u32(section.data, 0);
+					const auto member_flags = static_cast<std::uint32_t>(method->qualifiers) |
+						(static_cast<std::uint32_t>(method->access) << method_access_shift) |
+						(method->is_constructor ? method_constructor : 0);
+					module::write_u32(section.data, member_flags);
+				}
+				if (layout)
+				{
+					const auto inherited = type->base_class ? type->base_class->fields.size() : 0;
+					module::write_u32(section.data, static_cast<std::uint32_t>(type->fields.size() - inherited));
+					for (auto offset = inherited; offset < type->fields.size(); ++offset)
+					{
+						module::write_u32(section.data, layout->member_indices.at(offset));
+						module::write_u32(section.data, static_cast<std::uint32_t>(type->fields[offset].access));
+					}
 				}
 			}
 			if (!section.data.empty())
@@ -111,13 +142,14 @@ namespace
 		{
 			module::custom_section::entry contracts{std::string(enum_contracts_section_name), {}};
 			for (const auto &[name, type] : mir.types)
-				if (type->enum_exported || !type->imported_enum_module.empty())
+				if (type->kind == type_kind_t::enum_ && (mir.initializer || !type->imported_enum_module.empty()))
 				{
 					module::write_u32(contracts.data, type_index(*type));
 					module::write_u32(contracts.data, type->imported_enum_module.empty() ? no_module_index
 						: string_index(type->imported_enum_module));
-					module::write_u32(contracts.data, string_index(type->display_name));
-					module::write_u32(contracts.data, static_cast<std::uint32_t>(type->enum_members.size()));
+					module::write_u32(contracts.data, string_index(type->enum_symbol));
+					module::write_u32(contracts.data, static_cast<std::uint32_t>(type->enum_members.size()) |
+						(type->enum_exported ? 0 : hidden_enum_contract));
 					for (const auto &[member, value] : type->enum_members)
 					{
 						module::write_u32(contracts.data, string_index(member));
@@ -214,7 +246,7 @@ namespace
 				if (!type->imported_enum_module.empty())
 				{
 					auto &library = dependency(type->imported_enum_module);
-					library.entries.push_back({kind::type_, string_index(type->display_name), type_index(*type)});
+					library.entries.push_back({kind::type_, string_index(type->enum_symbol), type_index(*type)});
 				}
 			for (const auto &[name, type] : mir.types)
 				if (!type->imported_object_module.empty())
@@ -310,7 +342,7 @@ namespace
 				const auto field_index = static_cast<std::uint32_t>(_module._member.entries.size());
 				fields.push_back(field_index);
 				_module._member.entries.push_back({false, field.is_mutable, string_index(field.name), field_type, offset});
-				if (field.is_public)
+				if (field.access == access_modifier_t::public_ && type.imported_object_module.empty())
 					_public_fields.push_back(field_index);
 			}
 			std::get<module::type_section::class_type>(_module._type.entries[index].info).member_indices = std::move(fields);
@@ -755,7 +787,7 @@ namespace
 		void write_function(const mir_function &function)
 		{
 			auto &code = _module._code.entries.emplace_back().code;
-			if (function.is_abstract || function.is_external || !function.imported_module.empty())
+			if (function.is_abstract || function.is_external || function.is_imported_member || !function.imported_module.empty())
 			{
 				module::write_u32(code, 0);
 				module::write_u8(code, static_cast<std::uint8_t>(opcode::halt_));

@@ -202,6 +202,7 @@ namespace x
 		std::string foreign_symbol;
 		std::string imported_module;
 		std::string imported_symbol;
+		bool is_imported_member = false;
 		bool is_native = false;
 		bool is_virtual = false;
 		bool is_override = false;
@@ -260,6 +261,7 @@ namespace x
 		std::shared_ptr<hir_type> type;
 		std::map<std::string, std::int32_t> values;
 		std::string imported_module;
+		std::string imported_symbol;
 		bool is_exported = false;
 		hir_node *parent = nullptr;
 
@@ -289,6 +291,9 @@ namespace x
 	public:
 		bool is_final = false;
 		bool is_abstract = false;
+		std::string imported_module;
+		std::string imported_symbol;
+		bool is_exported = false;
 		x::access_modifier_t access = x::access_modifier_t::public_;
 		std::shared_ptr<hir_type> type;
 		std::vector<hir_function *> constructors;

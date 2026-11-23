@@ -33,7 +33,7 @@ namespace x
 		std::string name;
 		std::weak_ptr<mir_type> type;
 		bool is_mutable;
-		bool is_public = false;
+		access_modifier_t access = access_modifier_t::private_;
 	};
 
 	struct mir_interface_binding
@@ -67,9 +67,11 @@ namespace x
 		x::type_kind_t kind;
 		x::basetype_t base_type = x::basetype_t::void_;
 		bool is_abstract = false;
+		bool is_final = false;
 		std::vector<std::int32_t> enum_values;
 		std::map<std::string, std::int32_t> enum_members;
 		std::string imported_enum_module;
+		std::string enum_symbol;
 		bool enum_exported = false;
 
 		// for array type
@@ -88,6 +90,7 @@ namespace x
 		std::vector<std::shared_ptr<mir_type>> interfaces;
 		std::vector<mir_field> fields;
 		std::vector<mir_function *> virtual_methods;
+		std::vector<mir_function *> class_methods;
 		std::vector<mir_function *> interface_methods;
 		std::vector<std::shared_ptr<mir_type>> interface_bases;
 		std::string imported_object_module;
@@ -335,6 +338,9 @@ namespace x
 
 	public:
 		bool is_external = false;
+		bool is_imported_member = false;
+		bool is_constructor = false;
+		qualified_t qualifiers = qualified_t::none_;
 		bool is_async = false;
 		bool foreign_static = false;
 		std::string foreign_library;

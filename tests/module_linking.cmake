@@ -384,3 +384,117 @@ expect_command(0 "" "^$" "${X}" run interfaces/type_only.xmod)
 file(WRITE "${work}/interfaces/contract.x" "public interface Contract { func get() -> bool; }")
 expect_command(0 "" "^$" "${XC}" --library interfaces/contract.x)
 expect_command(1 "" "no compatible interface export for 'Contract'" "${X}" run interfaces/type_only.xmod)
+
+file(MAKE_DIRECTORY "${work}/classes" "${work}/class_deploy")
+file(WRITE "${work}/classes/model.x" [=[
+public interface Value { func value() -> int32; }
+enum State { Initial = 2 }
+class Storage {
+	private var scratch: State = State.Initial;
+	protected var offset: int32;
+	protected construct(n: int32) { this.offset = n + 1; }
+	protected func seed() -> int32 { return this.offset + cast<int32>(this.scratch); }
+}
+public abstract class Counter : Storage, Value {
+	public var count: int32;
+	public var const key: int32 = 2;
+	protected construct(n: int32) { super(n); this.count = n; }
+	public func abstract value() -> int32;
+	protected func virtual bonus() -> int32 { return this.seed(); }
+	public func total() -> int32 { return this.value() + this.bonus() + this.key; }
+	public func static create(n: int32) -> Counter { return new Fixed(n); }
+}
+class Fixed : Counter {
+	construct(n: int32) { super(n); }
+	public func override value() -> int32 { return this.count; }
+}
+public final class Token {
+	public var amount: int32;
+	construct(n: int32) { this.amount = n; }
+	public operator +(other: Token) -> int32 { return this.amount + other.amount; }
+}
+template<T> class Box {
+	public var value: T;
+	construct(value: T) { this.value = value; }
+}
+public using IntBox = Box<int32>;
+public func sum(value: Counter) -> int32 { return value.total(); }
+]=])
+file(WRITE "${work}/classes/bridge.x" [=[
+import "./model.xmod", type=module as model;
+public class Derived : model.Counter {
+	construct(n: int32) { super(n); }
+	public func override value() -> int32 { return this.count + this.offset; }
+	protected func override bonus() -> int32 { return base.bonus() + 1; }
+}
+]=])
+file(WRITE "${work}/classes/app.x" [=[
+import "./model.xmod", type=module as model;
+import "./bridge.xmod", type=module as bridge;
+class Local : bridge.Derived {
+	public var extra: int32 = 2;
+	construct(n: int32) { super(n); }
+	public func override value() -> int32 { return base.value() + this.extra; }
+}
+func main() -> int32 {
+	var initialized = model.Counter.create(3);
+	if (initialized.total() != 11 || initialized.key != 2) { return 0; }
+	var objectValue: object = new model.Token(4);
+	if (cast<int32>(objectValue.amount) != 4) { return 0; }
+	if (new model.Token(4) + new model.Token(5) != 9) { return 0; }
+	var item: model.Counter = new Local(10);
+	item.count += 3;
+	var view: model.Value = item;
+	if (view.value() != 26 || !((item as bridge.Derived) is bridge.Derived)) { return 0; }
+	var result = new model.IntBox(model.sum(item));
+	return result.value;
+}
+]=])
+file(WRITE "${work}/classes/bridge_client.x" [=[
+import "./bridge.xmod", type=module as bridge;
+func main() -> int32 { return new bridge.Derived(10).total() + 5; }
+]=])
+expect_command(0 "" "^$" "${XC}" --library classes/model.x)
+expect_command(0 "" "^$" "${XC}" --library classes/bridge.x)
+expect_command(0 "" "^$" "${XC}" classes/app.x -o class_deploy/app.xmod)
+expect_command(0 "" "^$" "${XC}" classes/bridge_client.x -o class_deploy/bridge_client.xmod)
+file(COPY "${work}/classes/model.xmod" "${work}/classes/bridge.xmod" DESTINATION "${work}/class_deploy")
+expect_command(42 "" "^$" "${X}" run class_deploy/app.xmod)
+expect_command(42 "" "^$" "${X}" run class_deploy/bridge_client.xmod)
+
+file(WRITE "${work}/classes/private.x" [=[
+import "./model.xmod", type=module as model;
+func main() { var value = model.Counter.create(1).scratch; }
+]=])
+expect_command(1 "" "member 'Storage.scratch' is not accessible" "${XC}" --check classes/private.x)
+
+file(WRITE "${work}/classes/const.x" [=[
+import "./model.xmod", type=module as model;
+func main() { var value = model.Counter.create(1); value.key = 0; }
+]=])
+expect_command(1 "" "assignment target must be a mutable" "${XC}" --check classes/const.x)
+
+file(WRITE "${work}/classes/final.x" [=[
+import "./model.xmod", type=module as model;
+class Invalid : model.Token {}
+func main() {}
+]=])
+expect_command(1 "" "cannot inherit a final class" "${XC}" --check classes/final.x)
+
+file(WRITE "${work}/classes/abstract.x" [=[
+import "./model.xmod", type=module as model;
+func main() { var value = new model.Counter(1); }
+]=])
+expect_command(1 "" "cannot instantiate abstract class 'Counter'" "${XC}" --check classes/abstract.x)
+
+file(WRITE "${work}/classes/record.x" "public class Data { public var value: int32; }")
+file(WRITE "${work}/classes/client.x" [=[
+import "./record.xmod", type=module as record;
+func main() { var data = new record.Data(); }
+]=])
+expect_command(0 "" "^$" "${XC}" --library classes/record.x)
+expect_command(0 "" "^$" "${XC}" classes/client.x)
+expect_command(0 "" "^$" "${X}" run classes/client.xmod)
+file(WRITE "${work}/classes/record.x" "public class Data { public var value: bool; }")
+expect_command(0 "" "^$" "${XC}" --library classes/record.x)
+expect_command(1 "" "no compatible class export for 'Data'" "${X}" run classes/client.xmod)

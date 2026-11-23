@@ -745,8 +745,9 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		type->display_name = enumeration->fullname();
 		type->imported_enum_module = enumeration->imported_module;
 		type->enum_exported = enumeration->is_exported;
-		if (type->enum_exported || !type->imported_enum_module.empty())
-			type->enum_members = enumeration->values;
+		type->enum_symbol = !enumeration->imported_symbol.empty() ? enumeration->imported_symbol
+			: enumeration->is_exported ? enumeration->fullname() : type->name;
+		type->enum_members = enumeration->values;
 		for (const auto &member : enumeration->values)
 			type->enum_values.push_back(member.second);
 		std::sort(type->enum_values.begin(), type->enum_values.end());
@@ -758,6 +759,11 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		auto type = std::make_shared<mir_type>(object->type->fullname, type_kind_t::class_);
 		type->display_name = object->type->name;
 		type->is_abstract = object->is_abstract;
+		type->is_final = object->is_final;
+		type->imported_object_module = object->imported_module;
+		type->object_exported = object->is_exported;
+		type->object_symbol = !object->imported_symbol.empty() ? object->imported_symbol
+			: object->is_exported ? object->fullname() : object->type->fullname;
 		result->add_type(std::move(type));
 	}
 	for (const auto &contract : hir.interfaces)
@@ -803,7 +809,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 			type->base_class = result->find_type(object->base_class->fullname);
 		for (const auto &field : object->fields)
 			type->fields.push_back({field->name, result->find_type(field->type->fullname),
-				!(field->qualified & qualified_t::const_), field->access == access_modifier_t::public_});
+				!(field->qualified & qualified_t::const_), field->access});
 	}
 	std::unordered_map<const hir_function *, mir_function *> functions;
 	for (const auto &source : hir.functions)
@@ -815,6 +821,9 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		target->access = source->access;
 		target->is_abstract = source->is_abstract;
 		target->is_external = source->is_external;
+		target->is_imported_member = source->is_imported_member;
+		target->is_constructor = source->is_constructor;
+		target->qualifiers = source->qualified;
 		target->is_async = source->is_async;
 		target->foreign_static = source->foreign_static;
 		target->foreign_library = source->foreign_library;
@@ -842,6 +851,11 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &object : hir.classes)
 	{
 		auto type = result->find_type(object->type->fullname);
+		for (const auto *constructor : object->constructors)
+			type->class_methods.push_back(functions.at(constructor));
+		for (const auto &method : object->methods)
+			if (method->parent == object.get())
+				type->class_methods.push_back(functions.at(method.get()));
 		for (const auto *method : object->virtual_methods)
 			type->virtual_methods.push_back(functions.at(method));
 		for (const auto &binding : object->interface_bindings)
@@ -875,7 +889,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		result->globals.push_back(std::move(slot));
 	}
 	for (const auto &source : hir.functions)
-		if (!source->is_abstract && !source->is_external && source->imported_module.empty())
+		if (!source->is_abstract && !source->is_external && !source->is_imported_member && source->imported_module.empty())
 			function_lowering(*source, *functions.at(source.get()), functions, globals);
 	if (hir.entry)
 		result->entry = functions.at(hir.entry);

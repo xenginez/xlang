@@ -170,6 +170,7 @@ namespace
 			std::size_t depth = 0;
 			bool visiting = false;
 			bool complete = false;
+			const module_object_contract *imported = nullptr;
 		};
 
 		struct interface_definition
@@ -505,7 +506,8 @@ namespace
 					const auto &library = *_sources[_source_index].binary_libraries.at(import->alias).exports;
 					auto &types = _module_named_types[_source_index];
 					for (const auto &symbol : library.enums)
-						types.emplace(import->alias + "." + symbol.type->enumeration->name, symbol.type);
+						if (symbol.type->enumeration->is_public)
+							types.emplace(import->alias + "." + symbol.type->enumeration->name, symbol.type);
 					for (const auto &contract : library.objects)
 						if (!contract.imported && (contract.flags & public_object_contract))
 							types.emplace(import->alias + "." + contract.type->nominal->symbol, contract.type);
@@ -815,9 +817,12 @@ namespace
 			case module_type_kind::interface_:
 				result = declare_imported_interface(source, *_object_contracts.at(shape.get()));
 				break;
+			case module_type_kind::class_:
+				result = declare_imported_class(source, *_object_contracts.at(shape.get()));
+				break;
 			}
 			_imported_types.emplace(shape.get(), result);
-			if (shape->kind == module_type_kind::interface_ && _layouts_ready && !_building_layouts)
+			if (shape->nominal && _layouts_ready && !_building_layouts)
 				complete_type_layouts();
 			return result;
 		}
@@ -839,6 +844,8 @@ namespace
 			enumeration->set_location(source.line(), source.column());
 			enumeration->set_fullname(contract.name);
 			enumeration->imported_module = library_path(source, contract.file);
+			enumeration->imported_symbol = contract.symbol;
+			enumeration->is_exported = contract.is_public;
 			enumeration->values = contract.members;
 			auto type = std::make_shared<hir_type>(contract.name, type_kind_t::enum_);
 			type->fullname = std::format("<imported enum {}>", _imported_types.size());
@@ -867,6 +874,29 @@ namespace
 				.source_index = _source_index, .imported = &contract});
 			_module->add_type(type);
 			_module->interfaces.push_back(std::move(declaration));
+			return type;
+		}
+
+		std::shared_ptr<hir_type> declare_imported_class(const ast_node &source, const module_object_contract &contract)
+		{
+			const auto &nominal = *contract.type->nominal;
+			auto declaration = std::make_shared<hir_class_decl>(contract.name);
+			declaration->set_fullname(contract.name);
+			declaration->set_location(source.line(), source.column());
+			declaration->imported_module = library_path(source, nominal.file);
+			declaration->imported_symbol = nominal.symbol;
+			declaration->is_exported = (contract.flags & public_object_contract) != 0;
+			declaration->is_abstract = (contract.flags & abstract_object_contract) != 0;
+			declaration->is_final = (contract.flags & final_object_contract) != 0;
+			auto type = std::make_shared<hir_type>(contract.name, type_kind_t::class_);
+			type->fullname = std::format("<imported class {}>", _imported_types.size());
+			declaration->type = type;
+			_class_types.emplace(type.get(), declaration.get());
+			_class_indices.emplace(declaration.get(), _class_definitions.size());
+			_class_definitions.push_back({.source = nullptr, .declaration = declaration.get(),
+				.source_index = _source_index, .imported = &contract});
+			_module->add_type(type);
+			_module->classes.push_back(std::move(declaration));
 			return type;
 		}
 
@@ -975,6 +1005,8 @@ namespace
 						_enum_types.at(entry.type.get())->is_exported = true;
 					else if (entry.type->kind == type_kind_t::interface_)
 						_interface_types.at(entry.type.get())->is_exported = true;
+					else if (entry.type->kind == type_kind_t::class_)
+						_class_types.at(entry.type.get())->is_exported = true;
 				}
 		}
 
@@ -1309,11 +1341,22 @@ namespace
 			function->set_location(source.line(), source.column());
 			function->set_fullname(std::format("{}.<method {}>", type->fullname, method.index));
 			function->parent = &owner;
+			function->is_imported_member = true;
+			function->access = method.access();
+			function->qualified = method.qualifiers();
+			function->is_constructor = method.is_constructor();
+			function->is_static = function->qualified & qualified_t::static_;
+			function->is_abstract = function->qualified & qualified_t::abstract_;
+			function->is_override = function->qualified & qualified_t::override_;
+			function->is_virtual = function->is_abstract || function->is_override || (function->qualified & qualified_t::virtual_);
 			function->return_type = imported_type(source, method.signature.result);
-			function->receiver = at<hir_parameter>(source);
-			function->receiver->name = "this";
-			function->receiver->type = type;
-			for (std::size_t i = 1; i < method.signature.parameters.size(); ++i)
+			if (!function->is_static)
+			{
+				function->receiver = at<hir_parameter>(source);
+				function->receiver->name = "this";
+				function->receiver->type = type;
+			}
+			for (std::size_t i = function->receiver ? 1 : 0; i < method.signature.parameters.size(); ++i)
 			{
 				auto param = at<hir_parameter>(source);
 				param->index = static_cast<std::uint32_t>(i);
@@ -1329,14 +1372,24 @@ namespace
 			if (definition.complete)
 				return;
 			const type_environment context(*this, definition.source_index, definition.scope, definition.types);
-			const auto &source = *definition.source;
+			const auto &location = definition.source ? static_cast<const ast_node &>(*definition.source)
+				: *_sources[definition.source_index].program;
 			auto &owner = *definition.declaration;
 			if (definition.visiting)
-				fail(source, "cyclic class inheritance");
+				fail(location, "cyclic class inheritance");
 			if (visiting_depth > max_inheritance_depth)
-				fail(source, "class inheritance depth exceeded");
+				fail(location, "class inheritance depth exceeded");
 			definition.visiting = true;
 			definition.depth = 1;
+			if (definition.imported)
+			{
+				declare_imported_class_members(location, definition, visiting_depth);
+				complete_class_members(location, owner);
+				definition.visiting = false;
+				definition.complete = true;
+				return;
+			}
+			const auto &source = *definition.source;
 			std::vector<std::shared_ptr<hir_type>> declared_interfaces;
 			if (source.base_class)
 			{
@@ -1344,21 +1397,7 @@ namespace
 				if (base_type->kind == type_kind_t::interface_)
 					declared_interfaces.push_back(std::move(base_type));
 				else
-				{
-					const auto *base = object_class(*source.base_class, base_type);
-					if (base->is_final)
-						fail(*source.base_class, "cannot inherit a final class");
-					auto &base_definition = _class_definitions[_class_indices.at(base)];
-					declare_members(base_definition, visiting_depth + 1);
-					definition.depth = base_definition.depth + 1;
-					if (definition.depth > max_inheritance_depth)
-						fail(source, "class inheritance depth exceeded");
-					owner.type->base_class = owner.base_class = std::move(base_type);
-					owner.fields = base->fields;
-					owner.methods = base->methods;
-					owner.virtual_methods = base->virtual_methods;
-					owner.interfaces = base->interfaces;
-				}
+					add_class_base(*source.base_class, definition, base_type, visiting_depth);
 			}
 			for (const auto &contract : source.interfaces)
 			{
@@ -1370,10 +1409,7 @@ namespace
 				declared_interfaces.push_back(std::move(contract_type));
 			}
 			for (const auto &contract : declared_interfaces)
-			{
-				declare_interface_members(_interface_definitions[_interface_indices.at(_interface_types.at(contract.get()))]);
-				include_interface(owner.interfaces, contract);
-			}
+				add_class_interface(owner, contract);
 			owner.type->interfaces = owner.interfaces;
 
 			for (const auto &input : source.members)
@@ -1424,6 +1460,71 @@ namespace
 				owner.constructors.push_back(
 					declare_function(*ctor, definition.scope, owner.fullname() + ".<construct>", &owner, &source).get());
 			}
+			complete_class_members(source, owner);
+			definition.visiting = false;
+			definition.complete = true;
+		}
+
+		void add_class_base(const ast_node &source, class_definition &definition,
+			const std::shared_ptr<hir_type> &type, std::size_t visiting_depth)
+		{
+			const auto *base = object_class(source, type);
+			if (base->is_final)
+				fail(source, "cannot inherit a final class");
+			auto &base_definition = _class_definitions[_class_indices.at(base)];
+			declare_members(base_definition, visiting_depth + 1);
+			definition.depth = base_definition.depth + 1;
+			if (definition.depth > max_inheritance_depth)
+				fail(source, "class inheritance depth exceeded");
+			auto &owner = *definition.declaration;
+			owner.type->base_class = owner.base_class = type;
+			owner.fields = base->fields;
+			owner.methods = base->methods;
+			owner.virtual_methods = base->virtual_methods;
+			owner.interfaces = base->interfaces;
+		}
+
+		void add_class_interface(hir_class_decl &owner, const std::shared_ptr<hir_type> &contract)
+		{
+			declare_interface_members(_interface_definitions[_interface_indices.at(_interface_types.at(contract.get()))]);
+			include_interface(owner.interfaces, contract);
+		}
+
+		void declare_imported_class_members(const ast_node &location, class_definition &definition, std::size_t visiting_depth)
+		{
+			auto &owner = *definition.declaration;
+			const auto &contract = *definition.imported;
+			for (const auto &base : contract.bases)
+			{
+				const auto type = imported_type(location, base);
+				if (type->kind == type_kind_t::class_)
+					add_class_base(location, definition, type, visiting_depth);
+				else
+					add_class_interface(owner, type);
+			}
+			owner.type->interfaces = owner.interfaces;
+			for (const auto &field : contract.fields)
+			{
+				auto member = at<hir_local_stmt>(location);
+				member->name = field.name;
+				member->type = imported_type(location, field.type);
+				member->access = field.access;
+				member->qualified = field.is_mutable ? qualified_t::none_ : qualified_t::const_;
+				member->declaring_class = &owner;
+				owner.fields.push_back(std::move(member));
+			}
+			for (const auto &method : contract.methods)
+			{
+				auto member = imported_method(location, owner, owner.type, method);
+				if (member->is_constructor)
+					owner.constructors.push_back(member.get());
+				else
+					add_method(location, owner, std::move(member));
+			}
+		}
+
+		void complete_class_members(const ast_node &source, hir_class_decl &owner)
+		{
 			if (!owner.is_abstract)
 				for (auto *method : owner.virtual_methods)
 					if (method->is_abstract)
@@ -1452,8 +1553,6 @@ namespace
 				}
 				owner.interface_bindings.push_back(std::move(binding));
 			}
-			definition.visiting = false;
-			definition.complete = true;
 		}
 
 		static bool same_parameters(const hir_function &lhs, const hir_function &rhs)
@@ -1467,7 +1566,7 @@ namespace
 			return lhs.return_type == rhs.return_type && same_parameters(lhs, rhs);
 		}
 
-		void add_method(const function_declaration &source, hir_class_decl &owner, std::shared_ptr<hir_function> method)
+		void add_method(const ast_node &source, hir_class_decl &owner, std::shared_ptr<hir_function> method)
 		{
 			if (std::any_of(owner.fields.begin(), owner.fields.end(), [&](const auto &field) { return field->name == method->name(); }))
 				fail(source, std::format("duplicate class member '{}'", method->name()));

@@ -12,7 +12,7 @@
 
 namespace x
 {
-	enum class module_type_kind { primitive, array, tuple, function, task, enumeration, interface_ };
+	enum class module_type_kind { primitive, array, tuple, function, task, enumeration, interface_, class_ };
 	struct module_type;
 	using module_type_ref = std::shared_ptr<const module_type>;
 
@@ -34,9 +34,12 @@ namespace x
 		std::filesystem::path file;
 		std::string name;
 		std::map<std::string, std::int32_t> members;
+		std::string symbol;
+		bool is_public;
 		auto operator<=>(const module_enum_type &other) const
 		{
-			return std::tie(owner, name, members) <=> std::tie(other.owner, other.name, other.members);
+			return std::tie(owner, symbol, name, members, is_public) <=>
+				std::tie(other.owner, other.symbol, other.name, other.members, other.is_public);
 		}
 		bool operator==(const module_enum_type &other) const { return (*this <=> other) == 0; }
 	};
@@ -109,6 +112,13 @@ namespace x
 	};
 
 	inline constexpr std::uint32_t public_object_contract = 1;
+	inline constexpr std::uint32_t final_object_contract = 2;
+	inline constexpr std::uint32_t abstract_object_contract = 4;
+	inline constexpr std::uint32_t hidden_enum_contract = 1u << 31;
+	inline constexpr unsigned method_access_shift = 8;
+	inline constexpr std::uint32_t method_constructor = 1u << 10;
+	inline constexpr auto method_qualifiers = qualified_t::static_ | qualified_t::abstract_ | qualified_t::virtual_ |
+		qualified_t::override_ | qualified_t::final_;
 
 	struct module_method_contract
 	{
@@ -116,7 +126,20 @@ namespace x
 		module_signature signature;
 		std::uint32_t index;
 		std::uint32_t flags;
+		access_modifier_t access() const { return static_cast<access_modifier_t>((flags >> method_access_shift) & 3); }
+		qualified_t qualifiers() const { return static_cast<qualified_t>(flags & static_cast<std::uint32_t>(method_qualifiers)); }
+		bool is_constructor() const { return (flags & method_constructor) != 0; }
 		bool same_layout(const module_method_contract &other) const;
+	};
+
+	struct module_field_contract
+	{
+		std::string name;
+		module_type_ref type;
+		std::uint32_t index;
+		access_modifier_t access;
+		bool is_mutable;
+		bool same_layout(const module_field_contract &other) const;
 	};
 
 	struct module_object_contract
@@ -128,6 +151,7 @@ namespace x
 		bool imported;
 		std::vector<module_type_ref> bases;
 		std::vector<module_method_contract> methods;
+		std::vector<module_field_contract> fields;
 		bool same_layout(const module_object_contract &other) const;
 	};
 
@@ -190,6 +214,7 @@ namespace x
 			bool imported;
 			std::vector<std::uint32_t> bases;
 			std::vector<method> methods;
+			std::vector<std::pair<std::uint32_t, access_modifier_t>> fields;
 		};
 
 		const module &_module;
