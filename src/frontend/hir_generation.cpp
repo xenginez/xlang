@@ -13,6 +13,7 @@
 
 #include "ast_node.h"
 #include "common/bytecode.h"
+#include "common/module_file.h"
 #include "common/numeric.h"
 #include "hir_node.h"
 #include "source_module.h"
@@ -35,7 +36,7 @@ namespace
 		hir_lowering(std::span<const source_module> sources, bool library)
 			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
 			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()),
-			  _module_type_aliases(sources.size()), _function_templates(sources.size()),
+			  _module_named_types(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
 			  _module_globals(sources.size()), _global_definitions(sources.size()), _io_aliases(sources.size()), _async_aliases(sources.size())
 		{
@@ -491,8 +492,15 @@ namespace
 			if (const auto *import = dynamic_cast<const import_node *>(&node))
 			{
 				if (import->import_type == import_t::module_)
-					for (const auto &alias : _sources[_source_index].binary_libraries.at(import->alias).exports->type_aliases)
-						_module_type_aliases[_source_index].emplace(import->alias + "." + alias.name, alias.target);
+				{
+					const auto &library = *_sources[_source_index].binary_libraries.at(import->alias).exports;
+					auto &types = _module_named_types[_source_index];
+					for (const auto &symbol : library.enums)
+						types.emplace(import->alias + "." + symbol.type->enumeration->name, symbol.type);
+					for (const auto &alias : library.type_aliases)
+						if (!types.emplace(import->alias + "." + alias.name, alias.target).second)
+							fail(node, "duplicate library type name '" + alias.name + "'");
+				}
 				return;
 			}
 			if (const auto *ns = dynamic_cast<const namespace_declaration *>(&node))
@@ -789,9 +797,34 @@ namespace
 			case module_type_kind::task:
 				result = task_type_for(imported_type(source, shape->children.front()));
 				break;
+			case module_type_kind::enumeration:
+				result = declare_imported_enum(source, *shape->enumeration);
+				break;
 			}
 			_imported_types.emplace(shape.get(), result);
 			return result;
+		}
+
+		std::shared_ptr<hir_type> declare_imported_enum(const ast_node &source, const module_enum_type &contract)
+		{
+			if (_enum_import_root.empty())
+				_enum_import_root = std::filesystem::canonical(utf8_path(_module->path())).parent_path();
+			const auto relative = contract.file.lexically_relative(_enum_import_root);
+			if (relative.empty())
+				fail(source, "cannot describe the enum's module relative to the root source");
+			const auto path = relative.generic_u8string();
+			auto enumeration = std::make_shared<hir_enum_decl>(contract.name);
+			enumeration->set_location(source.line(), source.column());
+			enumeration->set_fullname(contract.name);
+			enumeration->imported_module.assign(path.begin(), path.end());
+			enumeration->values = contract.members;
+			auto type = std::make_shared<hir_type>(contract.name, type_kind_t::enum_);
+			type->fullname = std::format("<imported enum {}>", _imported_types.size());
+			enumeration->type = type;
+			_enum_types.emplace(type.get(), enumeration.get());
+			_module->add_type(type);
+			_module->enums.push_back(std::move(enumeration));
+			return type;
 		}
 
 		void declare_module_import(const import_node &declaration)
@@ -891,8 +924,13 @@ namespace
 				if (slot->access == access_modifier_t::public_)
 					_module->global_exports.emplace_back(name, slot);
 			for (const auto &[name, entry] : _named_types.front())
-				if (entry.alias && entry.access == access_modifier_t::public_)
-					_module->type_alias_exports.emplace_back(name, entry.type);
+				if (entry.access == access_modifier_t::public_)
+				{
+					if (entry.alias)
+						_module->type_alias_exports.emplace_back(name, entry.type);
+					else if (entry.type->kind == type_kind_t::enum_)
+						_enum_types.at(entry.type.get())->is_exported = true;
+				}
 		}
 
 		hir_function *build_entry(hir_function *main)
@@ -1470,9 +1508,9 @@ namespace
 			const auto [entry, imported] = find_name(name, _named_types);
 			if (!entry)
 			{
-				const auto &aliases = _module_type_aliases[_source_index];
-				if (const auto alias = aliases.find(name); alias != aliases.end())
-					return imported_type(node, alias->second);
+				const auto &types = _module_named_types[_source_index];
+				if (const auto type = types.find(name); type != types.end())
+					return imported_type(node, type->second);
 				return {};
 			}
 			if (imported && entry->access != access_modifier_t::public_)
@@ -3084,9 +3122,10 @@ namespace
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, overload_set>> _module_functions;
 		std::map<const module_type *, std::shared_ptr<hir_type>> _imported_types;
+		std::filesystem::path _enum_import_root;
 		std::set<std::string> _import_paths;
 		std::vector<std::map<std::string, named_type>> _named_types;
-		std::vector<std::map<std::string, module_type_ref>> _module_type_aliases;
+		std::vector<std::map<std::string, module_type_ref>> _module_named_types;
 		std::vector<std::map<std::string, function_template>> _function_templates;
 		std::vector<std::map<std::string, type_template>> _type_templates;
 		std::map<const hir_type *, type_specialization> _type_specializations;

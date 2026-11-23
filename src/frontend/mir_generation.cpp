@@ -742,6 +742,11 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 	for (const auto &enumeration : hir.enums)
 	{
 		auto type = std::make_shared<mir_type>(enumeration->type->fullname, type_kind_t::enum_);
+		type->display_name = enumeration->fullname();
+		type->imported_enum_module = enumeration->imported_module;
+		type->enum_exported = enumeration->is_exported;
+		if (type->enum_exported || !type->imported_enum_module.empty())
+			type->enum_members = enumeration->values;
 		for (const auto &member : enumeration->values)
 			type->enum_values.push_back(member.second);
 		std::sort(type->enum_values.begin(), type->enum_values.end());

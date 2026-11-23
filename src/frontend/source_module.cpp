@@ -47,10 +47,10 @@ namespace
 				const auto compiled = module::load_from_memory(read_file(file));
 				if (!compiled || compiled->_version != module_version)
 					throw std::runtime_error("invalid or unsupported xlang library module");
-				exports = std::make_shared<const module_library_interface>(module_interface_reader(*compiled, _export_types).exports());
+				exports = std::make_shared<const module_library_interface>(module_interface_reader(*compiled, _export_types, path).exports());
 			}
 			const auto utf8 = relative.generic_u8string();
-			return {std::string(utf8.begin(), utf8.end()), file, exports};
+			return {std::string(utf8.begin(), utf8.end()), exports};
 		}
 
 		static std::shared_ptr<program_node> parse(const std::vector<std::byte> &bytes, std::string_view name)

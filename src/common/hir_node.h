@@ -259,6 +259,8 @@ namespace x
 		x::access_modifier_t access = x::access_modifier_t::public_;
 		std::shared_ptr<hir_type> type;
 		std::map<std::string, std::int32_t> values;
+		std::string imported_module;
+		bool is_exported = false;
 		hir_node *parent = nullptr;
 
 	private:

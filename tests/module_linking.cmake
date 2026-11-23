@@ -256,3 +256,67 @@ import "./base.xmod", type=module as shared;
 func main() { var value: shared.api.Hidden = 42; }
 ]=])
 expect_command(1 "" "unknown type 'shared.api.Hidden'" "${XC}" --check aliases/private.x)
+
+file(MAKE_DIRECTORY "${work}/enums/model" "${work}/enums/bridge" "${work}/enum_run/model" "${work}/enum_run/bridge")
+file(WRITE "${work}/enums/model/types.x" [=[
+namespace types {
+	public enum State { Ready = 20, Active, Alias = Active }
+	public using Current = State;
+	public var state: State = State.Ready;
+	public func echo(value: State) -> State { return value; }
+}
+]=])
+file(WRITE "${work}/enums/other.x" [=[
+namespace types { public enum State { Ready = 20, Active, Alias = Active } }
+]=])
+file(WRITE "${work}/enums/bridge/api.x" [=[
+import "../model/types.xmod", type=module as model;
+public using Kind = model.types.State;
+public func pair(value: Kind) -> Kind, bool {
+	model.types.state = value;
+	return model.types.echo(value), true;
+}
+]=])
+file(WRITE "${work}/enums/app.x" [=[
+import "./bridge/api.xmod", type=module as service;
+import "./model/types.xmod", type=module as model;
+import "./other.xmod", type=module as other;
+func main() -> int32 {
+	var candidate: service.Kind = model.types.State.Active;
+	var different: object = other.types.State.Active;
+	if (different is service.Kind) { return 0; }
+	var result: (model.types.Current, bool) = service.pair(candidate);
+	if (result != (model.types.State.Alias, true)) { return 0; }
+	var boxed: object = model.types.state;
+	if (!(boxed is service.Kind) || typeof(boxed) != "types.State") { return 0; }
+	return cast<int32>(cast<service.Kind>(boxed)) * 2;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" --library enums/model/types.x)
+expect_command(0 "" "^$" "${XC}" --library enums/other.x)
+expect_command(0 "" "^$" "${XC}" --library enums/bridge/api.x)
+expect_command(0 "" "^$" "${XC}" enums/app.x -o enum_run/app.xmod)
+file(COPY "${work}/enums/model/types.xmod" DESTINATION "${work}/enum_run/model")
+file(COPY "${work}/enums/bridge/api.xmod" DESTINATION "${work}/enum_run/bridge")
+file(COPY "${work}/enums/other.xmod" DESTINATION "${work}/enum_run")
+expect_command(42 "" "^$" "${X}" run enum_run/app.xmod)
+
+file(WRITE "${work}/enums/bridge_only.x" [=[
+import "./bridge/api.xmod", type=module as service;
+func main() -> int32 { return cast<int32>(service.Kind.Active); }
+]=])
+expect_command(0 "" "^$" "${XC}" enums/bridge_only.x -o enum_run/bridge_only.xmod)
+expect_command(21 "" "^$" "${X}" run enum_run/bridge_only.xmod)
+expect_command(1 "" "output path refers to an imported library module" "${XC}" enums/bridge_only.x -o enums/model/types.xmod)
+
+file(WRITE "${work}/enums/type_only.x" [=[
+import "./model/types.xmod", type=module as model;
+func main() -> int32 { return cast<int32>(model.types.State.Active); }
+]=])
+expect_command(0 "" "^$" "${XC}" enums/type_only.x -o enum_run/type_only.xmod)
+expect_command(21 "" "^$" "${X}" run enum_run/type_only.xmod)
+file(WRITE "${work}/enums/replacement.x" [=[
+namespace types { public enum State { Ready = 20, Active, Renamed = Active } }
+]=])
+expect_command(0 "" "^$" "${XC}" --library enums/replacement.x -o enum_run/model/types.xmod)
+expect_command(1 "" "no compatible enum export for 'types.State'" "${X}" run enum_run/type_only.xmod)

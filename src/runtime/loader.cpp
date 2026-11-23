@@ -172,7 +172,7 @@ namespace
 			if (!entry || module_function_record(root, module_initializer_section_name))
 				throw std::runtime_error("library module has no executable entry function");
 			_loaded.try_emplace(std::filesystem::canonical(path));
-			module_interface_reader reader(root, _type_pool);
+			module_interface_reader reader(root, _type_pool, path);
 			const auto imports = resolve_imports(root, path, 0, reader);
 			const auto indices = append_module(root, path, imports, reader);
 			const auto linked_entry = append_entry(indices.functions(*entry));
@@ -188,6 +188,7 @@ namespace
 		{
 			std::map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> functions;
 			std::map<std::uint32_t, std::uint32_t> globals;
+			std::map<std::uint32_t, std::uint32_t> enums;
 		};
 
 		struct library
@@ -195,6 +196,7 @@ namespace
 			bool visiting = true;
 			std::map<symbol_key, std::uint32_t> functions;
 			std::map<std::string, std::pair<module_global_signature, std::uint32_t>> globals;
+			std::map<std::string, std::pair<module_type_ref, std::uint32_t>> enums;
 		};
 
 		const library &load_library(const fs_path &path, unsigned depth)
@@ -215,7 +217,7 @@ namespace
 			if (size > 4 * module::max_file_size - _decoded_size)
 				throw std::runtime_error("linked xlang modules exceed 64 MiB");
 			_decoded_size += size;
-			module_interface_reader reader(*input, _type_pool);
+			module_interface_reader reader(*input, _type_pool, path);
 			const auto exports = reader.exports();
 			const auto imports = resolve_imports(*input, path, depth, reader);
 			const auto indices = append_module(*input, path, imports, reader);
@@ -228,6 +230,8 @@ namespace
 					throw std::runtime_error("cannot re-export an imported global");
 				result.globals.emplace(symbol.name, std::pair{symbol.signature, indices.globals(symbol.index)});
 			}
+			for (const auto &symbol : exports.enums)
+				result.enums.emplace(symbol.type->enumeration->name, std::pair{symbol.type, indices.types(symbol.index)});
 			result.visiting = false;
 			return result;
 		}
@@ -250,6 +254,16 @@ namespace
 					{
 						using kind = module::import_section::import_t;
 						const auto &symbol = input._string.strings.at(item.name);
+						if (item.type == kind::type_)
+						{
+							const auto target = symbols.enums.find(symbol);
+							if (!reader.is_imported_enum(item.index) || target == symbols.enums.end() ||
+								reader.type(item.index) != target->second.first)
+								throw std::runtime_error("no compatible enum export for '" + symbol + "'");
+							if (!result.enums.emplace(item.index, target->second.second).second)
+								throw std::runtime_error("duplicate module enum import");
+							continue;
+						}
 						if (item.type == kind::global_)
 						{
 							const auto target = symbols.globals.find(symbol);
@@ -280,7 +294,7 @@ namespace
 			return result;
 		}
 
-		module_indices::type_indices type_indices_for(const module &input, module_interface_reader &reader)
+		module_indices::type_indices type_indices_for(const module &input, const bindings &imports, module_interface_reader &reader)
 		{
 			const auto range = index_of(_result->_type.entries, input._type.entries);
 			module_indices::type_indices indices;
@@ -288,7 +302,14 @@ namespace
 			for (std::uint32_t local = 0; local < range.count; ++local)
 			{
 				auto linked = range(local);
-				if (auto shape = reader.type(local); shape && shape->kind != module_type_kind::primitive)
+				if (reader.is_imported_enum(local))
+				{
+					const auto target = imports.enums.find(local);
+					if (target == imports.enums.end())
+						throw std::runtime_error("missing module enum import");
+					linked = target->second;
+				}
+				else if (auto shape = reader.type(local); shape && shape->kind != module_type_kind::primitive)
 					linked = _canonical_types.try_emplace(std::move(shape), linked).first->second;
 				indices.values.push_back(linked);
 			}
@@ -299,7 +320,7 @@ namespace
 		{
 			auto &out = *_result;
 			const module_indices indices{
-				index_of(out._string.strings, input._string.strings), type_indices_for(input, reader),
+				index_of(out._string.strings, input._string.strings), type_indices_for(input, imports, reader),
 				index_of(out._function.entries, input._function.entries), index_of(out._code.entries, input._code.entries),
 				index_of(out._vtable.entries, input._vtable.entries), index_of(out._global.entries, input._global.entries),
 				index_of(out._member.entries, input._member.entries)};

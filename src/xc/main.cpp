@@ -45,12 +45,14 @@ int main(int argc, char **argv)
 		if (std::filesystem::exists(output))
 		{
 			for (const auto &source : sources)
-			{
 				if (std::filesystem::equivalent(x::utf8_path(source.program->path()), output))
 					throw std::runtime_error("output path refers to an input source file");
-				for (const auto &[alias, library] : source.binary_libraries)
-					if (std::filesystem::equivalent(library.file, output))
-						throw std::runtime_error("output path refers to an imported library module");
+			const auto source_directory = std::filesystem::canonical(input).parent_path();
+			for (const auto &dependency : mod._import.modules)
+			{
+				const auto library = source_directory / x::relative_module_path(mod._string.strings.at(dependency.name));
+				if (std::filesystem::exists(library) && std::filesystem::equivalent(library, output))
+					throw std::runtime_error("output path refers to an imported library module");
 			}
 		}
 		x::write_module_file(output, mod);

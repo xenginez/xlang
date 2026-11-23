@@ -27,7 +27,6 @@ namespace x
 		struct binary_import
 		{
 			std::string runtime_path;
-			std::filesystem::path file;
 			std::shared_ptr<const module_library_interface> exports;
 		};
 		std::map<std::string, binary_import> binary_libraries;

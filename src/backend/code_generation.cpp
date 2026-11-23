@@ -68,6 +68,7 @@ namespace
 			auto &entry = _module._custom.entries.emplace_back();
 			entry.name = mir.entry ? entry_section_name : module_initializer_section_name;
 			module::write_u32(entry.data, _functions.at(mir.entry ? mir.entry : mir.initializer));
+			write_enum_contracts(mir);
 			write_exports(mir);
 
 			for (const auto &function : mir.functions)
@@ -78,6 +79,27 @@ namespace
 		x::module result() { return std::move(_module); }
 
 	private:
+		void write_enum_contracts(const mir_module &mir)
+		{
+			module::custom_section::entry contracts{std::string(enum_contracts_section_name), {}};
+			for (const auto &[name, type] : mir.types)
+				if (type->enum_exported || !type->imported_enum_module.empty())
+				{
+					module::write_u32(contracts.data, type_index(*type));
+					module::write_u32(contracts.data, type->imported_enum_module.empty() ? no_module_index
+						: string_index(type->imported_enum_module));
+					module::write_u32(contracts.data, string_index(type->display_name));
+					module::write_u32(contracts.data, static_cast<std::uint32_t>(type->enum_members.size()));
+					for (const auto &[member, value] : type->enum_members)
+					{
+						module::write_u32(contracts.data, string_index(member));
+						module::write_i32(contracts.data, value);
+					}
+				}
+			if (!contracts.data.empty())
+				_module._custom.entries.push_back(std::move(contracts));
+		}
+
 		void write_exports(const mir_module &mir)
 		{
 			if (mir.function_exports.empty() && mir.global_exports.empty() && mir.type_alias_exports.empty())
@@ -139,23 +161,32 @@ namespace
 		{
 			using kind = module::import_section::import_t;
 			std::unordered_map<std::string, std::size_t> libraries;
+			const auto dependency = [&](const std::string &path) -> module::import_section::module & {
+				const auto [library, added] = libraries.try_emplace(path, _module._import.modules.size());
+				if (added)
+					_module._import.modules.push_back({module_version, string_index(path), {}});
+				return _module._import.modules[library->second];
+			};
 			for (const auto &path : mir.module_imports)
-			{
-				libraries.emplace(path, _module._import.modules.size());
-				_module._import.modules.push_back({module_version, string_index(path), {}});
-			}
+				dependency(path);
 			for (const auto &function : mir.functions)
 				if (_used_imports.contains(function.get()))
 				{
-					auto &library = _module._import.modules.at(libraries.at(function->imported_module));
+					auto &library = dependency(function->imported_module);
 					library.entries.push_back({function->is_async ? kind::async_function_ : kind::function_,
 						string_index(function->imported_symbol), _functions.at(function.get())});
 				}
 			for (const auto &global : mir.globals)
 				if (_used_global_imports.contains(global->index))
 				{
-					auto &library = _module._import.modules.at(libraries.at(global->imported_module));
+					auto &library = dependency(global->imported_module);
 					library.entries.push_back({kind::global_, string_index(global->imported_symbol), global->index});
+				}
+			for (const auto &[name, type] : mir.types)
+				if (!type->imported_enum_module.empty())
+				{
+					auto &library = dependency(type->imported_enum_module);
+					library.entries.push_back({kind::type_, string_index(type->display_name), type_index(*type)});
 				}
 		}
 
@@ -192,7 +223,7 @@ namespace
 				item = {types::type_t::task_, types::task_type{
 					type.return_type->is_void() ? no_module_index : type_index(*type.return_type)}};
 			else if (type.kind == type_kind_t::enum_)
-				item = {types::type_t::enum_, types::enum_type{string_index(type.name), type.enum_values}};
+				item = {types::type_t::enum_, types::enum_type{string_index(type.display_name), type.enum_values}};
 			else if (type.kind == type_kind_t::interface_)
 			{
 				types::interface_type contract{string_index(type.display_name), {}};

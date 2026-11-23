@@ -45,8 +45,11 @@ x::module_type_ref x::module_type_pool::intern(module_type type)
 	return *_types.insert(std::make_shared<const module_type>(std::move(type))).first;
 }
 
-x::module_interface_reader::module_interface_reader(const module &mod, module_type_pool &pool)
-	: _module(mod), _pool(pool), _cache(mod._type.entries.size()) {}
+x::module_interface_reader::module_interface_reader(const module &mod, module_type_pool &pool, const std::filesystem::path &file)
+	: _module(mod), _pool(pool), _cache(mod._type.entries.size())
+{
+	read_enum_contracts(file);
+}
 
 x::module_type_ref x::module_interface_reader::type(std::uint32_t index)
 try
@@ -101,6 +104,9 @@ x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, st
 	}
 	else if (const auto *task = std::get_if<types::task_type>(&info))
 		entry.type = read_children(module_type_kind::task, {}, depth, task->result);
+	else if (std::holds_alternative<types::enum_type>(info))
+		if (const auto declared = _enums.find(index); declared != _enums.end())
+			entry.type = declared->second.type;
 	entry.status = state::complete;
 	return entry.type;
 }
@@ -254,13 +260,82 @@ std::vector<x::module_type_alias_export> x::module_interface_reader::read_type_a
 	return result;
 }
 
+void x::module_interface_reader::read_enum_contracts(const std::filesystem::path &file)
+{
+	const auto *section = find_record(_module, enum_contracts_section_name);
+	if (!section)
+		return;
+	std::set<std::string> exported_names;
+	struct resolved_path
+	{
+		std::filesystem::path file;
+		std::filesystem::path owner;
+	};
+	std::map<std::uint32_t, resolved_path> paths;
+	for (int offset = 0; static_cast<std::size_t>(offset) < section->data.size();)
+	{
+		std::uint32_t index, library_index, name_index, count;
+		offset += module::read_u32(section->data, offset, index);
+		offset += module::read_u32(section->data, offset, library_index);
+		offset += module::read_u32(section->data, offset, name_index);
+		offset += module::read_u32(section->data, offset, count);
+		const auto *entry = std::get_if<module::type_section::enum_type>(&_module._type.entries.at(index).info);
+		if (!entry || count == 0 || count > (section->data.size() - offset) / (2 * sizeof(std::uint32_t)))
+			throw std::runtime_error("invalid module enum contract");
+		const bool imported = library_index != no_module_index;
+		const auto &name = _module._string.strings.at(name_index);
+		if (name.empty() || name.find('\0') != std::string::npos || name != _module._string.strings.at(entry->name) ||
+			(!imported && !exported_names.insert(name).second))
+			throw std::runtime_error("invalid module enum name");
+		const auto [location, first] = paths.try_emplace(library_index);
+		auto &[path, owner] = location->second;
+		if (first)
+		{
+			path = imported ? (file.parent_path() / relative_module_path(_module._string.strings.at(library_index))).lexically_normal() : file;
+			owner = file.empty() ? path : std::filesystem::weakly_canonical(path);
+		}
+		module_enum_type enumeration{owner, path, name, {}};
+		std::vector<std::int32_t> values;
+		for (std::uint32_t member = 0; member < count; ++member)
+		{
+			std::uint32_t member_index;
+			std::int32_t value;
+			offset += module::read_u32(section->data, offset, member_index);
+			offset += module::read_i32(section->data, offset, value);
+			const auto &member_name = _module._string.strings.at(member_index);
+			if (member_name.empty() || member_name.find('\0') != std::string::npos ||
+				!enumeration.members.emplace(member_name, value).second)
+				throw std::runtime_error("invalid module enum member");
+			values.push_back(value);
+		}
+		std::sort(values.begin(), values.end());
+		values.erase(std::unique(values.begin(), values.end()), values.end());
+		if (values != entry->values)
+			throw std::runtime_error("module enum values do not match its contract");
+		module_type type{module_type_kind::enumeration};
+		type.enumeration = std::move(enumeration);
+		if (!_enums.emplace(index, enum_contract{_pool.intern(std::move(type)), imported}).second)
+			throw std::runtime_error("duplicate module enum contract");
+	}
+}
+
+bool x::module_interface_reader::is_imported_enum(std::uint32_t index) const
+{
+	const auto found = _enums.find(index);
+	return found != _enums.end() && found->second.imported;
+}
+
 x::module_library_interface x::module_interface_reader::exports()
 {
 	const auto initializer = module_function_record(_module, module_initializer_section_name);
 	if (!initializer || module_function_record(_module, entry_section_name) ||
 		function_signature(*initializer) != module_signature{})
 		throw std::runtime_error("expected an xlang library module");
-	return {*initializer, read_functions(*initializer), read_globals(), read_type_aliases()};
+	module_library_interface result{*initializer, read_functions(*initializer), read_globals(), read_type_aliases(), {}};
+	for (const auto &[index, entry] : _enums)
+		if (!entry.imported)
+			result.enums.push_back({index, entry.type});
+	return result;
 }
 
 std::filesystem::path x::relative_module_path(std::string_view name)

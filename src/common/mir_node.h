@@ -68,6 +68,9 @@ namespace x
 		x::basetype_t base_type = x::basetype_t::void_;
 		bool is_abstract = false;
 		std::vector<std::int32_t> enum_values;
+		std::map<std::string, std::int32_t> enum_members;
+		std::string imported_enum_module;
+		bool enum_exported = false;
 
 		// for array type
 		size_t dimensions = 0;

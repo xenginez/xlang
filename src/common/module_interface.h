@@ -1,18 +1,33 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
 #include <string_view>
+#include <tuple>
 
 #include "module.h"
 
 namespace x
 {
-	enum class module_type_kind { primitive, array, tuple, function, task };
+	enum class module_type_kind { primitive, array, tuple, function, task, enumeration };
 	struct module_type;
 	using module_type_ref = std::shared_ptr<const module_type>;
+
+	struct module_enum_type
+	{
+		std::filesystem::path owner;
+		std::filesystem::path file;
+		std::string name;
+		std::map<std::string, std::int32_t> members;
+		auto operator<=>(const module_enum_type &other) const
+		{
+			return std::tie(owner, name, members) <=> std::tie(other.owner, other.name, other.members);
+		}
+		bool operator==(const module_enum_type &other) const { return (*this <=> other) == 0; }
+	};
 
 	// Child types are interned before their parent. Comparing child handles tests
 	// structural identity without traversing a potentially shared type graph.
@@ -22,6 +37,7 @@ namespace x
 		basetype_t primitive = basetype_t::void_;
 		std::vector<module_type_ref> children; // Function and task result comes first, null for void.
 		std::size_t depth = 0;
+		std::optional<module_enum_type> enumeration;
 		auto operator<=>(const module_type &) const = default;
 	};
 
@@ -73,12 +89,19 @@ namespace x
 		module_type_ref target;
 	};
 
+	struct module_enum_export
+	{
+		std::uint32_t index;
+		module_type_ref type;
+	};
+
 	struct module_library_interface
 	{
 		std::uint32_t initializer;
 		std::vector<module_function_export> functions;
 		std::vector<module_global_export> globals;
 		std::vector<module_type_alias_export> type_aliases;
+		std::vector<module_enum_export> enums;
 	};
 
 	std::optional<std::uint32_t> module_function_record(const module &mod, std::string_view name);
@@ -87,8 +110,9 @@ namespace x
 	class module_interface_reader
 	{
 	public:
-		module_interface_reader(const module &mod, module_type_pool &pool);
+		module_interface_reader(const module &mod, module_type_pool &pool, const std::filesystem::path &file = {});
 		module_type_ref type(std::uint32_t index);
+		bool is_imported_enum(std::uint32_t index) const;
 		std::optional<module_signature> function_signature(std::uint32_t index);
 		std::optional<module_global_signature> global_signature(std::uint32_t index);
 		module_library_interface exports();
@@ -106,9 +130,16 @@ namespace x
 		std::vector<module_function_export> read_functions(std::uint32_t initializer);
 		std::vector<module_global_export> read_globals();
 		std::vector<module_type_alias_export> read_type_aliases();
+		void read_enum_contracts(const std::filesystem::path &file);
+		struct enum_contract
+		{
+			module_type_ref type;
+			bool imported;
+		};
 
 		const module &_module;
 		module_type_pool &_pool;
 		std::vector<cache_entry> _cache;
+		std::map<std::uint32_t, enum_contract> _enums;
 	};
 }
