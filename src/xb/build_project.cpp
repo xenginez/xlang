@@ -24,7 +24,7 @@ namespace
 	public:
 		project_config run(const path &manifest, bool check_only)
 		{
-			const auto &root = compile_project(manifest, false, {}, 0);
+			const auto &root = compile_project(manifest, false, {}, 0, check_only);
 			for (const auto *project : _pending)
 			{
 				const auto &output = project->config.output;
@@ -35,6 +35,8 @@ namespace
 			if (!check_only)
 				for (const auto *project : _pending)
 				{
+					if (project->artifact->reused)
+						continue;
 					const auto &output = project->config.output;
 					std::filesystem::create_directories(output.parent_path());
 					write_module_file(output, project->artifact->bytecode);
@@ -63,7 +65,8 @@ namespace
 			return binary.get();
 		}
 
-		const project_node &compile_project(const path &file, bool is_dependency, std::string_view version, unsigned depth)
+		const project_node &compile_project(const path &file, bool is_dependency, std::string_view version, unsigned depth,
+			bool check_only)
 		{
 			const auto manifest = std::filesystem::canonical(file);
 			const auto [record, fresh] = _projects.try_emplace(manifest);
@@ -94,7 +97,7 @@ namespace
 				{
 					if (dependency.file.extension() == ".xproj")
 					{
-						const auto &lib = compile_project(dependency.file, true, dependency.version, depth + 1);
+						const auto &lib = compile_project(dependency.file, true, dependency.version, depth + 1, check_only);
 						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode});
 					}
 					else
@@ -106,7 +109,8 @@ namespace
 				}
 			}
 			node.artifact = compile_source(config.input, display(config.input),
-				{.library = config.library, .entry = config.entry, .environment = &environment});
+				{.library = config.library, .entry = config.entry, .environment = &environment,
+				 .previous_output = check_only ? nullptr : &config.output});
 			if (!node.artifact)
 				throw std::runtime_error("could not compile project '" + config.name + "'");
 			_pending.push_back(&node);

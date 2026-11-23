@@ -1,4 +1,15 @@
+file(GLOB_RECURSE compiler_inputs CONFIGURE_DEPENDS
+	../common/*.h ../common/*.cpp ../frontend/*.h ../frontend/*.cpp ../backend/*.h ../backend/*.cpp)
+set(compiler_id_header "${CMAKE_CURRENT_BINARY_DIR}/compiler_build_id.h")
+add_custom_command(
+	OUTPUT "${compiler_id_header}"
+	COMMAND ${CMAKE_COMMAND} "-DINPUTS=${compiler_inputs}" "-DOUTPUT=${compiler_id_header}"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/generate_compiler_id.cmake"
+	DEPENDS ${compiler_inputs} "${CMAKE_CURRENT_SOURCE_DIR}/generate_compiler_id.cmake"
+	VERBATIM
+)
 add_library(xlang_compiler STATIC
+	"${compiler_id_header}"
 	../frontend/compiler.cpp
 	../common/ast_node.cpp
 	../common/hir_node.cpp
@@ -18,7 +29,7 @@ add_library(xlang_compiler STATIC
 	../frontend/type_resolution.cpp
 	../backend/code_generation.cpp
 )
-target_include_directories(xlang_compiler PRIVATE ../common ../frontend)
+target_include_directories(xlang_compiler PRIVATE ../common ../frontend "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(xlang_compiler PUBLIC xlang_module)
 
 add_executable(xc main.cpp)

@@ -27,6 +27,7 @@ namespace x
 		bool library = false;
 		std::string_view entry;
 		const module_environment *environment = nullptr;
+		const std::filesystem::path *previous_output = nullptr;
 	};
 
 	struct compiled_module
@@ -34,6 +35,7 @@ namespace x
 		x::module bytecode;
 		std::vector<std::filesystem::path> sources;
 		std::vector<std::filesystem::path> libraries;
+		bool reused = false;
 	};
 
 	std::optional<compiled_module> compile_source(const std::filesystem::path &input,

@@ -1,0 +1,7 @@
+set(digests "")
+foreach(input IN LISTS INPUTS)
+	file(SHA256 "${input}" digest)
+	string(APPEND digests "${digest}")
+endforeach()
+string(SHA256 compiler_id "${digests}")
+file(WRITE "${OUTPUT}" "#pragma once\n#define XLANG_COMPILER_ID \"${compiler_id}\"\n")

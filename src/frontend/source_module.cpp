@@ -7,6 +7,7 @@
 
 #include "common/bytecode.h"
 #include "common/module_file.h"
+#include "build_fingerprint.h"
 #include "compiler.h"
 #include "logger.h"
 #include "parser.h"
@@ -21,7 +22,8 @@ namespace
 	class source_loader
 	{
 	public:
-		explicit source_loader(const module_environment *environment) : _environment(environment) {}
+		source_loader(const module_environment *environment, build_fingerprint *fingerprint)
+			: _environment(environment), _fingerprint(fingerprint) {}
 
 		std::vector<source_module> load(const std::filesystem::path &root, std::string_view name)
 		{
@@ -43,10 +45,24 @@ namespace
 			const auto relative = path.lexically_relative(_module_directory);
 			if (relative.empty())
 				throw std::runtime_error("cannot describe the import relative to the module directory");
+			if (_fingerprint)
+			{
+				_fingerprint->add("binary import");
+				_fingerprint->add_path(file);
+				_fingerprint->add_path(relative);
+			}
 			auto &exports = _library_exports[file];
 			if (!exports)
 			{
-				const auto compiled = artifact ? nullptr : module::load_from_memory(read_file(file));
+				const auto disk_bytes = artifact ? std::vector<std::byte>{} : read_file(file);
+				const auto compiled = artifact ? nullptr : module::load_from_memory(disk_bytes);
+				if (_fingerprint)
+				{
+					if (artifact)
+						_fingerprint->add(module::save_to_memory(*artifact));
+					else
+						_fingerprint->add(disk_bytes);
+				}
 				if (!artifact)
 					artifact = compiled.get();
 				if (!artifact || artifact->_version != module_version)
@@ -106,6 +122,13 @@ namespace
 			if (bytes.size() > module::max_file_size - _source_bytes)
 				throw std::runtime_error("source files exceed 16 MiB in total");
 			_source_bytes += bytes.size();
+			if (_fingerprint)
+			{
+				_fingerprint->add("source");
+				_fingerprint->add_path(path);
+				_fingerprint->add(name);
+				_fingerprint->add(bytes);
+			}
 
 			const auto index = _sources.size();
 			const auto record = _files.emplace(path, file_record{index, true}).first;
@@ -179,6 +202,7 @@ namespace
 
 		std::map<std::filesystem::path, file_record> _files;
 		const module_environment *_environment;
+		build_fingerprint *_fingerprint;
 		std::filesystem::path _module_directory;
 		module_type_pool _export_types;
 		std::map<std::filesystem::path, std::shared_ptr<const module_library_interface>> _library_exports;
@@ -188,10 +212,10 @@ namespace
 }
 
 std::vector<x::source_module> x::load_source_modules(const std::filesystem::path &root, std::string_view display_name,
-	const module_environment *environment)
+	const module_environment *environment, build_fingerprint *fingerprint)
 try
 {
-	return source_loader(environment).load(root, display_name);
+	return source_loader(environment, fingerprint).load(root, display_name);
 }
 catch (const diagnostics_reported &)
 {
