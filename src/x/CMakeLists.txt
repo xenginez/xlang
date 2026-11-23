@@ -45,6 +45,9 @@ else()
 	set(static_registry ../runtime/static_foreign.cpp)
 endif()
 
-add_executable(x main.cpp ${static_registry})
-target_link_libraries(x PRIVATE xlang_runtime CLI11::CLI11 ${XLANG_STATIC_FFI_LIBRARIES})
+add_library(xlang_static_foreign_registry STATIC ${static_registry})
+target_link_libraries(xlang_static_foreign_registry PRIVATE xlang_module ${XLANG_STATIC_FFI_LIBRARIES})
+
+add_executable(x main.cpp)
+target_link_libraries(x PRIVATE xlang_runtime CLI11::CLI11 xlang_static_foreign_registry)
 install(TARGETS x RUNTIME DESTINATION ${INSTALL_BIN_DIR})

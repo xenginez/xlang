@@ -5,6 +5,7 @@
 #include <bit>
 #include <chrono>
 #include <deque>
+#include <format>
 #include <limits>
 #include <map>
 #include <optional>
@@ -18,6 +19,7 @@
 
 #include "common/bytecode.h"
 #include "common/module_file.h"
+#include "common/module_interface.h"
 #include "common/numeric.h"
 #include "async_file_io.h"
 #include "foreign.h"
@@ -257,6 +259,7 @@ namespace
 	struct task_storage : gc_node
 	{
 		std::uint32_t type_index;
+		std::uint64_t trace_id = 0;
 		task_status status = task_status::pending;
 		bool observed = false;
 		std::vector<frame> frames;
@@ -742,8 +745,8 @@ namespace
 	{
 	public:
 		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
-			execution_mode mode)
-			: _module(mod), _output(output), _foreign(module_directory)
+			execution_mode mode, std::ostream *trace = nullptr)
+			: _module(mod), _output(output), _trace(trace), _foreign(module_directory)
 		{
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
@@ -751,6 +754,8 @@ namespace
 				invalid("unsupported module section in the interpreter");
 			if (mod._function.entries.size() != mod._code.entries.size())
 				invalid("function and code section sizes differ");
+			if (_trace)
+				_function_names = module_function_names(mod);
 			if (mod._global.entries.size() > max_values)
 				invalid("global slot limit exceeded");
 			for (const auto &declaration : mod._global.entries)
@@ -839,7 +844,11 @@ namespace
 						continue;
 				}
 				auto &frame = _active->frames.back();
-				const auto [op, arg, extra, literal] = decode_instruction(*frame.target->code, frame.pc);
+				const auto offset = frame.pc;
+				const auto instruction = decode_instruction(*frame.target->code, frame.pc);
+				const auto [op, arg, extra, literal] = instruction;
+				if (_trace)
+					write_trace(frame, offset, instruction);
 				switch (op)
 				{
 				case opcode::ldc_true_: push(true); break;
@@ -1121,6 +1130,16 @@ namespace
 		}
 
 	private:
+		void write_trace(const frame &frame, int offset, const decoded_instruction &instruction)
+		{
+			const auto index = static_cast<std::size_t>(frame.target - _functions.data());
+			const auto name = _function_names[index];
+			*_trace << std::format("task={} depth={} fn=#{}{}{} {:04}  {}\n", _active->trace_id,
+				_active->frames.size(), index, name.empty() ? "" : " ", name, offset, format_instruction(instruction));
+			if (!*_trace)
+				invalid("cannot write instruction trace");
+		}
+
 		void read_foreign_functions()
 		{
 			bool found_dynamic = false;
@@ -1749,6 +1768,8 @@ namespace
 				expect_type(_module, _active->stack[base + i], target.parameters[i]);
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			if (_trace)
+				task->trace_id = _next_trace_id++;
 			task->frames.push_back({&target, 0,
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
 			_slot_count += slots;
@@ -2190,6 +2211,9 @@ namespace
 
 		const module &_module;
 		std::ostream &_output;
+		std::ostream *_trace;
+		std::vector<std::string_view> _function_names;
+		std::uint64_t _next_trace_id = 1;
 		foreign_runtime _foreign;
 		std::vector<function> _functions;
 		std::unique_ptr<jit_compiler> _jit;
@@ -2224,4 +2248,10 @@ std::int32_t x::execute(const module &mod, std::ostream &output, const std::file
 	execution_mode mode)
 {
 	return interpreter(mod, output, module_directory, mode).run();
+}
+
+std::int32_t x::trace_execution(const module &mod, std::ostream &output, std::ostream &trace,
+	const std::filesystem::path &module_directory)
+{
+	return interpreter(mod, output, module_directory, execution_mode::interpreted, &trace).run();
 }

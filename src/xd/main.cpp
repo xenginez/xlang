@@ -8,6 +8,8 @@
 #include "common/bytecode.h"
 #include "common/module_file.h"
 #include "common/module_interface.h"
+#include "runtime/interpreter.h"
+#include "runtime/loader.h"
 
 namespace
 {
@@ -51,7 +53,7 @@ namespace
 
 int main(int argc, char **argv)
 {
-	CLI::App app{"Inspect xlang bytecode"};
+	CLI::App app{"Inspect and trace xlang bytecode"};
 	app.set_version_flag("--version", x::version);
 	app.require_subcommand(1);
 	auto *disasm = app.add_subcommand("disasm", "List the functions and instructions in a compiled module");
@@ -59,11 +61,19 @@ int main(int argc, char **argv)
 	std::optional<std::uint32_t> selected;
 	disasm->add_option("module", filename, "Compiled module to inspect")->required();
 	disasm->add_option("--function", selected, "Show only this function index");
+	auto *trace = app.add_subcommand("trace", "Execute a module and trace instructions to standard error");
+	trace->add_option("module", filename, "Compiled module to execute")->required();
 	CLI11_PARSE(app, argc, app.ensure_utf8(argv));
 
 	try
 	{
-		const auto mod = x::module::load_from_memory(x::read_file(x::utf8_path(filename)));
+		const auto path = x::utf8_path(filename);
+		if (*trace)
+		{
+			const auto mod = x::load_module(path);
+			return x::trace_execution(*mod, std::cout, std::cerr, std::filesystem::absolute(path).parent_path());
+		}
+		const auto mod = x::module::load_from_memory(x::read_file(path));
 		if (!mod)
 			throw std::runtime_error("invalid or truncated xlang module");
 		if (mod->_version != x::module_version)

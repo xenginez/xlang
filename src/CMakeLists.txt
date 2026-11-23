@@ -35,6 +35,10 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXD=$<TARGET_FILE:xd>
 		-P ${PROJECT_SOURCE_DIR}/tests/disassembly.cmake)
+	add_test(NAME xlang.instruction_trace
+		COMMAND ${CMAKE_COMMAND}
+		-DXC=$<TARGET_FILE:xc> -DXD=$<TARGET_FILE:xd> -DX=$<TARGET_FILE:x>
+		-P ${PROJECT_SOURCE_DIR}/tests/instruction_trace.cmake)
 	if(XLANG_ENABLE_FFI)
 		add_library(xlang_foreign_fixture SHARED ../tests/foreign_fixture.c)
 		add_test(NAME xlang.foreign_calls
