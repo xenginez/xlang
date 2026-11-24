@@ -7,16 +7,53 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "common/module_file.h"
+#include "standard_http.h"
 #include "standard_process.h"
 #include "standard_regex.h"
 
 namespace
 {
+	std::vector<std::string> split_text(std::string_view text, std::string_view separator)
+	{
+		if (separator.empty())
+			throw std::runtime_error("text separator cannot be empty");
+		std::vector<std::string> result;
+		for (;;)
+		{
+			if (result.size() == 1024 * 1024)
+				throw std::runtime_error("text split exceeds array size limit");
+			const auto position = text.find(separator);
+			result.emplace_back(text.substr(0, position));
+			if (position == std::string_view::npos)
+				return result;
+			text.remove_prefix(position + separator.size());
+		}
+	}
+
+	std::string join_text(std::span<const std::string> pieces, std::string_view separator)
+	{
+		std::string result;
+		const auto append = [&](std::string_view part) {
+			if (part.size() > x::module::max_file_size - result.size())
+				throw std::runtime_error("joined text exceeds 16 MiB");
+			result.append(part);
+		};
+		for (std::size_t i = 0; i < pieces.size(); ++i)
+		{
+			if (i != 0)
+				append(separator);
+			append(pieces[i]);
+		}
+		return result;
+	}
+
 	double finite(double result)
 	{
 		if (!std::isfinite(result))
@@ -100,7 +137,7 @@ namespace
 	}
 }
 
-x::standard_value x::standard_library::invoke(standard_function function, std::span<const standard_value> arguments)
+x::standard_value x::standard_library::invoke(standard_function function, std::span<standard_value> arguments)
 {
 	using fn = standard_function;
 	const auto text = [&](std::size_t index) -> const std::string & { return std::get<std::string>(arguments[index]); };
@@ -118,6 +155,8 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 		return {};
 	case fn::read_line:
 	{
+		static std::mutex standard_input;
+		std::lock_guard lock(standard_input);
 		std::string line;
 		for (char ch; std::cin.get(ch);)
 		{
@@ -194,6 +233,16 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::path_name: return path_text(path(0).filename());
 	case fn::path_extension: return path_text(path(0).extension());
 	case fn::path_normalize: return path_text(path(0).lexically_normal());
+	case fn::path_absolute: return path_text(std::filesystem::absolute(path(0)));
+	case fn::path_canonical: return path_text(std::filesystem::canonical(path(0)));
+	case fn::path_is_absolute: return path(0).is_absolute();
+	case fn::file_open_read: return _files.open_read(path(0));
+	case fn::file_open_write: return _files.open_write(path(0), std::get<bool>(arguments[1]));
+	case fn::file_read: return _files.read(integer(0), integer(1));
+	case fn::file_seek: _files.seek(integer(0), std::get<std::int64_t>(arguments[1])); return {};
+	case fn::file_write: _files.write(integer(0), std::get<std::vector<std::byte>>(arguments[1])); return {};
+	case fn::file_flush: _files.flush(integer(0)); return {};
+	case fn::file_close: _files.close(integer(0)); return {};
 	case fn::current_directory: return path_text(std::filesystem::current_path());
 	case fn::environment_has: return environment(text(0)).has_value();
 	case fn::environment_get:
@@ -215,14 +264,70 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::cpu_count: return static_cast<std::int32_t>(std::max(1u, std::thread::hardware_concurrency()));
 	case fn::process_id: return current_process_id();
 	case fn::run_process: return run_process(text(0), std::get<std::vector<std::string>>(arguments[1]));
-	case fn::tcp_listen: return _tcp.listen(text(0), integer(1));
-	case fn::tcp_connect: return _tcp.connect(text(0), integer(1), integer(2));
-	case fn::tcp_accept: return _tcp.accept(integer(0));
-	case fn::tcp_port: return _tcp.local_port(integer(0));
-	case fn::tcp_timeout: _tcp.timeout(integer(0), integer(1)); return {};
-	case fn::tcp_send: _tcp.send(integer(0), std::get<std::vector<std::byte>>(arguments[1])); return {};
-	case fn::tcp_receive: return _tcp.receive(integer(0), integer(1));
-	case fn::tcp_close: _tcp.close(integer(0)); return {};
+	case fn::tcp_listen: return _network.listen(text(0), integer(1));
+	case fn::tcp_connect: return _network.connect(text(0), integer(1), integer(2));
+	case fn::tcp_accept: return _network.accept(integer(0));
+	case fn::tcp_port: return _network.local_port(integer(0));
+	case fn::tcp_timeout: _network.timeout(integer(0), integer(1)); return {};
+	case fn::tcp_send: _network.send(integer(0), std::move(std::get<std::vector<std::byte>>(arguments[1]))); return {};
+	case fn::tcp_shutdown_write: _network.shutdown_write(integer(0)); return {};
+	case fn::tcp_receive: return _network.receive(integer(0), integer(1));
+	case fn::tcp_close: _network.close(integer(0)); return {};
+	case fn::net_resolve: return _network.resolve(text(0));
+	case fn::udp_bind: return _network.bind_udp(text(0), integer(1));
+	case fn::udp_send:
+		_network.send_udp(integer(0), text(1), integer(2), std::move(std::get<std::vector<std::byte>>(arguments[3])));
+		return {};
+	case fn::udp_receive: return _network.receive_udp(integer(0));
+	case fn::text_find:
+	{
+		const auto result = text(0).find(text(1));
+		return result == std::string::npos ? std::int32_t{-1} : static_cast<std::int32_t>(result);
+	}
+	case fn::text_starts_with: return text(0).starts_with(text(1));
+	case fn::text_ends_with: return text(0).ends_with(text(1));
+	case fn::text_split: return split_text(text(0), text(1));
+	case fn::text_join: return join_text(std::get<std::vector<std::string>>(arguments[0]), text(1));
+	case fn::text_trim_ascii:
+	{
+		constexpr std::string_view whitespace = " \t\n\r\f\v";
+		const auto &input = text(0);
+		const auto first = input.find_first_not_of(whitespace);
+		return first == std::string::npos ? std::string{} : input.substr(first, input.find_last_not_of(whitespace) - first + 1);
+	}
+	case fn::http_available: return http_client::available();
+	case fn::create_signal: case fn::notify_signal: case fn::cancel_task:
+	case fn::tcp_accept_async: case fn::tcp_send_async: case fn::tcp_receive_async: case fn::udp_receive_async:
+	case fn::udp_send_async: case fn::net_resolve_async: case fn::tcp_connect_async:
+	case fn::http_request: case fn::run_parallel:
+	case fn::parallel_channel_create: case fn::parallel_channel_send: case fn::parallel_channel_receive:
+	case fn::parallel_channel_close: case fn::parallel_atomic_create: case fn::parallel_atomic_load:
+	case fn::parallel_atomic_store: case fn::parallel_atomic_compare_exchange: case fn::parallel_atomic_add:
+	case fn::set_task_quantum: case fn::enter_task_critical: case fn::leave_task_critical: case fn::reload_module:
+		break;
 	}
 	throw std::logic_error("unknown standard library function");
+}
+
+x::socket_operation x::standard_library::start_socket(standard_function function, std::span<standard_value> arguments)
+{
+	using fn = standard_function;
+	const auto integer = [&](std::size_t index) { return std::get<std::int32_t>(arguments[index]); };
+	switch (function)
+	{
+	case fn::net_resolve_async:
+		return _network.start_lookup(socket_action::resolve, std::get<std::string>(std::move(arguments[0])), 0, integer(1));
+	case fn::tcp_connect_async:
+		return _network.start_lookup(socket_action::connect, std::get<std::string>(std::move(arguments[0])), integer(1), integer(2));
+	case fn::tcp_accept_async: return _network.start(socket_action::accept, integer(0));
+	case fn::tcp_send_async:
+		return _network.start(socket_action::send, integer(0), 0, std::move(std::get<std::vector<std::byte>>(arguments[1])));
+	case fn::tcp_receive_async:
+		return _network.start(socket_action::receive, integer(0), integer(1));
+	case fn::udp_receive_async: return _network.start(socket_action::receive_datagram, integer(0));
+	case fn::udp_send_async:
+		return _network.start_udp_send(integer(0), std::get<std::string>(arguments[1]), integer(2),
+			std::move(std::get<std::vector<std::byte>>(arguments[3])));
+	default: throw std::logic_error("unknown asynchronous socket operation");
+	}
 }

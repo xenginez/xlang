@@ -7,6 +7,15 @@ extern "C" std::int8_t narrow();
 extern "C" void record_value(std::int32_t);
 extern "C" std::int32_t read_value();
 extern "C" const char *echo_text(const char *);
+extern "C" std::int32_t edit_bytes(std::uint8_t *, std::uint8_t *, std::int32_t);
+struct measurement
+{
+	std::uint8_t tag;
+	double number;
+	std::int16_t change;
+	std::uint8_t valid;
+};
+extern "C" measurement update_measurement(measurement, std::int32_t);
 
 std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 {
@@ -16,6 +25,8 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 		{"math", "record_value", reinterpret_cast<native_function>(record_value)},
 		{"math", "read_value", reinterpret_cast<native_function>(read_value)},
 		{"math", "echo_text", reinterpret_cast<native_function>(echo_text)},
+		{"math", "edit_bytes", reinterpret_cast<native_function>(edit_bytes)},
+		{"math", "update_measurement", reinterpret_cast<native_function>(update_measurement)},
 	};
 	return symbols;
 }

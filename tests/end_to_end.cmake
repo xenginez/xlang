@@ -2091,6 +2091,48 @@ func main() { var x = count([]); }
 ]=])
 expect_command(1 "" "cannot infer type argument 'T' for 'count'" "${XC}" missing_template_inference.x)
 
+# Declare the bounded types in an imported source so their names are resolved in the defining module.
+file(WRITE "${work}/dependencies/template_bounds.x" [=[
+public interface Sized { func size() -> int32; }
+public template<V> interface Reader { func read() -> V; }
+public template<T: Sized & Reader<V>, V> func sizeOf(value: T, witness: V) -> int32 {
+	return value.size();
+}
+public template<T: Sized> class Holder {
+	public var stored: T;
+	construct(value: T) { this.stored = value; }
+}
+]=])
+file(WRITE "${work}/template_bounds.x" [=[
+import "./dependencies/template_bounds.x" as bounds;
+func wrap(item: Child) -> bounds.Holder<Child> { return new bounds.Holder<Child>(item); }
+class Base : bounds.Sized, bounds.Reader<int32> {
+	public func size() -> int32 { return 21; }
+	public func read() -> int32 { return 1; }
+}
+class Child : Base {}
+func main() -> int32 {
+	var box = wrap(new Child());
+	return bounds.sizeOf(box.stored, 0) + bounds.sizeOf<Child, int32>(box.stored, 0);
+}
+]=])
+expect_command(0 "" "^$" "${XC}" template_bounds.x)
+expect_command(42 "" "^$" "${X}" run template_bounds.xmod)
+
+file(WRITE "${work}/template_bound_unsatisfied.x" [=[
+import "./dependencies/template_bounds.x" as bounds;
+class Partial : bounds.Sized { public func size() -> int32 { return 42; } }
+func main() -> int32 { return bounds.sizeOf(new Partial(), 0); }
+]=])
+expect_command(1 "" "type 'Partial' does not satisfy bound 'Reader<int32>'" "${XC}" --check template_bound_unsatisfied.x)
+
+file(WRITE "${work}/template_bound_invalid_type.x" [=[
+template<T: int32> class Broken {}
+func bad() -> Broken<int32> { return new Broken<int32>(); }
+func main() {}
+]=])
+expect_command(1 "" "template type bound must name a class or interface" "${XC}" --check template_bound_invalid_type.x)
+
 file(WRITE "${work}/dynamic_fields.x" [=[
 interface Item { func n() -> int32; }
 class Value : Item { public func n() -> int32 { return 1; } }

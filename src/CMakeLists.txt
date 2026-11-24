@@ -15,6 +15,9 @@ if(BUILD_TESTING)
 	add_executable(xlang_module_test ../tests/module_roundtrip.cpp)
 	target_link_libraries(xlang_module_test PRIVATE xlang_module)
 	add_test(NAME xlang.module_roundtrip COMMAND xlang_module_test)
+	add_executable(xlang_gc_test ../tests/compacting_gc.cpp)
+	target_link_libraries(xlang_gc_test PRIVATE xlang_runtime)
+	add_test(NAME xlang.compacting_gc COMMAND xlang_gc_test)
 	add_test(NAME xlang.end_to_end
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
@@ -30,6 +33,7 @@ if(BUILD_TESTING)
 	add_test(NAME xlang.standard_library
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> "-DLIB=${PROJECT_SOURCE_DIR}/lib"
+		-DHTTP=${XLANG_ENABLE_HTTP} -DJIT=${XLANG_ENABLE_JIT}
 		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
 	add_test(NAME xlang.formatter
 		COMMAND ${CMAKE_COMMAND}

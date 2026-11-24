@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -10,12 +12,20 @@
 
 namespace x
 {
+	struct foreign_type
+	{
+		basetype_t scalar = basetype_t::void_;
+		bool byte_buffer = false;
+		std::optional<std::uint32_t> struct_index;
+		std::vector<basetype_t> fields;
+	};
+
 	struct foreign_signature
 	{
 		std::string library;
 		std::string symbol;
-		std::vector<basetype_t> parameters;
-		basetype_t result = basetype_t::void_;
+		std::vector<foreign_type> parameters;
+		foreign_type result;
 		bool is_static = false;
 	};
 
@@ -24,6 +34,8 @@ namespace x
 		std::uint64_t integer = 0;
 		double number = 0.0;
 		std::string text;
+		std::span<std::byte> bytes;
+		std::vector<foreign_value> fields;
 	};
 
 	class foreign_runtime

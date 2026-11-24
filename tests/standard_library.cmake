@@ -174,6 +174,93 @@ func main() -> int32 {
 expect_command(0 "^$" "^$" "${XC}" system.x)
 expect_command(42 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_TEST_EXECUTABLE=${X}" "${X}" run system.xmod)
 
+file(WRITE "${work}/file_streams.x" [=[
+import "./compiled/fs.xmod", type=module as fs;
+func main() -> int32 {
+	var path = "stream-中文.bin";
+	if (!fs.isAbsolute(fs.absolute(path)) || fs.isAbsolute(path)) { return 1; }
+	var writing = fs.openWrite(path);
+	defer { writing.close(); }
+	writing.write([0, 255]);
+	writing.flush();
+	if (fs.size(path) != 2) { return 2; }
+	writing.close();
+	if (!writing.closed()) { return 3; }
+	var appending = fs.openAppend(path);
+	appending.write([10, 13, 20]);
+	appending.close();
+	if (fs.name(fs.canonical(path)) != path) { return 4; }
+	var reading = fs.openRead(path);
+	defer { reading.close(); }
+	if (reading.read(2)[1] != 255 || len(reading.read(8)) != 3 || len(reading.read(1)) != 0) { return 5; }
+	reading.seek(1);
+	if (reading.read(1)[0] != 255) { return 6; }
+	try { reading.read(0); return 7; } catch (error: string) {}
+	try { reading.seek(-1); return 8; } catch (error: string) {}
+	reading.close();
+	try { reading.read(1); return 9; } catch (error: string) {}
+	if (!reading.closed() || !fs.remove(path)) { return 10; }
+	try { fs.openRead(path); return 11; } catch (error: string) {}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" file_streams.x)
+expect_command(42 "^$" "^$" "${X}" run file_streams.xmod)
+
+set(reload_fixture [=[
+import "std.runtime" as runtime;
+var count = @INITIAL@;
+@EXTRA_GLOBAL@
+func text() -> string { return "@TEXT@"; }
+func next() -> int32 { count += 1; return count + @OFFSET@; }
+func async pause() -> string {
+	var saved = "@TEXT@";
+	yield;
+	@EXTRA_LOCAL@
+	return saved + "@SUFFIX@";
+}
+func async main() -> int32 {
+	var saved = text();
+	var callback = next;
+	if (callback() != 1 || runtime.reload("reload-original.xmod")) { return 1; }
+	var suspended = pause();
+	yield;
+	try { runtime.reload("reload-bad.xmod"); return 2; } catch (error: string) {}
+	try { runtime.reload("reload-broken.xmod"); return 3; } catch (error: string) {}
+	if (text() != "old" || count != 1) { return 4; }
+	if (!runtime.reload("reload-next.xmod") || runtime.reload("reload-next.xmod")) { return 5; }
+	if (saved != "old" || text() != "new" || (await suspended) != "old frame") { return 6; }
+	if ((await pause()) != "new body") { return 7; }
+	return callback();
+}
+]=])
+set(INITIAL 0)
+set(TEXT old)
+set(OFFSET 0)
+set(SUFFIX " frame")
+set(EXTRA_GLOBAL "")
+set(EXTRA_LOCAL "")
+string(CONFIGURE "${reload_fixture}" original_source @ONLY)
+file(WRITE "${work}/reload-original.x" "${original_source}")
+set(INITIAL 90)
+set(TEXT new)
+set(OFFSET 40)
+set(SUFFIX " body")
+set(EXTRA_LOCAL "var extra = 1;")
+string(CONFIGURE "${reload_fixture}" next_source @ONLY)
+file(WRITE "${work}/reload-next.x" "${next_source}")
+set(EXTRA_GLOBAL "var incompatible = 1;")
+string(CONFIGURE "${reload_fixture}" bad_source @ONLY)
+file(WRITE "${work}/reload-bad.x" "${bad_source}")
+file(WRITE "${work}/reload-broken.xmod" "damaged bytecode")
+foreach(image IN ITEMS original next bad)
+	expect_command(0 "^$" "^$" "${XC}" "reload-${image}.x")
+endforeach()
+expect_command(42 "^$" "^$" "${X}" run reload-original.xmod)
+if(JIT)
+	expect_command(42 "^$" "^$" "${X}" run --jit reload-original.xmod)
+endif()
+
 file(WRITE "${work}/read_line.x" [=[
 import "std.io" as io;
 func main() -> int32 {
@@ -222,6 +309,588 @@ func main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" tcp.x)
 expect_command(42 "^$" "^$" "${X}" run tcp.xmod)
+
+file(WRITE "${work}/datagram.x" [=[
+import "./compiled/net.xmod", type=module as net;
+func main() -> int32 {
+	if (len(net.resolve("localhost")) == 0 || net.resolve("127.0.0.1")[0] != "127.0.0.1") { return 1; }
+	var listener = net.listen("127.0.0.1", 0);
+	defer { listener.close(); }
+	var client = net.connect("localhost", listener.localPort());
+	defer { client.close(); }
+	var accepted = listener.accept();
+	defer { accepted.close(); }
+	var receiver = net.bindUdp("127.0.0.1", 0);
+	defer { receiver.close(); }
+	var sender = net.bindUdp("127.0.0.1", 0);
+	defer { sender.close(); }
+	sender.sendTo(net.Endpoint("127.0.0.1", receiver.localPort()), [0, 255, 42]);
+	var packet = receiver.receive();
+	if (len(packet.data) != 3 || packet.data[0] != 0 || packet.data[1] != 255 ||
+		packet.peer.address != "127.0.0.1" || packet.peer.port != sender.localPort()) { return 2; }
+	receiver.sendTo(packet.peer, []);
+	var reply = sender.receive();
+	if (len(reply.data) != 0 || reply.peer.port != receiver.localPort()) { return 3; }
+	sender.setTimeout(5);
+	try { sender.receive(); return 4; } catch (error: string) {
+		if (error != "UDP operation timed out") { return 5; }
+	}
+	try { sender.sendTo(net.Endpoint("127.0.0.1", 0), []); return 6; } catch (error: string) {}
+	sender.close();
+	if (!sender.closed()) { return 7; }
+	try { sender.receive(); return 8; } catch (error: string) {}
+	return cast<int32>(packet.data[2]);
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" datagram.x)
+expect_command(42 "^$" "^$" "${X}" run datagram.xmod)
+
+file(WRITE "${work}/async_net.x" [=[
+import "./compiled/net.xmod", type=module as net;
+import "std.async" as tasks;
+func async main() -> int32 {
+	var listener = net.listen("127.0.0.1", 0);
+	defer { listener.close(); }
+	var accepting = listener.acceptAsync();
+	await tasks.sleep(3);
+	var lookup = net.resolveAsync("localhost");
+	var client = await net.connectAsync("localhost", listener.localPort());
+	defer { client.close(); }
+	if (len(await lookup) == 0) { return 18; }
+	var stoppedLookup = net.resolveAsync("localhost");
+	if (!tasks.cancel(stoppedLookup)) { return 19; }
+	try { await stoppedLookup; return 20; } catch (error: string) {
+		if (error != "task cancelled") { return 21; }
+	}
+	try { await net.connectAsync("localhost", 0); return 22; } catch (error: string) {
+		if (error != "cannot connect to TCP port zero") { return 23; }
+	}
+	var server = await accepting;
+	defer { server.close(); }
+	var reading = server.receiveAsync(1);
+	await tasks.sleep(3);
+	var writing = client.sendAllAsync([42]);
+	var overlapping = client.sendAllAsync([43]);
+	try { client.shutdownWrite(); return 14; } catch (error: string) {}
+	await writing;
+	try { await overlapping; return 1; } catch (error: string) {
+		if (error != "another TCP send is pending on this socket") { return 2; }
+	}
+	var data = await reading;
+	if (len(data) != 1 || data[0] != 42) { return 3; }
+	client.shutdownWrite();
+	client.shutdownWrite();
+	if (len(await server.receiveAsync(1)) != 0) { return 15; }
+	try { await client.sendAllAsync([1]); return 16; } catch (error: string) {}
+	await server.sendAllAsync([43]);
+	if ((await client.receiveAsync(1))[0] != 43) { return 17; }
+	client.setTimeout(5);
+	try { await client.receiveAsync(1); return 4; } catch (error: string) {
+		if (error != "TCP operation timed out") { return 5; }
+	}
+	client.setTimeout(1000);
+	var pending = client.receiveAsync(1);
+	client.close();
+	try { await pending; return 6; } catch (error: string) {}
+	server.close();
+	var udp = net.bindUdp("127.0.0.1", 0);
+	defer { udp.close(); }
+	var receiving = udp.receiveAsync();
+	await tasks.sleep(3);
+	await udp.sendToAsync(net.Endpoint("127.0.0.1", udp.localPort()), []);
+	var packet = await receiving;
+	if (len(packet.data) != 0 || packet.peer.port != udp.localPort()) { return 8; }
+	var abandoned = listener.acceptAsync();
+	yield;
+	var peer = net.connect("127.0.0.1", listener.localPort());
+	defer { peer.close(); }
+	yield;
+	if (!tasks.cancel(abandoned)) { return 9; }
+	try { await abandoned; return 10; } catch (error: string) {
+		if (error != "task cancelled") { return 11; }
+	}
+	listener.setTimeout(100);
+	try {
+		var queued = listener.accept();
+		queued.close();
+	} catch (error: string) {
+		if (error != "TCP operation timed out") { return 12; }
+	}
+	peer.setTimeout(1000);
+	if (len(await peer.receiveAsync(1)) != 0) { return 13; }
+	var abandonedDial = net.connectAsync("localhost", listener.localPort());
+	yield;
+	if (!tasks.cancel(abandonedDial)) { return 24; }
+	try { await abandonedDial; return 25; } catch (error: string) {
+		if (error != "task cancelled") { return 26; }
+	}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" async_net.x)
+expect_command(42 "^$" "^$" "${X}" run async_net.xmod)
+
+file(WRITE "${work}/channel.x" [=[
+import "std.concurrent" as concurrent;
+func async main() -> int32 {
+	var channel = concurrent.Channel<string>(1);
+	var first = channel.receive();
+	var second = channel.receive();
+	yield;
+	if (!channel.trySend("a") || channel.trySend("b")) { return 1; }
+	await channel.send("b");
+	if (await first != "a" || await second != "b") { return 2; }
+	await channel.send("c");
+	var blockedSend = channel.send("d");
+	yield;
+	channel.close();
+	channel.close();
+	try { await blockedSend; return 3; } catch (error: string) {
+		if (error != "channel is closed") { return 4; }
+	}
+	if (!channel.closed() || await channel.receive() != "c") { return 5; }
+	try { await channel.receive(); return 6; } catch (error: string) {}
+	var empty = concurrent.Channel<int32>(1);
+	var blockedReceive = empty.receive();
+	yield;
+	empty.close();
+	try { await blockedReceive; return 7; } catch (error: string) {}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" channel.x)
+expect_command(42 "^$" "^$" "${X}" run channel.xmod)
+
+file(WRITE "${work}/cancel.x" [=[
+import "std.async" as tasks;
+import "std.concurrent" as concurrent;
+var cleanup = 0;
+
+func async waitForTimer(timer: task<void>) {
+	defer { cleanup += 1; }
+	try { await timer; } finally { cleanup += 2; }
+}
+
+func async main() -> int32 {
+	var timer = tasks.sleep(60000);
+	var worker = waitForTimer(timer);
+	yield;
+	if (!tasks.cancel(worker) || tasks.cancel(worker)) { return 1; }
+	try { await worker; return 2; } catch (error: string) {
+		if (error != "task cancelled") { return 3; }
+	}
+	if (cleanup != 3 || !tasks.cancel(timer) || tasks.cancel(timer)) { return 4; }
+	try { await timer; return 5; } catch (error: string) {
+		if (error != "task cancelled") { return 6; }
+	}
+	var queue = concurrent.Channel<int32>(1);
+	var reading = queue.receive();
+	yield;
+	if (!tasks.cancel(reading)) { return 7; }
+	var second = queue.receive();
+	yield;
+	await queue.send(42);
+	return await second;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" cancel.x)
+expect_command(42 "^$" "^$" "${X}" run cancel.xmod)
+
+file(WRITE "${work}/parallel-dependency.x" [=[
+var counter = 8;
+public func next() -> int32 { counter++; return counter; }
+]=])
+expect_command(0 "^$" "^$" "${XC}" --library parallel-dependency.x)
+file(REMOVE "${work}/parallel-started" "${work}/parallel-cleaned"
+	"${work}/parallel-first" "${work}/parallel-second" "${work}/parallel-waiting" "${work}/parallel-waited")
+file(WRITE "${work}/parallel.x" [=[
+import "./parallel-dependency.xmod", type=module as dependency;
+import "std.threading" as threading;
+import "std.concurrent" as concurrent;
+import "std.async" as tasks;
+import "std.fs" as fs;
+
+var visits = dependency.next();
+enum Failure { Example }
+class State {}
+struct Packet {
+	thread: int64;
+	copied: int32[];
+	alias: int32[];
+	globalValue: int32;
+	dependencyValue: int32;
+}
+
+func raiseFailure() -> int32 { throw Failure.Example; }
+
+func untilCancelled() {
+	defer { fs.writeText("parallel-cleaned", "done"); }
+	fs.writeText("parallel-started", "running");
+	while (true) {}
+}
+
+func untilTimerCancelled() {
+	defer { fs.writeText("parallel-waited", "done"); }
+	fs.writeText("parallel-waiting", "waiting");
+	await tasks.sleep(60000);
+}
+
+func waitForFile(path: string) {
+	for (var attempt = 0; attempt < 2000; attempt++) {
+		if (fs.exists(path)) { return; }
+		await tasks.sleep(1);
+	}
+	throw "parallel rendezvous timed out";
+}
+
+func rendezvous(own: string, peer: string) -> int64 {
+	fs.writeText(own, "running");
+	waitForFile(peer);
+	return threading.currentId();
+}
+
+func async main() -> int32 {
+	var mainThread = threading.currentId();
+	var input = [10, 20];
+	var alias = input;
+	visits = 100;
+	if (dependency.next() != 10) { return 1; }
+	var pending = threading.spawn<Packet>(func([input, alias]) -> Packet {
+		input[0] = 42;
+		if (alias[0] != 42) { throw "lost alias in worker"; }
+		visits++;
+		return Packet(threading.currentId(), input, alias, visits, dependency.next());
+	});
+	input[0] = 99;
+	var packet = await pending;
+	if (packet.thread == mainThread || input[0] != 99 || packet.copied[0] != 42 ||
+		packet.copied != packet.alias || packet.globalValue != 10 || packet.dependencyValue != 10 ||
+		visits != 100 || dependency.next() != 11) { return 2; }
+
+	try { await threading.spawn<int32>(raiseFailure); return 3; } catch (error: Failure) {
+		if (error != Failure.Example) { return 4; }
+	}
+	var state = State();
+	try {
+		threading.spawn<bool>(func([state]) -> bool { return state != null; });
+		return 5;
+	} catch (error: string) {
+		if (error != "parallel values cannot contain class instances") { return 6; }
+	}
+	var cycle: object[] = [null];
+	cycle[0] = cycle;
+	try {
+		threading.spawn<int32>(func([cycle]) -> int32 { return len(cycle); });
+		return 7;
+	} catch (error: string) {
+		if (error != "parallel values cannot contain cycles") { return 8; }
+	}
+
+	var mapped = await concurrent.parallelMapOrdered<int32, int32>([1, 2, 3, 4, 5, 6, 7, 8, 9],
+		func(n: int32) -> int32 { return n * n; });
+	foreach (number, index : mapped) {
+		if (number != (index + 1) * (index + 1)) { return 9; }
+	}
+	var labels = new string[](4096);
+	for (var i = 0; i < len(labels); i++) { labels[i] = $"label {i}"; }
+	var copiedLabels = await threading.spawn<string[]>(func([labels]) -> string[] {
+		labels[0] = "worker";
+		return labels;
+	});
+	if (labels[0] != "label 0" || copiedLabels[0] != "worker" || copiedLabels[4095] != "label 4095") { return 15; }
+	if (threading.hardwareConcurrency() >= 2) {
+		var first = threading.spawn<int64>(func() -> int64 { return rendezvous("parallel-first", "parallel-second"); });
+		var second = threading.spawn<int64>(func() -> int64 { return rendezvous("parallel-second", "parallel-first"); });
+		if (await first == await second) { return 10; }
+	}
+
+	var cancelled = threading.spawn(untilCancelled);
+	waitForFile("parallel-started");
+	if (!tasks.cancel(cancelled) || tasks.cancel(cancelled)) { return 11; }
+	try { await cancelled; return 12; } catch (error: string) {
+		if (error != "task cancelled") { return 13; }
+	}
+	waitForFile("parallel-cleaned");
+	if (fs.readText("parallel-cleaned") != "done") { return 14; }
+	var waiting = threading.spawn(untilTimerCancelled);
+	waitForFile("parallel-waiting");
+	if (!tasks.cancel(waiting)) { return 16; }
+	try { await waiting; return 17; } catch (error: string) {
+		if (error != "task cancelled") { return 18; }
+	}
+	waitForFile("parallel-waited");
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" parallel.x)
+expect_command(42 "^$" "^$" "${X}" run parallel.xmod)
+
+file(WRITE "${work}/parallel-startup.x" [=[
+import "std.async" as tasks;
+import "std.threading" as threading;
+var deadline = tasks.sleep(60000);
+func cancelLocalDeadline() -> bool { return tasks.cancel(deadline); }
+func main() -> int32 {
+	if (!tasks.cancel(deadline)) { return 1; }
+	if (!(await threading.spawn<bool>(cancelLocalDeadline))) { return 2; }
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" parallel-startup.x)
+expect_command(42 "^$" "^$" "${X}" run parallel-startup.xmod)
+
+file(WRITE "${work}/parallel-shared.x" [=[
+import "std.threading" as threading;
+import "std.concurrent" as concurrent;
+import "std.async" as tasks;
+
+func async main() -> int32 {
+	var inbox = threading.openChannel(1);
+	var outbox = threading.openChannel(1);
+	var counter = threading.atomicInt64(0);
+	var worker = threading.spawn<int64>(func([inbox, outbox, counter]) -> int64 {
+		var data = cast<int32[]>(await threading.receive(inbox));
+		data[0] += 1;
+		await threading.send(outbox, data);
+		return threading.fetchAdd(counter, 4);
+	});
+	var original = [41, 2];
+	var sent = threading.send(inbox, original);
+	original[0] = 99;
+	await sent;
+	var result = cast<int32[]>(await threading.receive(outbox));
+	if (result[0] != 42 || original[0] != 99 || await worker != 0 || threading.load(counter) != 4) { return 1; }
+	var work = await concurrent.parallelMapOrdered<int32, int32>([1, 2, 3, 4, 5, 6, 7, 8, 9],
+		func([counter], value: int32) -> int32 { threading.fetchAdd(counter, 1); return value; });
+	if (work[8] != 9 || !threading.compareExchange(counter, 13, 42)) { return 2; }
+	if (threading.compareExchange(counter, 13, 99) || threading.load(counter) != 42) { return 3; }
+	threading.store(counter, 9223372036854775807);
+	try { threading.fetchAdd(counter, 1); return 4; } catch (error: string) {
+		if (error != "parallel atomic int64 arithmetic overflow") { return 5; }
+	}
+
+	await threading.send(inbox, 11);
+	var blocked = threading.send(inbox, 12);
+	if (!tasks.cancel(blocked)) { return 6; }
+	try { await blocked; return 7; } catch (error: string) {}
+	var rejected = threading.send(inbox, 13);
+	threading.close(inbox);
+	try { await rejected; return 8; } catch (error: string) {
+		if (error != "parallel channel is closed") { return 9; }
+	}
+	if (cast<int32>(await threading.receive(inbox)) != 11) { return 10; }
+	try { await threading.receive(inbox); return 11; } catch (error: string) {}
+	try { threading.send(outbox, outbox); return 12; } catch (error: string) {
+		if (error != "parallel channel messages cannot contain channel handles") { return 13; }
+	}
+
+	var entered = threading.openChannel(1);
+	var finished = threading.openChannel(1);
+	var waiting = threading.spawn(func([outbox, entered, finished]) {
+		defer { await threading.send(finished, true); }
+		await threading.send(entered, true);
+		await threading.receive(outbox);
+	});
+	await threading.receive(entered);
+	if (!tasks.cancel(waiting)) { return 14; }
+	try { await waiting; return 15; } catch (error: string) {}
+	await threading.receive(finished);
+	await threading.send(outbox, 42);
+	return cast<int32>(await threading.receive(outbox));
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" parallel-shared.x)
+expect_command(42 "^$" "^$" "${X}" run parallel-shared.xmod)
+
+file(WRITE "${work}/preemption.x" [=[
+import "std.threading" as threading;
+import "std.concurrent" as concurrent;
+import "std.sync" as sync;
+var entered = false;
+var progressed = false;
+var inside = false;
+var completed = 0;
+
+func async announce() {
+	while (!entered) { yield; }
+	progressed = true;
+}
+
+func generator produce() -> int32 {
+	entered = true;
+	for (var i = 0; i < 100 && !progressed; i++) {}
+	yield progressed ? 42 : -1;
+}
+
+func async useLock(lock: sync.Mutex) {
+	await sync.acquire(lock);
+	defer { lock.release(); }
+	if (inside) { throw "lock admitted two tasks"; }
+	inside = true;
+	for (var i = 0; i < 30; i++) { completed++; }
+	inside = false;
+}
+
+func async main() -> int32 {
+	threading.setTaskQuantum(1);
+	var announced = announce();
+	var result = 0;
+	foreach (value : produce()) { result = value; }
+	await announced;
+	if (result != 42) { return 1; }
+	var channel = concurrent.Channel<int32>(1);
+	var first = channel.receive();
+	var second = channel.receive();
+	await channel.send(20);
+	await channel.send(22);
+	if (await first + await second != 42) { return 2; }
+	var lock = sync.Mutex();
+	var a = useLock(lock);
+	var b = useLock(lock);
+	await a;
+	await b;
+	if (completed != 60) { return 3; }
+	threading.setTaskQuantum(0);
+	return result;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" preemption.x)
+expect_command(42 "^$" "^$" "${X}" run preemption.xmod)
+
+file(WRITE "${work}/text.x" [=[
+import "./compiled/text.xmod", type=module as text;
+func main() -> int32 {
+	var parts = text.split("|文||😀|", "|");
+	if (len(parts) != 5 || parts[0] != "" || parts[1] != "文" || parts[2] != "" ||
+		parts[3] != "😀" || parts[4] != "") { return 1; }
+	if (text.join(parts, "|") != "|文||😀|" || text.join([], "|") != "") { return 2; }
+	if (text.find("文😀", "😀") != 3 || text.find("文", "x") != -1 || !text.contains("文", "文")) { return 3; }
+	if (!text.startsWith("文😀", "文") || !text.endsWith("文😀", "😀") || text.endsWith("文😀", "文")) { return 4; }
+	if (text.trimAscii(" \t文 \n") != "文" || text.trimAscii("\r\t") != "" ||
+		text.trimAscii("　文　") != "　文　") { return 5; }
+	try { text.split("abc", ""); return 6; } catch (error: string) {}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" text.x)
+expect_command(42 "^$" "^$" "${X}" run text.xmod)
+
+if(HTTP)
+	file(WRITE "${work}/http.x" [=[
+import "./compiled/http.xmod", type=module as http;
+import "std.net" as net;
+import "std.encoding" as encoding;
+import "std.text" as text;
+import "std.async" as tasks;
+
+func readRequest(client: net.TcpSocket, expected: string, size: int32) {
+	var request = "";
+	var end = -1;
+	while (end < 0 || len(encoding.bytes(request)) < end + 4 + size) {
+		var part = await client.receiveAsync(4096);
+		if (len(part) == 0) { throw "request ended early"; }
+		request += encoding.decodeUtf8(part);
+		end = text.find(request, "\r\n\r\n");
+	}
+	if (!text.startsWith(request, expected)) { throw "unexpected HTTP request"; }
+	if (size != 0) {
+		var bytes = encoding.bytes(request);
+		if (!text.contains(request, "X-Token: sample\r\n") || bytes[end + 4] != 65 ||
+			bytes[end + 5] != 0 || bytes[end + 6] != 66) { throw "wrong request body or headers"; }
+	}
+}
+
+func async reply(listener: net.TcpSocket, expected: string, response: string) {
+	var client = await listener.acceptAsync();
+	defer { client.close(); }
+	readRequest(client, expected, 0);
+	await client.sendAllAsync(encoding.encodeUtf8(response));
+}
+
+func async postReply(listener: net.TcpSocket) {
+	var client = await listener.acceptAsync();
+	defer { client.close(); }
+	readRequest(client, "POST /echo HTTP/", 3);
+	await client.sendAllAsync(encoding.encodeUtf8("HTTP/1.1 103 Early Hints\r\nLink: /unused\r\n\r\n" +
+		"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nX-Repeat: one\r\nX-Repeat: two\r\n" +
+		"Connection: close\r\n\r\n3\r\n"));
+	await client.sendAllAsync([42, 0, 255]);
+	await client.sendAllAsync(encoding.encodeUtf8("\r\n0\r\nX-Trailer: final\r\n\r\n"));
+}
+
+func async main() -> int32 {
+	if (!http.available()) { return 1; }
+	var listener = net.listen("127.0.0.1", 0);
+	defer { listener.close(); }
+	var url = $"http://127.0.0.1:{listener.localPort()}/echo";
+	var server = postReply(listener);
+	var pending = http.sendAsync(http.Request("POST", url, [http.Header("X-Token", "sample")], [65, 0, 66]));
+	var result = await pending;
+	await server;
+	if (result.status != 201 || len(result.body) != 3 || result.body[0] != 42 ||
+		result.body[1] != 0 || result.body[2] != 255) { return 2; }
+	var repeated = new string[](2);
+	var index = 0;
+	foreach (header : result.headers) {
+		if (header.name == "link" || header.name == "x-trailer") { return 3; }
+		if (header.name == "x-repeat") { repeated[index] = header.value; index++; }
+	}
+	if (index != 2 || repeated[0] != "one" || repeated[1] != "two") { return 4; }
+
+	var redirect = reply(listener, "GET /echo HTTP/", "HTTP/1.1 302 Found\r\n" +
+		"Location: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+	if (http.get(url).status != 302) { return 5; }
+	await redirect;
+	var head = reply(listener, "HEAD /echo HTTP/", "HTTP/1.1 404 Not Found\r\n" +
+		"Content-Length: 9\r\nConnection: close\r\n\r\n");
+	var headResult = http.send(http.Request("HEAD", url, [], []));
+	if (headResult.status != 404 || len(headResult.body) != 0) { return 6; }
+	await head;
+
+	var tooLarge = reply(listener, "GET /echo HTTP/", "HTTP/1.1 200 OK\r\n" +
+		"Content-Length: 1048577\r\nConnection: close\r\n\r\n");
+	try { http.get(url); return 7; } catch (error: string) {
+		if (error != "HTTP response body exceeds 1 MiB") { return 8; }
+	}
+	await tooLarge;
+	try { http.get("file:///local"); return 9; } catch (error: string) {
+		if (error != "HTTP URL must use http or https") { return 10; }
+	}
+	try {
+		http.send(http.Request("GET", url, [http.Header("X-Bad", "value\r\nExtra: entry")], []));
+		return 11;
+	} catch (error: string) {
+		if (error != "invalid HTTP request header") { return 12; }
+	}
+
+	var waiting = http.getAsync(url);
+	await tasks.sleep(5);
+	if (!tasks.cancel(waiting)) { return 13; }
+	try { await waiting; return 14; } catch (error: string) {
+		if (error != "task cancelled") { return 15; }
+	}
+	try { http.get(url, http.Options(30, "")); return 16; } catch (error: string) {
+		if (error != "HTTP request timed out") { return 17; }
+	}
+	return 42;
+}
+]=])
+	expect_command(0 "^$" "^$" "${XC}" http.x)
+	expect_command(42 "^$" "^$" "${CMAKE_COMMAND}" -E env "NO_PROXY=127.0.0.1" "${X}" run http.xmod)
+else()
+	file(WRITE "${work}/http-disabled.x" [=[
+import "std.http" as http;
+func main() -> int32 {
+	if (http.available()) { return 1; }
+	try { http.get("http://127.0.0.1"); } catch (error: string) {
+		if (error == "HTTP support is disabled in this xlang build") { return 42; }
+	}
+	return 2;
+}
+]=])
+	expect_command(0 "^$" "^$" "${XC}" http-disabled.x)
+	expect_command(42 "^$" "^$" "${X}" run http-disabled.xmod)
+endif()
 
 file(MAKE_DIRECTORY "${work}/stdlib-override")
 file(WRITE "${work}/stdlib-override/numeric.x" "public func answer() -> int32 { return 42; }")

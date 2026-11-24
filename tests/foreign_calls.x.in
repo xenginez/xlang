@@ -11,12 +11,25 @@ func record(value: int32);
 func read() -> int32;
 [extern = "ffi.echo_text"]
 func echo(text: string) -> string;
+[extern = "ffi.edit_bytes"]
+func edit(first: byte[], second: byte[], count: int32) -> int32;
+struct Measurement { tag: uint8; number: float64; change: int16; valid: bool; }
+[extern = "ffi.update_measurement"]
+func update(input: Measurement, increment: int32) -> Measurement;
 
 func main() -> int32 {
 	var callback = read;
 	var n = mix(30, 2.5, 3.5, 18446744073709551615, -1, true);
 	record(cast<int32>(n));
 	if (narrow() != -7) { return 0; }
+	var buffer: byte[] = [0, 255];
+	if (edit(buffer, buffer, len(buffer)) != 1 || buffer[0] != 42 || buffer[1] != 0 || edit([], [], 0) != 1) { return 2; }
+	var first: byte[] = [0, 255];
+	var second: byte[] = [7, 6];
+	if (edit(first, second, len(first)) != 0 || first[0] != 42 || first[1] != 255 || second[0] != 7 || second[1] != 0) { return 3; }
+	var original = Measurement(17, 4.5, -5, true);
+	var measured = update(original, 5);
+	if (measured.tag != 42 || measured.number != 9.5 || measured.change != -10 || !measured.valid || original.tag != 17) { return 4; }
 	io.println(echo("x" + "lang"));
 	return callback() + 1;
 }

@@ -36,5 +36,5 @@ set_source_files_properties(../frontend/source_module.cpp PROPERTIES COMPILE_DEF
 target_link_libraries(xlang_compiler PUBLIC xlang_module)
 
 add_executable(xc main.cpp)
-target_link_libraries(xc PRIVATE xlang_compiler xlang_native CLI11::CLI11)
+target_link_libraries(xc PRIVATE xlang_compiler xlang_native xlang_loader CLI11::CLI11)
 install(TARGETS xc RUNTIME DESTINATION ${INSTALL_BIN_DIR})

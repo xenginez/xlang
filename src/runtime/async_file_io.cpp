@@ -1,5 +1,6 @@
 #include "async_file_io.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -23,6 +24,16 @@ std::uint64_t x::async_file_io::submit(std::string path, std::optional<std::stri
 	_requests.push_back({id, std::move(path), std::move(contents)});
 	_changes.notify_all();
 	return id;
+}
+
+bool x::async_file_io::discard_pending(std::uint64_t id)
+{
+	std::lock_guard lock(_mutex);
+	const auto pending = std::ranges::find(_requests, id, &request::id);
+	if (pending == _requests.end())
+		return false;
+	_requests.erase(pending);
+	return true;
 }
 
 std::deque<x::async_file_io::completion> x::async_file_io::take_completed()

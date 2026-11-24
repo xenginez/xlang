@@ -24,6 +24,7 @@ namespace x
 		async_file_io();
 		~async_file_io();
 		std::uint64_t submit(std::string path, std::optional<std::string> contents);
+		bool discard_pending(std::uint64_t id);
 		std::deque<completion> take_completed();
 		void wait(std::optional<std::chrono::steady_clock::time_point> deadline);
 

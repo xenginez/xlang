@@ -1,6 +1,6 @@
 # xlang 标准库
 
-标准模块使用 `import "std.<模块名>" as 别名;` 导入。编译器从标准库目录读取源码，泛型在使用处实例化。文件、进程、时钟和 TCP 等宿主操作由解释器提供，使用相同的 `.xmod` 构建流程。
+标准模块使用 `import "std.<模块名>" as 别名;` 导入。编译器从标准库目录读取源码，泛型在使用处实例化。文件、进程、时钟和套接字等宿主操作由解释器提供，使用相同的 `.xmod` 构建流程。模块划分见 [标准库设计](../docs/lib.md)。
 
 ```xlang
 import "std.io" as io;
@@ -16,32 +16,96 @@ func main() {
 | --- | --- |
 | `std.io` | `print`、`println`、`readLine` 和 `TextBuffer` |
 | `std.fmt` | `format`、`print`、`println`。使用 `{}` 加 `string[]` 传参，`{{` 和 `}}` 输出字面花括号 |
+| `std.text` | `find`、`contains`、`startsWith`、`endsWith`、`split`、`join` 和 `trimAscii` |
 | `std.encoding` | UTF-8 校验、字节转换、按字节切片、Unicode 标量计数及转换 |
 | `std.numeric` | `int64` 最值、绝对值、限幅、最大公约数、整数幂，以及 `float64` 常量、幂、平方根、指数、对数、取整和角度转换 |
 | `std.container` | `List<T>`、`Stack<T>`、`Queue<T>` 和按插入顺序遍历的 `StringMap<T>`。`List.toArray` 返回副本 |
 | `std.json` | `parse`、`encode`、类型化访问和 `Value` 工厂。数字通过 `numberText` 保存原始精度和表示 |
 | `std.regex` | `matches` 完整匹配、`search` 查找、`replaceAll` 字面替换 |
-| `std.fs` | 字节和 UTF-8 文本读写、路径组合、目录枚举、元数据查询、创建目录和删除单个路径 |
+| `std.fs` | 字节和 UTF-8 文本读写、分段文件流、路径处理、目录枚举、元数据查询、创建目录和删除单个路径 |
 | `std.os` | 平台、架构、工作目录和环境变量查询 |
 | `std.time` | Unix 毫秒时间、单调纳秒时间、异步休眠和毫秒换算 |
 | `std.processing` | `currentId` 和 `run(executable, arguments)`。直接启动指定可执行文件并等待退出，返回退出码 |
-| `std.threading` | 当前宿主线程标识、硬件并发数，以及调度器的异步休眠和让步 |
+| `std.threading` | 并行执行、跨 VM 通道、共享原子整数和任务时间片，以及线程标识、异步休眠和让步 |
+| `std.async` | `sleep`、异步 `readText`、`writeText` 和 `cancel` |
 | `std.sync` | 协作式任务适用的 `Mutex`、`Semaphore`、`CountDownLatch` 和异步等待 |
-| `std.concurrent` | `launch`、`join` 和 `mapOrdered`。结果按输入顺序排列，执行由协作式调度器管理 |
-| `std.net` | 同步 TCP 监听、连接、接收、发送、超时和关闭，地址使用数字 IPv4 或 IPv6 |
+| `std.concurrent` | 协作式任务组合、有界 `Channel<T>`，以及按输入顺序返回结果的 `parallelMapOrdered` |
+| `std.net` | 主机名解析、TCP 和 UDP，提供可取消的异步解析、建连与收发 |
+| `std.http` | HTTP/HTTPS 客户端的 `get`、`send`、`getAsync` 和 `sendAsync` |
+| `std.runtime` | 在原 VM 内替换经过校验的兼容模块代码 |
 
 ## 输入、错误和资源
 
 - 标准库将可恢复的操作错误抛为字符串。用 `try … catch (error: string)` 处理格式错误、文件失败、没有对应环境变量或连接超时等情况。`io.readLine` 返回空字符串表示空行，EOF 抛出异常。
+- `text.find` 返回从零开始的 UTF-8 字节偏移，未找到时返回 `-1`。`split` 保留空字段，分隔符须为非空字符串。`trimAscii` 去除两端 ASCII 空白。
 - `fs.writeBytes` 和 `fs.writeText` 原子替换目标，`fs.list` 返回排序后的直接子项名称。`fs.remove` 删除文件、链接或空目录。`fs.readBytes` 的单次读取上限为 1 MiB。
+- `fs.openRead(path)` 返回可分段 `read(maximum)` 和 `seek(offset)` 的读流。每次读取 1 字节至 1 MiB，文件末尾返回空数组。`fs.openWrite(path)` 截断旧文件，`fs.openAppend(path)` 在文件末尾写入，两者都提供 `write(bytes)` 和 `flush()`。流直接读写文件，可用 `defer` 调用 `close()`，重复关闭安全。`absolute` 生成绝对路径，`canonical` 解析已存在路径中的符号链接，`isAbsolute` 检查路径格式。
 - `json.parse` 校验 UTF-8、转义、代理对和数字文法，拒绝重复键和尾随内容。JSON 值通过工厂构造，数组和对象工厂复制调用者传入的数组。
 - 正则按 Unicode 标量处理字符，支持分组、选择、字符类、锚点和 `*`、`+`、`?`。整数偏移按 UTF-8 字节计算，未命中返回 `-1`。匹配采用最左最长规则，并限制模式大小和匹配工作量。
-- TCP 的 `receive(maximum)` 可返回少于请求的字节，空数组表示对端已关闭。`receiveExactly` 在提前结束时抛出异常。用 `defer { connection.close(); }` 释放连接。同步操作有超时，会占用调用方所在的解释器线程。
 - `sync` 的获取和等待在协作式调度器中运行。持有锁后可用 `defer` 释放。锁和信号量状态由同一解释器管理。
+
+## 套接字
+
+- `net.resolve(hostname)` 返回系统解析器给出的数字 IPv4/IPv6 地址。TCP `connect(host, port)` 接受主机名和数字地址，依次尝试候选地址。监听与 UDP 绑定接受数字地址，端口 `0` 让系统分配端口，可通过 `localPort()` 查询。
+- `resolveAsync(hostname)` 和 `connectAsync(host, port)` 在后台解析主机名。`connectAsync` 使用非阻塞套接字建连，超时从开始解析时计算。可传入毫秒超时，默认 5 秒。取消会结束 VM 中的等待并关闭尚未交付的连接，已开始的系统 DNS 调用由系统解析器收尾。
+- TCP 的 `receive(maximum)` 和 `receiveAsync(maximum)` 可返回少于请求的字节，空数组表示对端结束发送。`receiveExactly` 在提前结束时抛出异常。`acceptAsync`、`sendAllAsync` 和 `receiveAsync` 返回任务。同一个 TCP 套接字可同时读和写，单次只能有一个尚未完成的发送。`shutdownWrite()` 在发送完成后关闭写方向，读方向仍可接收对端响应。
+- `net.bindUdp(address, port)` 创建 UDP 套接字。用 `sendTo(peer: Endpoint, data: byte[])` 或 `await sendToAsync(peer, data)` 发送单个数据报。目的地址为与本地套接字同一地址族的数字地址，单个数据报最多 65,507 字节。`receive()` 和 `await receiveAsync()` 返回 `Datagram`，其中 `data` 是完整数据，`peer` 是发送方。空数据报仍是有效消息。
+- 同步网络调用会占用解释器线程。异步套接字操作等待时，调度器可运行其他任务。套接字默认超时为 5 秒，可用 `setTimeout` 为后续操作设置超时。DNS 查询使用系统解析器的超时。
+
+## HTTP 与 HTTPS
+
+配置 CMake 时启用 `-DXLANG_ENABLE_HTTP=ON`，并通过 `CMAKE_PREFIX_PATH` 或 `CURL_DIR` 指定支持 HTTPS 和异步 DNS 的 libcurl 7.85 或更新版本。`http.available()` 可查询当前运行时的 HTTP 支持状态。
+
+```xlang
+import "std.http" as http;
+import "std.encoding" as encoding;
+import "std.io" as io;
+
+func async main() {
+	var response = await http.getAsync("https://example.com/");
+	if (response.status == 200) { io.println(encoding.decodeUtf8(response.body)); }
+}
+```
+
+- 用 `Request(method, url, headers, body)` 构造请求。头部由 `Header(name, value)` 构成，正文使用 `byte[]`。客户端负责设置消息长度和传输分帧。
+- `Response` 提供 `status`、`headers` 和 `body`。最终响应的头部名称转换为 ASCII 小写，重复字段保持顺序。重定向状态和 HTTP 错误状态作为普通响应返回，调用者可根据状态和 `location` 头部决定下一步。
+- 默认请求超时为 5 秒。用 `Options(timeoutMs, caFile)` 设置超时和可选的 PEM CA 文件。CA 路径为空时使用 libcurl 配置的信任来源。HTTPS 校验证书和主机名。
+- 请求和响应正文各限 1 MiB，头部各限 64 KiB。传输、超时和校验错误通过字符串异常返回。异步请求支持 `std.async.cancel`。
+
+## 通道与取消
+
+- `Channel<T>(capacity)` 按先进先出传值。`await channel.send(value)` 等待缓冲区有空位，`await channel.receive()` 等待出现可读值。`trySend` 在缓冲区满时返回 `false`，`take` 立即读取。关闭会唤醒等待者，拒绝后续发送，允许读完缓冲。通道关闭且已读空时，读取抛出 `"channel is closed"`。
+- `tasks.cancel(pending)` 请求取消任意 `task<T>`，返回请求是否被接受。协作式任务在开始或恢复执行时收到取消，已经注册的 `defer` 和 `finally` 正常运行。等待被取消的任务会收到 `"task cancelled"`。计时器、异步套接字和 HTTP 请求可以取消，异步文件请求在后台线程取走前可以取消。
+- 任务的取消独立处理。需要同时结束父任务等待的其他任务时，可以在其清理代码中逐个请求取消。取消套接字操作后，已经收发的字节仍然有效。
+
+## 并行任务
+
+```xlang
+import "std.threading" as threading;
+import "std.io" as io;
+
+func async main() {
+	var seed = 6;
+	var pending = threading.spawn<int32>(func([seed]) -> int32 { return seed * 7; });
+	io.println($"result = {await pending}");
+}
+```
+
+- `spawn` 接受无参数的函数值，也支持返回 `void` 的函数。每项工作使用独立 VM，在运行函数前初始化可执行模块及其依赖中的全局变量。文件和原生库等宿主资源仍由进程共享。
+- 可复制的值包括标量、字符串、枚举、空引用、数组、元组、值结构体和捕获内容可复制的闭包。复制保留数组别名。类实例、任务、生成器及循环引用会导致传输错误。
+- 工作线程池同时使用 1 到 8 个宿主线程，待处理工作最多 32 项。`parallelMapOrdered` 按工作线程数分批处理输入。工作中的 `spawn` 会报错。
+- `await` 收到返回值或工作抛出的异常。运行中的工作在字节码边界响应取消并执行清理，阻塞的宿主调用返回后才能响应。工作产生的标准输出在完成时写回调用方，取消的工作丢弃其缓冲输出。
+
+## 跨 VM 通道和抢占
+
+- `threading.openChannel(capacity)` 创建容量为 1 到 1024 的共享通道。将 `SharedChannel` 捕获进工作函数即可共享。用 `await threading.send(channel, value)` 发送，通过 `await threading.receive(channel)` 接收 `object`，再转换为需要的类型。消息在发送时复制，队列满时等待空位。
+- 调用 `threading.close(channel)` 后，读方可取完已缓冲的消息，等待的发送方会收到关闭错误。未匹配的收发任务可取消。通道句柄可在启动工作时传递，消息正文中的通道句柄会导致传输错误。
+- `AtomicInt64` 使用 `atomicInt64` 创建，通过 `load`、`store`、`compareExchange` 和 `fetchAdd` 操作。`fetchAdd` 返回更新前的值，并检查溢出。
+- `threading.setTaskQuantum(n)` 给当前 VM 启用指令时间片。计算中的任务和生成器可在字节码边界让出执行权。设置为 `0` 恢复协作式调度。时间片启用期间，该 VM 中的新调用由解释器执行。
 
 ## 编译与测试
 
-`xlang.standard_library` 会分别编译所有标准库模块，再运行覆盖源码导入、二进制模块链接、错误处理、子进程和本机 TCP 回环的测试。
+`xlang.standard_library` 会分别编译所有标准库模块，再运行覆盖源码导入、二进制模块链接、错误处理、子进程、本机 TCP/UDP 回环、通道、并行执行和任务取消的测试。启用 HTTP 时也会运行本机 HTTP 请求、取消及错误路径的测试。
 
 ```sh
 ctest --test-dir build -C Debug -R xlang.standard_library --output-on-failure

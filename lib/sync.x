@@ -1,14 +1,19 @@
 import "std.async" as asyncTools;
+import "std.internal" as host;
 
 public class Mutex {
 	var held: bool = false;
 
 	public func tryAcquire() -> bool {
+		host.enterTaskCritical();
+		defer { host.leaveTaskCritical(); }
 		if (this.held) { return false; }
 		this.held = true;
 		return true;
 	}
 	public func release() {
+		host.enterTaskCritical();
+		defer { host.leaveTaskCritical(); }
 		if (!this.held) { throw "mutex is not held"; }
 		this.held = false;
 	}
@@ -25,11 +30,15 @@ public class Semaphore {
 	}
 	public func available() -> int32 { return this.remaining; }
 	public func tryAcquire() -> bool {
+		host.enterTaskCritical();
+		defer { host.leaveTaskCritical(); }
 		if (this.remaining == 0) { return false; }
 		this.remaining--;
 		return true;
 	}
 	public func release() {
+		host.enterTaskCritical();
+		defer { host.leaveTaskCritical(); }
 		if (this.remaining == this.capacity) { throw "semaphore is already at capacity"; }
 		this.remaining++;
 	}
@@ -44,6 +53,8 @@ public class CountDownLatch {
 	}
 	public func count() -> int32 { return this.remaining; }
 	public func countDown() {
+		host.enterTaskCritical();
+		defer { host.leaveTaskCritical(); }
 		if (this.remaining > 0) { this.remaining--; }
 	}
 }

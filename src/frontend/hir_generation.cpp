@@ -69,6 +69,7 @@ namespace
 			}
 			complete_type_layouts();
 			_layouts_ready = true;
+			check_template_bounds();
 			_source_index = 0;
 			if (library)
 				_module->initializer = build_entry(nullptr);
@@ -77,7 +78,10 @@ namespace
 				_module->entry = select_entry(entry);
 				if (std::any_of(_global_definitions.begin(), _global_definitions.end(),
 					[](const auto &definitions) { return !definitions.empty(); }))
+				{
+					_module->initializer = build_entry(nullptr);
 					_module->entry = build_entry(_module->entry);
+				}
 			}
 
 			for (std::size_t i = 0; i < _definitions.size(); ++i)
@@ -121,6 +125,7 @@ namespace
 			const template_declaration *source;
 			std::size_t source_index;
 			std::string scope;
+			const template_declaration &declaration() const { return *source; }
 			std::vector<std::string> parameters;
 			mutable std::map<std::vector<const hir_type *>, hir_function *> instances;
 		};
@@ -128,8 +133,10 @@ namespace
 		struct type_template
 		{
 			std::shared_ptr<declaration> source;
+			const template_declaration *syntax;
 			std::size_t source_index;
 			std::string scope;
+			const template_declaration &declaration() const { return *syntax; }
 			std::vector<std::string> parameters;
 			mutable std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> instances;
 		};
@@ -138,6 +145,16 @@ namespace
 		{
 			const type_template *definition;
 			std::vector<std::shared_ptr<hir_type>> arguments;
+		};
+
+		struct template_bounds
+		{
+			const ast_node *site;
+			std::size_t site_source;
+			const template_declaration *syntax;
+			std::size_t definition_source;
+			std::string scope;
+			type_bindings arguments;
 		};
 
 		class type_environment
@@ -693,13 +710,13 @@ namespace
 				fail(source, "template attributes are not supported");
 			std::vector<std::string> parameters;
 			std::set<std::string> names;
-			for (const auto &parameter : source.types)
+			for (const auto &parameter : source.parameters)
 			{
-				const auto *name = dynamic_cast<const identifier_type *>(parameter.get());
+				const auto *name = dynamic_cast<const identifier_type *>(parameter.name.get());
 				if (!name || name->name == "int")
-					fail(*parameter, "expected a template parameter name");
+					fail(*parameter.name, "expected a template parameter name");
 				if (!names.insert(name->name).second)
-					fail(*parameter, std::format("duplicate template parameter '{}'", name->name));
+					fail(*parameter.name, std::format("duplicate template parameter '{}'", name->name));
 				parameters.push_back(name->name);
 			}
 			return parameters;
@@ -728,8 +745,59 @@ namespace
 				target = std::move(object);
 			}
 			if (!_type_templates[_source_index].emplace(scope + source.name,
-				type_template{std::move(target), _source_index, scope, template_parameters(source), {}}).second)
+				type_template{std::move(target), &source, _source_index, scope, template_parameters(source), {}}).second)
 				fail(source, std::format("duplicate type template '{}'", scope + source.name));
+		}
+
+		void queue_template_bounds(const ast_node &site, const template_declaration &syntax, std::size_t source,
+			const std::string &scope, const type_bindings &arguments)
+		{
+			if (std::any_of(syntax.parameters.begin(), syntax.parameters.end(), [](const auto &param) {
+				return !param.bounds.empty();
+			}))
+				_pending_template_bounds.push_back({&site, _source_index, &syntax, source, scope, arguments});
+		}
+
+		void check_template_bounds()
+		{
+			if (!_layouts_ready || _building_layouts || _checking_template_bounds || _pending_template_bounds.empty())
+				return;
+			_checking_template_bounds = true;
+			try
+			{
+				while (!_pending_template_bounds.empty())
+				{
+					const auto pending = std::move(_pending_template_bounds.front());
+					_pending_template_bounds.pop_front();
+					for (const auto &parameter : pending.syntax->parameters)
+					{
+						const auto &name = static_cast<const identifier_type &>(*parameter.name).name;
+						const auto &argument = pending.arguments.at(name);
+						for (const auto &bound : parameter.bounds)
+						{
+							std::shared_ptr<hir_type> required;
+							{
+								const type_environment context(*this, pending.definition_source, pending.scope, pending.arguments);
+								required = type(*bound, false);
+								if (!object_reference(required))
+									fail(*bound, "template type bound must name a class or interface");
+							}
+							if (!assignable(argument, required))
+							{
+								const type_environment context(*this, pending.site_source, {}, {});
+								fail(*pending.site, std::format("type '{}' does not satisfy bound '{}' for template parameter '{}'",
+									argument->name, required->name, name));
+							}
+						}
+					}
+				}
+			}
+			catch (const diagnostic_error &error)
+			{
+				// An invalid specialization may already be referenced by another declaration.
+				throw std::runtime_error(error.what());
+			}
+			_checking_template_bounds = false;
 		}
 
 		std::shared_ptr<hir_type> specialize_type(const ast_node &site, const std::string &name,
@@ -770,6 +838,7 @@ namespace
 				display += "...";
 			display += ">";
 			const auto identity = std::format("<type specialization {}>", ++_specialization_count);
+			queue_template_bounds(site, generic->declaration(), generic->source_index, generic->scope, bindings);
 			std::shared_ptr<hir_type> result;
 			{
 				const type_environment context(*this, generic->source_index, generic->scope, std::move(bindings));
@@ -1111,10 +1180,16 @@ namespace
 			_function = entry.get();
 			entry->body = std::make_shared<hir_block_stmt>();
 			auto &body = *entry->body;
-			std::vector<bool> initialized(_sources.size());
-			initialize_source_globals(0, initialized, body);
 			if (main)
+			{
+				append_main_call(body, *_module->initializer);
 				append_main_call(body, *main);
+			}
+			else
+			{
+				std::vector<bool> initialized(_sources.size());
+				initialize_source_globals(0, initialized, body);
+			}
 			auto *result = entry.get();
 			_module->add_function(std::move(entry));
 			return result;
@@ -1265,11 +1340,22 @@ namespace
 			if (library == libraries.end())
 				fail(source, std::format("unknown native library alias '{}'", alias));
 			const auto compatible = [](const auto &type) { return type->is_base() && foreign_scalar(type->base_type); };
+			const auto c_structure = [](const auto &type) {
+				return type->kind == type_kind_t::struct_ && !type->element_types.empty() &&
+					std::ranges::all_of(type->element_types, [](const auto &field) {
+						return field->is_base() && foreign_struct_field(field->base_type);
+					});
+			};
 			for (const auto &parameter : function.parameters)
-				if (!compatible(parameter->type))
-					fail(source, "extern parameters require C-compatible scalar types");
-			if (!function.return_type->is_void() && !compatible(function.return_type))
-				fail(source, "extern results require void or a C-compatible scalar type");
+			{
+				const auto &type = parameter->type;
+				const bool byte_buffer = type->kind == type_kind_t::array_ && type->element_type->is_base() &&
+					type->element_type->base_type == basetype_t::byte_;
+				if (!compatible(type) && !byte_buffer && !c_structure(type))
+					fail(source, "extern parameters require C-compatible scalar types, byte[] buffers or structs of C numeric fields");
+			}
+			if (!function.return_type->is_void() && !compatible(function.return_type) && !c_structure(function.return_type))
+				fail(source, "extern results require void, a C-compatible scalar type or a struct of C numeric fields");
 			function.foreign_static = library->second.is_static;
 			function.foreign_library = library->second.name;
 			function.foreign_symbol = binding->value.substr(dot + 1);
@@ -1443,6 +1529,7 @@ namespace
 				throw std::runtime_error(error.what());
 			}
 			_building_layouts = false;
+			check_template_bounds();
 		}
 
 		void declare_interface_members(interface_definition &definition, std::size_t visiting_depth = 1)
@@ -2576,8 +2663,16 @@ namespace
 			case standard_type::int64_: return _module->find_type("int64");
 			case standard_type::float64_: return _module->type_float64;
 			case standard_type::string_: return _module->type_string;
+			case standard_type::object_: return _module->type_object;
 			case standard_type::bytes: return array_type_for(source, _module->find_type("byte"));
 			case standard_type::strings: return array_type_for(source, _module->type_string);
+			case standard_type::datagram: return tuple_type_for(source, {
+				array_type_for(source, _module->find_type("byte")), _module->type_string, _module->type_int32});
+			case standard_type::http_response: return tuple_type_for(source, {
+				_module->type_int32, array_type_for(source, _module->type_string),
+				array_type_for(source, _module->find_type("byte"))});
+			case standard_type::signal: return task_type_for(_module->type_void);
+			case standard_type::any_task: case standard_type::worker_function: case standard_type::worker_result: break;
 			}
 			throw std::logic_error("invalid standard library type");
 		}
@@ -2908,9 +3003,14 @@ namespace
 				fail(site, "template specialization limit exceeded");
 
 			const auto instance_name = std::format("{}{}<{}>", generic.scope, generic.source->name, ++_specialization_count);
-			const type_environment context(*this, generic.source_index, generic.scope, std::move(bindings));
-			auto *function = declare_function(*generic.source->function, generic.scope, instance_name).get();
-			generic.instances.emplace(std::move(key), function);
+			queue_template_bounds(site, generic.declaration(), generic.source_index, generic.scope, bindings);
+			hir_function *function;
+			{
+				const type_environment context(*this, generic.source_index, generic.scope, std::move(bindings));
+				function = declare_function(*generic.source->function, generic.scope, instance_name).get();
+				generic.instances.emplace(std::move(key), function);
+			}
+			check_template_bounds();
 			return function;
 		}
 
@@ -3138,10 +3238,13 @@ namespace
 				node->arguments.push_back(std::move(argument));
 				return node;
 			}
-			if (const auto dot = name.find('.'); dot != std::string::npos &&
-				_standard_aliases[_source_index].contains(name.substr(0, dot)))
+			const auto builtin_dot = name.find('.');
+			const auto builtin_alias = name.substr(0, builtin_dot);
+			const bool task_cancel = builtin_dot != std::string::npos && name.substr(builtin_dot + 1) == "cancel" &&
+				_async_aliases[_source_index].contains(builtin_alias);
+			if (task_cancel || (builtin_dot != std::string::npos && _standard_aliases[_source_index].contains(builtin_alias)))
 			{
-				const auto symbol = std::string_view(name).substr(dot + 1);
+				const auto symbol = task_cancel ? std::string_view("cancelTask") : std::string_view(name).substr(builtin_dot + 1);
 				const auto builtin = std::ranges::find(standard_functions, symbol, &standard_signature::name);
 				if (builtin == std::end(standard_functions))
 					fail(input, "unknown standard library intrinsic '" + std::string(symbol) + "'");
@@ -3149,15 +3252,26 @@ namespace
 				check_argument_count(input, name, input.arguments.size(), arguments.size());
 				for (std::size_t i = 0; i < arguments.size(); ++i)
 				{
-					const auto expected = standard_hir_type(input, arguments[i]);
+					const auto kind = arguments[i];
+					const auto expected = kind == standard_type::any_task || kind == standard_type::worker_function
+						? nullptr : standard_hir_type(input, kind);
 					auto argument = expression(*input.arguments[i], expected);
-					require_type(*input.arguments[i], argument->result_type, expected);
+					if (expected)
+						require_type(*input.arguments[i], argument->result_type, expected);
+					else if (kind == standard_type::any_task && argument->result_type->kind != type_kind_t::task_)
+						fail(*input.arguments[i], "expected a task");
+					else if (kind == standard_type::worker_function &&
+						(argument->result_type->kind != type_kind_t::function_ || !argument->result_type->param_types.empty()))
+						fail(*input.arguments[i], "parallel operation must be a zero-argument function value");
 					node->arguments.push_back(std::move(argument));
 				}
 				auto callee = at<hir_identifier_expr>(*input.callee);
 				callee->fullname = std::string(standard_intrinsic_prefix) + std::string(symbol);
 				node->callee = std::move(callee);
-				node->result_type = standard_hir_type(input, builtin->result);
+				node->result_type = builtin->result == standard_type::worker_result
+					? node->arguments.front()->result_type->return_type : standard_hir_type(input, builtin->result);
+				if (builtin->asynchronous)
+					node->result_type = task_type_for(node->result_type);
 				return node;
 			}
 			if (const auto dot = name.find('.'); dot != std::string::npos &&
@@ -3751,6 +3865,7 @@ namespace
 		std::vector<std::map<std::string, function_template>> _function_templates;
 		std::vector<std::map<std::string, type_template>> _type_templates;
 		std::map<const hir_type *, type_specialization> _type_specializations;
+		std::deque<template_bounds> _pending_template_bounds;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _tuple_types;
 		std::map<std::vector<const hir_type *>, std::shared_ptr<hir_type>> _function_types;
 		std::map<std::pair<const hir_function *, const closure_expression *>, std::shared_ptr<hir_expression>> _closures;
@@ -3766,6 +3881,7 @@ namespace
 		std::size_t _next_interface = 0;
 		bool _building_layouts = false;
 		bool _layouts_ready = false;
+		bool _checking_template_bounds = false;
 		std::map<const hir_type *, hir_enum_decl *> _enum_types;
 		std::map<const hir_type *, hir_class_decl *> _class_types;
 		std::map<const hir_type *, hir_interface_decl *> _interface_types;

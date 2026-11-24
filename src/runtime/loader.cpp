@@ -17,9 +17,9 @@ namespace
 	using opcode = bytecode_t;
 	using fs_path = std::filesystem::path;
 
-	std::shared_ptr<module> read_module(const fs_path &path, std::size_t *decoded_size = nullptr)
+	std::shared_ptr<module> decode_module(const std::vector<std::byte> &bytes, std::size_t *decoded_size)
 	{
-		auto mod = module::load_from_memory(read_file(path), decoded_size);
+		auto mod = module::load_from_memory(bytes, decoded_size);
 		if (!mod)
 			throw std::runtime_error("invalid or truncated xlang module");
 		return mod;
@@ -183,19 +183,34 @@ namespace
 	public:
 		module_linker(fs_path root, std::size_t size) : _root_directory(root.parent_path()), _decoded_size(size) {}
 
-		std::shared_ptr<module> link(module &root, const fs_path &path)
+		std::shared_ptr<module> link(module &root, const fs_path &path, std::vector<fs_path> *dependencies)
 		{
 			const auto entry = module_function_record(root, entry_section_name);
 			if (!entry || module_function_record(root, module_initializer_section_name))
 				throw std::runtime_error("library module has no executable entry function");
-			_loaded.try_emplace(std::filesystem::canonical(path));
+			const auto root_key = std::filesystem::weakly_canonical(path);
+			_loaded.try_emplace(root_key);
 			module_interface_reader reader(root, _type_pool, path);
 			const auto imports = resolve_imports(root, path, 0, reader);
 			const auto indices = append_module(root, path, imports, reader);
-			const auto linked_entry = append_entry(indices.functions(*entry));
+			for (auto &[name, data] : _metadata)
+				_result->_custom.entries.push_back({name, std::move(data)});
+			const auto linked_entry = append_startup(_initializers, indices.functions(*entry));
 			_result->_custom.entries.push_back({std::string(entry_section_name), {}});
 			module::write_u32(_result->_custom.entries.back().data, linked_entry);
+			if (const auto initializer = module_function_record(root, worker_initializer_section_name))
+				_initializers.push_back(indices.functions(*initializer));
+			if (!_initializers.empty())
+			{
+				const auto startup = append_startup(std::span(_initializers).first(_initializers.size() - 1), _initializers.back());
+				_result->_custom.entries.push_back({std::string(worker_initializer_section_name), {}});
+				module::write_u32(_result->_custom.entries.back().data, startup);
+			}
 			_result->_version = module_version;
+			if (dependencies)
+				for (const auto &[dependency, record] : _loaded)
+					if (dependency != root_key)
+						dependencies->push_back(dependency);
 			return std::move(_result);
 		}
 
@@ -236,7 +251,7 @@ namespace
 			if (depth >= 128 || _loaded.size() > 512)
 				throw std::runtime_error("xlang module dependency limit exceeded");
 			std::size_t size;
-			auto input = read_module(path, &size);
+			auto input = decode_module(read_file(path), &size);
 			if (size > 4 * module::max_file_size - _decoded_size)
 				throw std::runtime_error("linked xlang modules exceed 64 MiB");
 			_decoded_size += size;
@@ -515,16 +530,14 @@ namespace
 			return index;
 		}
 
-		std::uint32_t append_entry(std::uint32_t target)
+		std::uint32_t append_startup(std::span<const std::uint32_t> initializers, std::uint32_t target)
 		{
-			for (auto &[name, data] : _metadata)
-				_result->_custom.entries.push_back({name, std::move(data)});
 			const auto index = static_cast<std::uint32_t>(_result->_function.entries.size());
 			const auto type = _result->_function.entries[target].type_index;
 			_result->_function.entries.push_back({type, static_cast<std::uint32_t>(_result->_code.entries.size())});
 			auto &code = _result->_code.entries.emplace_back().code;
 			module::write_u32(code, 0);
-			for (auto initializer : _initializers)
+			for (auto initializer : initializers)
 				emit(code, opcode::call_, initializer);
 			emit(code, opcode::call_, target);
 			module::write_u8(code, static_cast<std::uint8_t>(opcode::ret_));
@@ -544,10 +557,80 @@ namespace
 
 std::shared_ptr<x::module> x::load_module(const std::filesystem::path &path)
 {
+	return load_module(read_file(path), path);
+}
+
+std::shared_ptr<x::module> x::load_module(const std::vector<std::byte> &bytes,
+	const std::filesystem::path &origin, std::vector<std::filesystem::path> *dependencies)
+{
 	std::size_t decoded_size;
-	auto mod = read_module(path, &decoded_size);
+	auto mod = decode_module(bytes, &decoded_size);
 	if (mod->_import.modules.empty())
 		return mod;
-	const auto root = std::filesystem::absolute(path).lexically_normal();
-	return module_linker(root, decoded_size).link(*mod, root);
+	const auto root = std::filesystem::absolute(origin).lexically_normal();
+	return module_linker(root, decoded_size).link(*mod, root, dependencies);
+}
+
+std::vector<std::byte> x::reload_module_signature(const module &image)
+{
+	x::module shape;
+	shape._version = image._version;
+	shape._type = image._type;
+	shape._import = image._import;
+	shape._function = image._function;
+	shape._vtable = image._vtable;
+	shape._global = image._global;
+	shape._member = image._member;
+	shape._export = image._export;
+	shape._data = image._data;
+	const auto include_string = [&](std::uint32_t index) {
+		if (index == no_module_index)
+			return;
+		if (index >= image._string.strings.size())
+			throw std::runtime_error("invalid string index in module layout");
+		if (shape._string.strings.size() <= index)
+			shape._string.strings.resize(static_cast<std::size_t>(index) + 1);
+		shape._string.strings[index] = image._string.strings[index];
+	};
+	for (const auto &type : image._type.entries)
+		std::visit([&](const auto &record) {
+			if constexpr (requires { record.name; })
+				include_string(record.name);
+			if constexpr (std::is_same_v<std::remove_cvref_t<decltype(record)>, module::type_section::struct_type>)
+			{
+				include_string(record.owner);
+				include_string(record.symbol);
+				for (const auto &field : record.fields)
+					include_string(field.name);
+			}
+		}, type.info);
+	for (const auto &member : image._member.entries)
+		include_string(member.name);
+	for (const auto &section : image._custom.entries)
+	{
+		if (section.name == "build_fingerprint")
+			continue;
+		shape._custom.entries.push_back(section);
+		const auto &name = section.name;
+		const bool foreign = name == foreign_functions_section_name || name == static_foreign_functions_section_name;
+		if (foreign || name == function_names_section_name)
+		{
+			for (int offset = 0; offset < static_cast<int>(section.data.size());)
+			{
+				std::uint32_t index;
+				offset += module::read_u32(section.data, offset, index);
+				offset += module::read_u32(section.data, offset, index);
+				include_string(index);
+				if (foreign)
+				{
+					offset += module::read_u32(section.data, offset, index);
+					include_string(index);
+				}
+			}
+		}
+		else if (name != entry_section_name && name != module_initializer_section_name && name != worker_initializer_section_name &&
+			name != abstract_classes_section_name && name != public_fields_section_name)
+			shape._string = image._string;
+	}
+	return module::save_to_memory(shape);
 }

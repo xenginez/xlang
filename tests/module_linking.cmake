@@ -16,6 +16,27 @@ function(expect_command expected_code expected_output expected_error)
 	endif()
 endfunction()
 
+if(WIN32 OR APPLE OR CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+	file(WRITE "${work}/target_library.x" [=[
+public using Result = int32;
+public func selected() -> Result { return 42; }
+]=])
+	file(WRITE "${work}/target_client.x" [=[
+import "./unavailable.xmod", type=module, platform=web as target;
+import "./target_library.xmod", type=module, platform=windows|linux|macos as target;
+func main() -> target.Result { return target.selected(); }
+]=])
+	expect_command(0 "" "^$" "${XC}" --library target_library.x)
+	expect_command(0 "" "^$" "${XC}" target_client.x)
+	expect_command(42 "" "^$" "${X}" run target_client.xmod)
+	file(WRITE "${work}/target_duplicate.x" [=[
+import "./target_library.xmod", type=module as target;
+import "./target_library.xmod", type=module, platform=windows|linux|macos as target;
+func main() {}
+]=])
+	expect_command(1 "" "duplicate import alias 'target'" "${XC}" --check target_duplicate.x)
+endif()
+
 file(WRITE "${work}/libs/shared.x" [=[
 import "std.io" as io;
 public var counter = start();

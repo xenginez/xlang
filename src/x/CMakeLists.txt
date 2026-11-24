@@ -1,12 +1,23 @@
-add_library(xlang_runtime STATIC ../runtime/loader.cpp ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
+add_library(xlang_loader STATIC ../runtime/loader.cpp)
+target_link_libraries(xlang_loader PUBLIC xlang_module)
+
+add_library(xlang_runtime STATIC ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
 	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp
-	../runtime/standard_process.cpp ../runtime/standard_tcp.cpp)
+	../runtime/standard_process.cpp ../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp
+	../runtime/parallel_workers.cpp ../runtime/parallel_shared.cpp)
 add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
 target_link_libraries(xlang_native PRIVATE xlang_module)
 find_package(Threads REQUIRED)
-target_link_libraries(xlang_runtime PUBLIC xlang_module PRIVATE Threads::Threads xlang_native)
+target_link_libraries(xlang_runtime PUBLIC xlang_loader PRIVATE Threads::Threads xlang_native)
 if(WIN32)
 	target_link_libraries(xlang_runtime PRIVATE ws2_32)
+endif()
+
+option(XLANG_ENABLE_HTTP "Enable the HTTP and HTTPS client with libcurl" OFF)
+if(XLANG_ENABLE_HTTP)
+	find_package(CURL 7.85 REQUIRED COMPONENTS HTTPS AsynchDNS)
+	target_compile_definitions(xlang_runtime PRIVATE XLANG_ENABLE_HTTP)
+	target_link_libraries(xlang_runtime PRIVATE CURL::libcurl)
 endif()
 
 option(XLANG_ENABLE_FFI "Enable C ABI calls into native libraries with libffi" OFF)

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "common/global.h"
@@ -16,25 +17,85 @@ namespace x
 	{
 		success,
 		uninitialized_local,
+		uninitialized_global,
+		const_global,
 		operand_type,
 		value_type,
 		overflow,
 		division_by_zero,
 		remainder_by_zero,
 		bad_shift,
-		stack_limit
+		stack_limit,
+		float16_overflow,
+		float32_overflow,
+		float64_overflow,
+		wide_shift,
+		string_limit,
+		output_limit,
+		output_error,
+		negative_array_length,
+		array_limit,
+		array_bounds,
+		tuple_limit,
+		tuple_bounds,
+		integer_overflow_base = 0x100
 	};
 
-	using jit_function = jit_status (*)(const std::uint64_t *arguments, std::uint64_t *result);
-	inline constexpr std::uint64_t jit_integer_tag = std::uint64_t{1} << 32;
-	inline constexpr std::uint64_t jit_boolean_tag = std::uint64_t{2} << 32;
+	struct jit_value
+	{
+		std::uint64_t bits;
+		std::uint64_t type;
+	};
+	static_assert(sizeof(jit_value) == 2 * sizeof(std::uint64_t));
+
+	struct jit_string_view
+	{
+		static constexpr auto borrowed = static_cast<std::uint64_t>(-1);
+		std::uint64_t size;
+		const char *data;
+		std::uint64_t references = borrowed;
+		const void *origin = nullptr;
+	};
+
+	inline constexpr std::uint64_t jit_array_type_base = 0x10000;
+	inline constexpr std::uint64_t jit_tuple_type_base = 0x10000000;
+
+	struct jit_aggregate_view
+	{
+		std::uint64_t size;
+		jit_value *data;
+		std::uint64_t references = jit_string_view::borrowed;
+		std::uint64_t element_type;
+		std::uint64_t modified = 0;
+		const void *origin = nullptr;
+	};
+	static_assert(offsetof(jit_string_view, references) == offsetof(jit_aggregate_view, references));
+
+	struct jit_memory_usage
+	{
+		std::uint64_t string_bytes = 0;
+		std::uint64_t array_slots = 0;
+		std::uint64_t tuple_slots = 0;
+	};
+
+	using jit_function = jit_status (*)(const jit_value *arguments, jit_value *result,
+		std::uint32_t depth, std::uint32_t slots, jit_value *globals, jit_memory_usage *memory, std::string *output);
+	struct jit_entry
+	{
+		jit_function invoke = nullptr;
+		std::vector<std::uint32_t> globals;
+	};
 	inline constexpr std::size_t jit_instruction_limit = 4096;
+	inline constexpr std::uint32_t native_frame_limit = 128;
+	inline constexpr std::uint32_t native_slot_limit = 32 * 1024;
 
 	struct jit_instruction
 	{
 		std::uint32_t offset;
 		bytecode_t opcode;
 		std::uint32_t operand;
+		std::uint32_t extra;
+		std::uint64_t literal;
 	};
 
 	class jit_compiler
@@ -45,8 +106,7 @@ namespace x
 		jit_compiler(const jit_compiler &) = delete;
 		jit_compiler &operator=(const jit_compiler &) = delete;
 
-		jit_function compile(std::uint32_t id, std::span<const jit_instruction> instructions,
-			std::uint32_t locals, std::span<const basetype_t> parameters, basetype_t result);
+		jit_entry compile(const module &source, std::uint32_t id);
 
 	private:
 		struct state;

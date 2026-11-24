@@ -4,6 +4,9 @@
 
 #if defined(XLANG_ENABLE_JIT) || defined(XLANG_ENABLE_AOT)
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -20,11 +23,36 @@
 
 #include "common/bytecode.h"
 #include "common/module_interface.h"
+#include "common/numeric.h"
+#include "common/standard_library.h"
 
 namespace
 {
 	using namespace x;
 	using op = bytecode_t;
+	constexpr auto optimization_pipeline = "function(sroa,instcombine<max-iterations=8>,simplifycfg)";
+	constexpr std::size_t native_aggregate_slot_limit = 1024 * 1024;
+
+	constexpr basetype_t native_array_type(std::uint32_t index)
+	{
+		return static_cast<basetype_t>(jit_array_type_base + index);
+	}
+
+	constexpr bool is_native_array(basetype_t type)
+	{
+		const auto tag = static_cast<std::uint32_t>(type);
+		return tag >= jit_array_type_base && tag < jit_tuple_type_base;
+	}
+
+	constexpr basetype_t native_tuple_type(std::uint32_t index)
+	{
+		return static_cast<basetype_t>(jit_tuple_type_base + index);
+	}
+
+	constexpr bool is_native_tuple(basetype_t type)
+	{
+		return static_cast<std::uint32_t>(type) >= jit_tuple_type_base;
+	}
 
 	struct stack_effect
 	{
@@ -39,24 +67,81 @@ namespace
 		basetype_t result = basetype_t::void_;
 	};
 
-	std::optional<stack_effect> effect(const jit_instruction &inst, basetype_t result, std::span<const call_target> calls)
+	struct global_slot
+	{
+		LLVMValueRef address = nullptr;
+		basetype_t type = basetype_t::void_;
+		bool is_mutable = false;
+		std::uint32_t argument = no_module_index;
+	};
+
+	bool supported_float(std::uint32_t type)
+	{
+		return type == static_cast<std::uint32_t>(basetype_t::float32_) ||
+			type == static_cast<std::uint32_t>(basetype_t::float64_) ||
+			type == static_cast<std::uint32_t>(basetype_t::float16_);
+	}
+
+	std::optional<bool> output_newline(const jit_instruction &inst)
+	{
+		if (inst.opcode == op::callnative_ && inst.operand == static_cast<std::uint32_t>(builtin_function::println))
+			return true;
+		if (inst.opcode == op::call_std_ && inst.extra == no_module_index)
+		{
+			if (inst.operand == static_cast<std::uint32_t>(standard_function::print))
+				return false;
+			if (inst.operand == static_cast<std::uint32_t>(standard_function::println))
+				return true;
+		}
+		return {};
+	}
+
+	std::optional<stack_effect> effect(const jit_instruction &inst, basetype_t result,
+		std::span<const call_target> calls, std::span<const global_slot> globals)
 	{
 		switch (inst.opcode)
 		{
-		case op::ldc_i32_: case op::ldc_true_: case op::ldc_false_: case op::ldloc_: case op::ldarg_:
+		case op::ldc_i32_: case op::ldc_true_: case op::ldc_false_: case op::ldloc_: case op::ldarg_: case op::ldc_str_:
 			return stack_effect{0, 1};
-		case op::stloc_: case op::starg_: case op::jz_:
+		case op::ldc_floating_:
+			return supported_float(inst.operand) ? std::optional(stack_effect{0, 1}) : std::nullopt;
+		case op::ldc_wide_integer_:
+			return integer_format_of(static_cast<basetype_t>(inst.operand)) &&
+				inst.operand != static_cast<std::uint32_t>(basetype_t::int32_)
+				? std::optional(stack_effect{0, 1}) : std::nullopt;
+		case op::convert_floating_:
+			return supported_float(inst.operand) ? std::optional(stack_effect{1, 1}) : std::nullopt;
+		case op::convert_integer_:
+			return integer_format_of(static_cast<basetype_t>(inst.operand))
+				? std::optional(stack_effect{1, 1}) : std::nullopt;
+		case op::floating_negate_: case op::wide_integer_unary_: return stack_effect{1, 1};
+		case op::floating_binary_: case op::wide_integer_binary_: return stack_effect{2, 1};
+		case op::stloc_: case op::starg_: case op::jz_: case op::pop_:
 			return stack_effect{1, 0};
+		case op::dup_: return stack_effect{1, 2};
+		case op::dup2_: return stack_effect{2, 4};
+		case op::swap_: return stack_effect{2, 2};
+		case op::newarr_: case op::arrlen_: return stack_effect{1, 1};
+		case op::newtuple_: return stack_effect{static_cast<int>(inst.extra), 1};
+		case op::ldtuple_: return stack_effect{1, 1};
+		case op::ldelem_: return stack_effect{2, 1};
+		case op::stelem_: return stack_effect{3, 0};
 		case op::jmp_: return stack_effect{0, 0};
 		case op::ret_: return stack_effect{result == basetype_t::void_ ? 0 : 1, 0};
+		case op::ldglobal_: case op::stglobal_:
+			if (inst.operand < globals.size() && globals[inst.operand].type != basetype_t::void_)
+				return inst.opcode == op::ldglobal_ ? stack_effect{0, 1} : stack_effect{1, 0};
+			return {};
 		case op::call_:
 			if (inst.operand < calls.size() && calls[inst.operand].function)
 				return stack_effect{calls[inst.operand].parameters, calls[inst.operand].result == basetype_t::void_ ? 0 : 1};
 			return {};
+		case op::call_std_: case op::callnative_:
+			return output_newline(inst) ? std::optional(stack_effect{1, 0}) : std::nullopt;
 		case op::neg_i32_: case op::not_: return stack_effect{1, 1};
 		case op::add_i32_: case op::sub_i32_: case op::mul_i32_: case op::div_i32_: case op::mod_i32_:
 		case op::and_: case op::or_: case op::xor_: case op::shl_: case op::shr_:
-		case op::eq_: case op::ne_: case op::lt_: case op::le_: case op::gt_: case op::ge_:
+		case op::eq_: case op::ne_: case op::lt_: case op::le_: case op::gt_: case op::ge_: case op::concat_str_:
 			return stack_effect{2, 1};
 		default: return {};
 		}
@@ -77,14 +162,15 @@ namespace
 	};
 
 	std::optional<stack_layout> analyze(std::span<const jit_instruction> instructions,
-		std::uint32_t locals, std::size_t parameters, basetype_t result, std::span<const call_target> calls = {})
+		std::uint32_t locals, std::size_t parameters, basetype_t result, std::span<const call_target> calls = {},
+		std::span<const global_slot> globals = {})
 	{
 		constexpr std::size_t max_slots = 1024;
 		if (instructions.empty() || instructions.size() > jit_instruction_limit || locals + parameters > max_slots)
 			return {};
 		for (const auto &inst : instructions)
 		{
-			if (!effect(inst, result, calls))
+			if (!effect(inst, result, calls, globals))
 				return {};
 			if ((inst.opcode == op::ldloc_ || inst.opcode == op::stloc_) && inst.operand >= locals)
 				return {};
@@ -99,7 +185,7 @@ namespace
 			const auto index = pending.back();
 			pending.pop_back();
 			const auto &inst = instructions[index];
-			const auto [pop, push] = *effect(inst, result, calls);
+			const auto [pop, push] = *effect(inst, result, calls, globals);
 			const auto before = layout.depths[index];
 			const auto after = before - pop + push;
 			if (before < pop || (inst.opcode == op::ret_ && before != pop))
@@ -126,40 +212,82 @@ namespace
 		return layout;
 	}
 
-	LLVMTypeRef scalar_abi(LLVMContextRef context, bool with_depth = false)
+	LLVMTypeRef native_abi(LLVMContextRef context)
 	{
 		const auto pointer = LLVMPointerTypeInContext(context, 0);
 		const auto i32 = LLVMInt32TypeInContext(context);
-		LLVMTypeRef parameters[] = {pointer, pointer, i32};
-		return LLVMFunctionType(i32, parameters, with_depth ? 3 : 2, false);
+		LLVMTypeRef parameters[] = {pointer, pointer, i32, i32, pointer, pointer, pointer};
+		return LLVMFunctionType(i32, parameters, 7, false);
 	}
+
+	LLVMTypeRef slot_type(LLVMContextRef context)
+	{
+		const auto i64 = LLVMInt64TypeInContext(context);
+		LLVMTypeRef fields[] = {i64, i64};
+		return LLVMStructTypeInContext(context, fields, 2, false);
+	}
+
+	struct native_support
+	{
+		LLVMTypeRef comparison_type;
+		LLVMValueRef equals;
+		std::vector<LLVMValueRef> literals;
+		LLVMValueRef assign = nullptr;
+		LLVMValueRef clean = nullptr;
+		LLVMValueRef concat = nullptr;
+		LLVMValueRef allocate = nullptr;
+		LLVMValueRef deallocate = nullptr;
+		LLVMValueRef copy = nullptr;
+		LLVMValueRef print = nullptr;
+		LLVMTypeRef aggregate_descriptor = nullptr;
+		LLVMValueRef make_aggregate = nullptr;
+		LLVMValueRef tuple_equals = nullptr;
+		std::vector<std::vector<basetype_t>> tuple_fields;
+	};
 
 	class ir_function
 	{
 	public:
-		ir_function(LLVMContextRef context, LLVMModuleRef module, const char *name,
-			std::span<const jit_instruction> instructions, const stack_layout &layout,
-			std::uint32_t locals, std::span<const basetype_t> parameters, basetype_t result,
-			LLVMValueRef declaration = nullptr, std::span<const call_target> calls = {})
+		ir_function(LLVMContextRef context, LLVMValueRef declaration, std::span<const jit_instruction> instructions,
+			const stack_layout &layout, std::uint32_t locals, std::span<const basetype_t> parameters, basetype_t result,
+			std::span<const call_target> calls, const native_support &strings,
+			std::span<const global_slot> globals = {})
 			: _context(context), _builder(LLVMCreateBuilderInContext(context), LLVMDisposeBuilder),
 			  _i32(LLVMInt32TypeInContext(context)), _i64(LLVMInt64TypeInContext(context)),
-			  _instructions(instructions), _parameters(parameters), _calls(calls), _result(result),
-			  _operand_base(static_cast<std::uint32_t>(parameters.size()) + locals)
+			  _i128(LLVMIntTypeInContext(context, 128)),
+			  _f32(LLVMFloatTypeInContext(context)), _f64(LLVMDoubleTypeInContext(context)), _slot_type(slot_type(context)),
+			  _instructions(instructions), _parameters(parameters), _calls(calls), _globals(globals), _support(strings), _result(result),
+			  _operand_base(static_cast<std::uint32_t>(parameters.size()) + locals), _function(declaration)
 		{
-			_function = declaration ? declaration : LLVMAddFunction(module, name, scalar_abi(context));
 			const auto entry = block("entry");
 			for (auto depth : layout.depths)
 				_blocks.push_back(depth < 0 ? nullptr : block("instruction"));
 
 			at(entry);
-			if (declaration)
-				guard(compare(LLVMIntULT, LLVMGetParam(_function, 2), constant(_i32, 128)), jit_status::stack_limit);
+			guard(compare(LLVMIntULT, LLVMGetParam(_function, 2), constant(_i32, native_frame_limit)), jit_status::stack_limit);
 			const auto count = std::max(std::uint32_t{1}, _operand_base + static_cast<std::uint32_t>(layout.max_depth));
-			_slots = LLVMBuildArrayAlloca(builder(), _i64, constant(_i32, count), "slots");
+			const auto limit = LLVMGetParam(_function, 3);
+			guard(compare(LLVMIntUGE, limit, constant(_i32, count)), jit_status::stack_limit);
+			_remaining_slots = LLVMBuildSub(builder(), limit, constant(_i32, count), "");
+			_slots = LLVMBuildArrayAlloca(builder(), _slot_type, constant(_i32, count), "slots");
+			if (_support.assign)
+			{
+				for (std::uint32_t i = 0; i < count; ++i)
+					LLVMBuildStore(builder(), LLVMConstNull(_slot_type), address(_slots, i));
+				const auto body = LLVMGetInsertBlock(builder());
+				_cleanup = block("release.slots");
+				at(_cleanup);
+				_exit_status = LLVMBuildPhi(builder(), _i32, "exit.status");
+				LLVMValueRef cleanup[] = {_slots, constant(_i32, count), memory_usage()};
+				LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.clean), _support.clean, cleanup, 3, "");
+				LLVMBuildRet(builder(), _exit_status);
+				at(body);
+			}
 			for (std::uint32_t i = 0; i < parameters.size(); ++i)
-				store(i, LLVMBuildLoad2(builder(), _i64, address(LLVMGetParam(_function, 0), i), ""));
-			for (std::uint32_t i = static_cast<std::uint32_t>(parameters.size()); i < _operand_base; ++i)
-				store(i, constant(_i64, 0));
+				store(i, LLVMBuildLoad2(builder(), _slot_type, address(LLVMGetParam(_function, 0), i), ""));
+			if (!_support.assign)
+				for (std::uint32_t i = static_cast<std::uint32_t>(parameters.size()); i < _operand_base; ++i)
+					store(i, LLVMConstNull(_slot_type));
 			LLVMBuildBr(builder(), _blocks.front());
 
 			for (std::size_t i = 0; i < instructions.size(); ++i)
@@ -179,17 +307,47 @@ namespace
 		LLVMValueRef address(LLVMValueRef start, std::uint32_t index) const
 		{
 			auto offset = constant(_i32, index);
-			return LLVMBuildInBoundsGEP2(builder(), _i64, start, &offset, 1, "");
+			return LLVMBuildInBoundsGEP2(builder(), _slot_type, start, &offset, 1, "");
 		}
 
 		LLVMValueRef load(std::uint32_t slot) const
 		{
-			return LLVMBuildLoad2(builder(), _i64, address(_slots, slot), "");
+			return LLVMBuildLoad2(builder(), _slot_type, address(_slots, slot), "");
+		}
+
+		LLVMValueRef global_address(const global_slot &slot) const
+		{
+			return slot.address ? slot.address : address(LLVMGetParam(_function, 4), slot.argument);
 		}
 
 		void store(std::uint32_t slot, LLVMValueRef value) const
 		{
-			LLVMBuildStore(builder(), value, address(_slots, slot));
+			assign(address(_slots, slot), value);
+		}
+
+		LLVMValueRef memory_usage() const { return LLVMGetParam(_function, 5); }
+
+		void assign(LLVMValueRef destination, LLVMValueRef value) const
+		{
+			if (_support.assign)
+			{
+				LLVMValueRef args[] = {destination, value, memory_usage()};
+				LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.assign), _support.assign, args, 3, "");
+			}
+			else
+				LLVMBuildStore(builder(), value, destination);
+		}
+
+		void finish(LLVMValueRef status) const
+		{
+			if (_cleanup)
+			{
+				auto source = LLVMGetInsertBlock(builder());
+				LLVMAddIncoming(_exit_status, &status, &source, 1);
+				LLVMBuildBr(builder(), _cleanup);
+			}
+			else
+				LLVMBuildRet(builder(), status);
 		}
 
 		LLVMValueRef compare(LLVMIntPredicate predicate, LLVMValueRef left, LLVMValueRef right) const
@@ -199,34 +357,69 @@ namespace
 
 		void guard(LLVMValueRef condition, jit_status status) const
 		{
+			guard(condition, constant(_i32, static_cast<std::uint32_t>(status)));
+		}
+
+		void guard(LLVMValueRef condition, LLVMValueRef status) const
+		{
 			const auto success = block("checked");
 			const auto failed = block("error");
 			LLVMBuildCondBr(builder(), condition, success, failed);
 			at(failed);
-			LLVMBuildRet(builder(), constant(_i32, static_cast<std::uint32_t>(status)));
+			finish(status);
 			at(success);
 		}
 
-		static std::uint64_t tag(basetype_t type)
+		LLVMValueRef tag(basetype_t type) const
 		{
-			return type == basetype_t::bool_ ? jit_boolean_tag : jit_integer_tag;
+			return constant(_i64, static_cast<std::uint64_t>(type));
+		}
+
+		LLVMValueRef payload(LLVMValueRef slot) const { return LLVMBuildExtractValue(builder(), slot, 0, ""); }
+		LLVMValueRef type_tag(LLVMValueRef slot) const { return LLVMBuildExtractValue(builder(), slot, 1, ""); }
+
+		LLVMValueRef array(LLVMValueRef slot) const
+		{
+			const auto type = type_tag(slot);
+			guard(LLVMBuildAnd(builder(), compare(LLVMIntUGE, type, constant(_i64, jit_array_type_base)),
+				compare(LLVMIntULT, type, constant(_i64, jit_tuple_type_base)), ""), jit_status::operand_type);
+			return LLVMBuildIntToPtr(builder(), payload(slot), LLVMPointerTypeInContext(_context, 0), "");
+		}
+
+		LLVMValueRef aggregate_field(LLVMValueRef array, unsigned index, LLVMTypeRef type) const
+		{
+			return LLVMBuildLoad2(builder(), type, LLVMBuildStructGEP2(builder(), _support.aggregate_descriptor, array, index, ""), "");
+		}
+
+		LLVMValueRef array_element(LLVMValueRef array, LLVMValueRef index) const
+		{
+			auto offset = LLVMBuildZExt(builder(), number(index, basetype_t::int32_), _i64, "");
+			guard(compare(LLVMIntULT, offset, aggregate_field(array, 0, _i64)), jit_status::array_bounds);
+			const auto data = aggregate_field(array, 1, LLVMPointerTypeInContext(_context, 0));
+			return LLVMBuildInBoundsGEP2(builder(), _slot_type, data, &offset, 1, "");
 		}
 
 		void require_tag(LLVMValueRef slot, basetype_t type, jit_status status) const
 		{
-			auto actual = LLVMBuildAnd(builder(), slot, constant(_i64, UINT64_C(0xffffffff00000000)), "");
-			guard(compare(LLVMIntEQ, actual, constant(_i64, tag(type))), status);
+			guard(compare(LLVMIntEQ, type_tag(slot), tag(type)), status);
+		}
+
+		LLVMValueRef pack(LLVMValueRef number, LLVMValueRef type) const
+		{
+			const auto bits = LLVMTypeOf(number) == _i64 ? number : LLVMBuildZExt(builder(), number, _i64, "");
+			const auto slot = LLVMBuildInsertValue(builder(), LLVMGetUndef(_slot_type), bits, 0, "");
+			return LLVMBuildInsertValue(builder(), slot, type, 1, "");
 		}
 
 		LLVMValueRef pack(LLVMValueRef number, basetype_t type) const
 		{
-			return LLVMBuildOr(builder(), LLVMBuildZExt(builder(), number, _i64, ""), constant(_i64, tag(type)), "");
+			return pack(number, tag(type));
 		}
 
 		LLVMValueRef number(LLVMValueRef slot, basetype_t type) const
 		{
 			require_tag(slot, type, jit_status::operand_type);
-			return LLVMBuildTrunc(builder(), slot, _i32, "");
+			return LLVMBuildTrunc(builder(), payload(slot), _i32, "");
 		}
 
 		LLVMValueRef widen(LLVMValueRef number) const { return LLVMBuildSExt(builder(), number, _i64, ""); }
@@ -240,10 +433,298 @@ namespace
 			return LLVMBuildTrunc(builder(), wide, _i32, "");
 		}
 
+		LLVMValueRef real(double value) const { return LLVMConstReal(_f64, value); }
+
+		LLVMValueRef is_floating(LLVMValueRef type) const
+		{
+			return LLVMBuildOr(builder(), compare(LLVMIntEQ, type, tag(basetype_t::float32_)),
+				LLVMBuildOr(builder(), compare(LLVMIntEQ, type, tag(basetype_t::float64_)),
+					compare(LLVMIntEQ, type, tag(basetype_t::float16_)), ""), "");
+		}
+
+		LLVMValueRef floating_number(LLVMValueRef slot) const
+		{
+			return LLVMBuildBitCast(builder(), payload(slot), _f64, "");
+		}
+
+		struct integer_layout
+		{
+			LLVMValueRef width;
+			LLVMValueRef is_signed;
+		};
+
+		integer_layout integer_info(LLVMValueRef type) const
+		{
+			auto width = constant(_i64, 0);
+			auto is_signed = constant(LLVMInt1TypeInContext(_context), 0);
+			for (const auto &format : integer_formats)
+			{
+				const auto match = compare(LLVMIntEQ, type, tag(format.type));
+				width = LLVMBuildSelect(builder(), match, constant(_i64, format.bits), width, "");
+				if (format.is_signed)
+					is_signed = LLVMBuildOr(builder(), is_signed, match, "");
+			}
+			return {width, is_signed};
+		}
+
+		LLVMValueRef integer_bits(LLVMValueRef slot, LLVMValueRef type) const
+		{
+			const auto bits = payload(slot);
+			const auto int32 = LLVMBuildTrunc(builder(), bits, _i32, "");
+			return LLVMBuildSelect(builder(), compare(LLVMIntEQ, type, tag(basetype_t::int32_)), widen(int32), bits, "");
+		}
+
+		LLVMValueRef extend_integer(LLVMValueRef bits, LLVMValueRef is_signed) const
+		{
+			return LLVMBuildSelect(builder(), is_signed, LLVMBuildSExt(builder(), bits, _i128, ""),
+				LLVMBuildZExt(builder(), bits, _i128, ""), "");
+		}
+
+		LLVMValueRef integer_overflow_status(LLVMValueRef type) const
+		{
+			return LLVMBuildAdd(builder(), constant(_i32, static_cast<std::uint32_t>(jit_status::integer_overflow_base)),
+				LLVMBuildTrunc(builder(), type, _i32, ""), "");
+		}
+
+		LLVMValueRef pack_integer(LLVMValueRef number, LLVMValueRef type, integer_layout layout) const
+		{
+			const auto signed_width = LLVMBuildZExt(builder(), layout.is_signed, _i64, "");
+			const auto exponent = LLVMBuildSub(builder(), layout.width, signed_width, "");
+			const auto power = LLVMBuildShl(builder(), constant(_i128, 1), LLVMBuildZExt(builder(), exponent, _i128, ""), "");
+			const auto minimum = LLVMBuildSelect(builder(), layout.is_signed, LLVMBuildNeg(builder(), power, ""),
+				constant(_i128, 0), "");
+			const auto maximum = LLVMBuildSub(builder(), power, constant(_i128, 1), "");
+			const auto valid = LLVMBuildAnd(builder(), compare(LLVMIntSGE, number, minimum),
+				compare(LLVMIntSLE, number, maximum), "");
+			guard(valid, integer_overflow_status(type));
+			const auto bits = LLVMBuildTrunc(builder(), number, _i64, "");
+			const auto int32 = LLVMBuildZExt(builder(), LLVMBuildTrunc(builder(), bits, _i32, ""), _i64, "");
+			return pack(LLVMBuildSelect(builder(), compare(LLVMIntEQ, type, tag(basetype_t::int32_)), int32, bits, ""), type);
+		}
+
+		LLVMValueRef wide_binary(numeric_operation operation, LLVMValueRef left, LLVMValueRef right) const
+		{
+			const auto type = type_tag(left);
+			const auto layout = integer_info(type);
+			guard(LLVMBuildAnd(builder(), compare(LLVMIntNE, layout.width, constant(_i64, 0)),
+				compare(LLVMIntEQ, type, type_tag(right)), ""), jit_status::operand_type);
+			const auto a = integer_bits(left, type);
+			const auto b = integer_bits(right, type);
+			const auto wide_a = extend_integer(a, layout.is_signed);
+			const auto wide_b = extend_integer(b, layout.is_signed);
+			LLVMValueRef result;
+			switch (operation)
+			{
+			case numeric_operation::add: result = LLVMBuildAdd(builder(), wide_a, wide_b, ""); break;
+			case numeric_operation::subtract: result = LLVMBuildSub(builder(), wide_a, wide_b, ""); break;
+			case numeric_operation::multiply: result = LLVMBuildMul(builder(), wide_a, wide_b, ""); break;
+			case numeric_operation::and_bits: return pack(LLVMBuildAnd(builder(), a, b, ""), type);
+			case numeric_operation::or_bits: return pack(LLVMBuildOr(builder(), a, b, ""), type);
+			case numeric_operation::xor_bits: return pack(LLVMBuildXor(builder(), a, b, ""), type);
+			case numeric_operation::less: return pack(compare(LLVMIntSLT, wide_a, wide_b), basetype_t::bool_);
+			case numeric_operation::less_equal: return pack(compare(LLVMIntSLE, wide_a, wide_b), basetype_t::bool_);
+			case numeric_operation::greater: return pack(compare(LLVMIntSGT, wide_a, wide_b), basetype_t::bool_);
+			case numeric_operation::greater_equal: return pack(compare(LLVMIntSGE, wide_a, wide_b), basetype_t::bool_);
+			case numeric_operation::divide: case numeric_operation::remainder:
+			{
+				const bool divide = operation == numeric_operation::divide;
+				guard(compare(LLVMIntNE, b, constant(_i64, 0)), divide ? jit_status::division_by_zero : jit_status::remainder_by_zero);
+				const auto min = constant(_i64, std::uint64_t{1} << 63);
+				const auto neg_one = constant(_i64, UINT64_MAX);
+				const auto signed_overflow = LLVMBuildAnd(builder(), compare(LLVMIntEQ, a, min), compare(LLVMIntEQ, b, neg_one), "");
+				if (divide)
+					guard(LLVMBuildNot(builder(), LLVMBuildAnd(builder(), signed_overflow, layout.is_signed, ""), ""),
+						integer_overflow_status(type));
+				const auto safe_b = LLVMBuildSelect(builder(), signed_overflow, constant(_i64, 1), b, "");
+				const auto signed_result = divide ? LLVMBuildSDiv(builder(), a, safe_b, "") : LLVMBuildSRem(builder(), a, safe_b, "");
+				const auto unsigned_result = divide ? LLVMBuildUDiv(builder(), a, b, "") : LLVMBuildURem(builder(), a, b, "");
+				result = extend_integer(LLVMBuildSelect(builder(), layout.is_signed, signed_result, unsigned_result, ""), layout.is_signed);
+				break;
+			}
+			case numeric_operation::shift_left: case numeric_operation::shift_right:
+				guard(compare(LLVMIntULT, b, layout.width), jit_status::wide_shift);
+				if (operation == numeric_operation::shift_right)
+					return pack(LLVMBuildSelect(builder(), layout.is_signed, LLVMBuildAShr(builder(), a, b, ""),
+						LLVMBuildLShr(builder(), a, b, ""), ""), type);
+				result = LLVMBuildShl(builder(), wide_a, LLVMBuildZExt(builder(), b, _i128, ""), "");
+				break;
+			default: throw std::logic_error("unsupported native integer instruction");
+			}
+			return pack_integer(result, type, layout);
+		}
+
+		LLVMValueRef wide_unary(numeric_operation operation, LLVMValueRef slot) const
+		{
+			const auto type = type_tag(slot);
+			const auto layout = integer_info(type);
+			guard(compare(LLVMIntNE, layout.width, constant(_i64, 0)), jit_status::operand_type);
+			const auto bits = integer_bits(slot, type);
+			if (operation == numeric_operation::complement)
+			{
+				const auto unused = LLVMBuildSub(builder(), constant(_i64, 64), layout.width, "");
+				const auto mask = LLVMBuildLShr(builder(), constant(_i64, UINT64_MAX), unused, "");
+				const auto significant = LLVMBuildSelect(builder(), layout.is_signed, constant(_i64, UINT64_MAX), mask, "");
+				return pack(LLVMBuildAnd(builder(), LLVMBuildNot(builder(), bits, ""), significant, ""), type);
+			}
+			guard(layout.is_signed, jit_status::operand_type);
+			return pack_integer(LLVMBuildNeg(builder(), LLVMBuildSExt(builder(), bits, _i128, ""), ""), type, layout);
+		}
+
+		LLVMValueRef pack_floating(LLVMValueRef number, LLVMValueRef type) const
+		{
+			const auto single = compare(LLVMIntEQ, type, tag(basetype_t::float32_));
+			const auto half = compare(LLVMIntEQ, type, tag(basetype_t::float16_));
+			const auto truncated = LLVMBuildFPTrunc(builder(), number, _f32, "");
+			const auto full = LLVMBuildSelect(builder(), single, LLVMBuildFPExt(builder(), truncated, _f64, ""), number, "");
+			const auto rounded = LLVMBuildSelect(builder(), half, round_half(number), full, "");
+			const auto maximum = std::numeric_limits<double>::max();
+			const auto finite = real_range(rounded, maximum);
+			const auto half_fits = LLVMBuildAnd(builder(), real_range(number, maximum), real_range(rounded, 65504), "");
+			guard(LLVMBuildOr(builder(), half_fits, LLVMBuildNot(builder(), half, ""), ""), jit_status::float16_overflow);
+			guard(LLVMBuildOr(builder(), finite, LLVMBuildNot(builder(), single, ""), ""), jit_status::float32_overflow);
+			guard(finite, jit_status::float64_overflow);
+			return pack(LLVMBuildBitCast(builder(), rounded, _i64, ""), type);
+		}
+
+		LLVMValueRef real_range(LLVMValueRef number, double limit) const
+		{
+			return LLVMBuildAnd(builder(), LLVMBuildFCmp(builder(), LLVMRealOGE, number, real(-limit), ""),
+				LLVMBuildFCmp(builder(), LLVMRealOLE, number, real(limit), ""), "");
+		}
+
+		LLVMValueRef round_half(LLVMValueRef number) const
+		{
+			// Round on the binary16 grid in double precision so native objects need no half-precision helper library.
+			constexpr auto sign_mask = std::uint64_t{1} << 63;
+			const auto bits = LLVMBuildBitCast(builder(), number, _i64, "");
+			const auto sign = LLVMBuildAnd(builder(), bits, constant(_i64, sign_mask), "");
+			const auto absolute = LLVMBuildAnd(builder(), bits, constant(_i64, ~sign_mask), "");
+			const auto exponent = LLVMBuildLShr(builder(), absolute, constant(_i64, 52), "");
+			const auto step_exponent = LLVMBuildSelect(builder(),
+				compare(LLVMIntUGE, exponent, constant(_i64, 1023 - 14)),
+				LLVMBuildSub(builder(), exponent, constant(_i64, 10), ""), constant(_i64, 1023 - 24), "");
+			const auto step = LLVMBuildBitCast(builder(),
+				LLVMBuildShl(builder(), step_exponent, constant(_i64, 52), ""), _f64, "");
+			const auto magnitude = LLVMBuildSelect(builder(), compare(LLVMIntNE, exponent, constant(_i64, 2047)),
+				LLVMBuildBitCast(builder(), absolute, _f64, ""), real(0), "");
+			const auto scaled = LLVMBuildFDiv(builder(), magnitude, step, "");
+			const auto integral = LLVMBuildFPToUI(builder(), scaled, _i64, "");
+			const auto truncated = LLVMBuildUIToFP(builder(), integral, _f64, "");
+			const auto fraction = LLVMBuildFSub(builder(), scaled, truncated, "");
+			const auto odd = compare(LLVMIntNE, LLVMBuildAnd(builder(), integral, constant(_i64, 1), ""), constant(_i64, 0));
+			const auto nearest = LLVMBuildOr(builder(), LLVMBuildFCmp(builder(), LLVMRealOGT, fraction, real(0.5), ""),
+				LLVMBuildAnd(builder(), LLVMBuildFCmp(builder(), LLVMRealOEQ, fraction, real(0.5), ""), odd, ""), "");
+			const auto rounded = LLVMBuildFMul(builder(),
+				LLVMBuildFAdd(builder(), truncated, LLVMBuildSelect(builder(), nearest, real(1), real(0), ""), ""), step, "");
+			return LLVMBuildBitCast(builder(), LLVMBuildOr(builder(), LLVMBuildBitCast(builder(), rounded, _i64, ""), sign, ""), _f64, "");
+		}
+
+		LLVMValueRef floating_binary(numeric_operation operation, LLVMValueRef left, LLVMValueRef right) const
+		{
+			const auto type = type_tag(left);
+			guard(LLVMBuildAnd(builder(), is_floating(type), compare(LLVMIntEQ, type, type_tag(right)), ""),
+				jit_status::operand_type);
+			const auto a = floating_number(left);
+			const auto b = floating_number(right);
+			LLVMValueRef result;
+			switch (operation)
+			{
+			case numeric_operation::less: return pack(LLVMBuildFCmp(builder(), LLVMRealOLT, a, b, ""), basetype_t::bool_);
+			case numeric_operation::less_equal: return pack(LLVMBuildFCmp(builder(), LLVMRealOLE, a, b, ""), basetype_t::bool_);
+			case numeric_operation::greater: return pack(LLVMBuildFCmp(builder(), LLVMRealOGT, a, b, ""), basetype_t::bool_);
+			case numeric_operation::greater_equal: return pack(LLVMBuildFCmp(builder(), LLVMRealOGE, a, b, ""), basetype_t::bool_);
+			case numeric_operation::add: result = LLVMBuildFAdd(builder(), a, b, ""); break;
+			case numeric_operation::subtract: result = LLVMBuildFSub(builder(), a, b, ""); break;
+			case numeric_operation::multiply: result = LLVMBuildFMul(builder(), a, b, ""); break;
+			case numeric_operation::divide:
+				guard(LLVMBuildFCmp(builder(), LLVMRealONE, b, real(0), ""), jit_status::division_by_zero);
+				result = LLVMBuildFDiv(builder(), a, b, "");
+				break;
+			default: throw std::logic_error("unsupported native floating instruction");
+			}
+			return pack_floating(result, type);
+		}
+
+		LLVMValueRef convert_number(LLVMValueRef slot, basetype_t destination) const
+		{
+			const auto source = type_tag(slot);
+			const auto layout = integer_info(source);
+			const auto integer = compare(LLVMIntNE, layout.width, constant(_i64, 0));
+			guard(LLVMBuildOr(builder(), integer, is_floating(source), ""), jit_status::operand_type);
+			const auto bits = integer_bits(slot, source);
+			const auto fp = floating_number(slot);
+			if (const auto *format = integer_format_of(destination))
+			{
+				auto value = LLVMBuildSelect(builder(), integer, real(0), fp, "");
+				const auto upper = std::ldexp(1.0, format->bits - format->is_signed);
+				const bool inclusive_minimum = format->is_signed && format->bits >= 54;
+				const auto lower = format->is_signed ? (inclusive_minimum ? -upper : -upper - 1) : -1.0;
+				const auto type = tag(destination);
+				guard(LLVMBuildAnd(builder(), LLVMBuildFCmp(builder(), inclusive_minimum ? LLVMRealOGE : LLVMRealOGT,
+					value, real(lower), ""), LLVMBuildFCmp(builder(), LLVMRealOLT, value, real(upper), ""), ""),
+					integer_overflow_status(type));
+				if (!format->is_signed)
+					value = LLVMBuildSelect(builder(), LLVMBuildFCmp(builder(), LLVMRealOGT, value, real(0), ""), value, real(0), "");
+				const auto converted = format->is_signed ? LLVMBuildFPToSI(builder(), value, _i64, "")
+					: LLVMBuildFPToUI(builder(), value, _i64, "");
+				const auto from_float = format->is_signed ? LLVMBuildSExt(builder(), converted, _i128, "")
+					: LLVMBuildZExt(builder(), converted, _i128, "");
+				return pack_integer(LLVMBuildSelect(builder(), integer, extend_integer(bits, layout.is_signed), from_float, ""),
+					type, integer_info(type));
+			}
+			const auto target = destination == basetype_t::float32_ ? _f32 : _f64;
+			auto from_integer = LLVMBuildSelect(builder(), layout.is_signed, LLVMBuildSIToFP(builder(), bits, target, ""),
+				LLVMBuildUIToFP(builder(), bits, target, ""), "");
+			if (target == _f32)
+				from_integer = LLVMBuildFPExt(builder(), from_integer, _f64, "");
+			return pack_floating(LLVMBuildSelect(builder(), integer, from_integer, fp, ""), tag(destination));
+		}
+
 		LLVMValueRef binary(op operation, LLVMValueRef left, LLVMValueRef right) const
 		{
 			if (operation == op::eq_ || operation == op::ne_)
-				return pack(compare(operation == op::eq_ ? LLVMIntEQ : LLVMIntNE, left, right), basetype_t::bool_);
+			{
+				const auto type = type_tag(left);
+				const auto same = LLVMBuildSelect(builder(), is_floating(type),
+					LLVMBuildFCmp(builder(), LLVMRealOEQ, floating_number(left), floating_number(right), ""),
+					compare(LLVMIntEQ, payload(left), payload(right)), "");
+				const auto same_type = compare(LLVMIntEQ, type, type_tag(right));
+				const auto strings = LLVMBuildAnd(builder(), same_type, compare(LLVMIntEQ, type, tag(basetype_t::string_)), "");
+				const auto numeric = block("compare.scalar");
+				const auto literal = block("compare.string");
+				const auto joined = block("compare.result");
+				LLVMBasicBlockRef tuple = nullptr;
+				LLVMValueRef tuple_result = nullptr;
+				if (_support.tuple_equals)
+				{
+					tuple = block("compare.tuple");
+					const auto other = block("compare.non.tuple");
+					const auto tuples = LLVMBuildAnd(builder(), same_type,
+						compare(LLVMIntUGE, type, constant(_i64, jit_tuple_type_base)), "");
+					LLVMBuildCondBr(builder(), tuples, tuple, other);
+					at(tuple);
+					LLVMValueRef args[] = {payload(left), payload(right)};
+					tuple_result = LLVMBuildCall2(builder(), _support.comparison_type, _support.tuple_equals, args, 2, "");
+					LLVMBuildBr(builder(), joined);
+					at(other);
+				}
+				LLVMBuildCondBr(builder(), strings, literal, numeric);
+				at(numeric);
+				const auto scalar_result = LLVMBuildAnd(builder(), same_type, same, "");
+				LLVMBuildBr(builder(), joined);
+				at(literal);
+				LLVMValueRef args[] = {payload(left), payload(right)};
+				const auto string_result = LLVMBuildCall2(builder(), _support.comparison_type, _support.equals, args, 2, "");
+				LLVMBuildBr(builder(), joined);
+				at(joined);
+				const auto equal = LLVMBuildPhi(builder(), LLVMInt1TypeInContext(_context), "");
+				LLVMValueRef results[] = {scalar_result, string_result};
+				LLVMBasicBlockRef parents[] = {numeric, literal};
+				LLVMAddIncoming(equal, results, parents, 2);
+				if (tuple)
+					LLVMAddIncoming(equal, &tuple_result, &tuple, 1);
+				return pack(operation == op::eq_ ? equal : LLVMBuildNot(builder(), equal, ""), basetype_t::bool_);
+			}
 			const auto a = number(left, basetype_t::int32_);
 			const auto b = number(right, basetype_t::int32_);
 			LLVMValueRef result;
@@ -279,18 +760,114 @@ namespace
 
 		void emit(std::size_t index, std::uint32_t top) const
 		{
-			const auto [offset, operation, arg] = _instructions[index];
+			const auto [offset, operation, arg, extra, literal] = _instructions[index];
 			switch (operation)
 			{
-			case op::ldc_i32_: store(top, constant(_i64, jit_integer_tag | arg)); break;
+			case op::ldc_i32_: store(top, pack(constant(_i32, arg), basetype_t::int32_)); break;
 			case op::ldc_true_: case op::ldc_false_:
-				store(top, constant(_i64, jit_boolean_tag | static_cast<unsigned>(operation == op::ldc_true_)));
+				store(top, pack(constant(_i64, operation == op::ldc_true_), basetype_t::bool_));
 				break;
+			case op::ldc_floating_: case op::ldc_wide_integer_:
+				store(top, pack(constant(_i64, literal), static_cast<basetype_t>(arg)));
+				break;
+			case op::ldc_str_:
+				store(top, pack(LLVMBuildPtrToInt(builder(), _support.literals.at(arg), _i64, ""), basetype_t::string_));
+				break;
+			case op::concat_str_:
+			{
+				const auto left = load(top - 2);
+				const auto right = load(top - 1);
+				require_tag(left, basetype_t::string_, jit_status::operand_type);
+				require_tag(right, basetype_t::string_, jit_status::operand_type);
+				LLVMValueRef args[] = {payload(left), payload(right), memory_usage()};
+				const auto result = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.concat), _support.concat, args, 3, "");
+				guard(compare(LLVMIntNE, result, constant(_i64, 0)), jit_status::string_limit);
+				store(top - 2, pack(result, basetype_t::string_));
+				break;
+			}
+			case op::newarr_:
+			{
+				const auto count = number(load(top - 1), basetype_t::int32_);
+				guard(compare(LLVMIntSGE, count, constant(_i32, 0)), jit_status::negative_array_length);
+				LLVMValueRef args[] = {LLVMBuildZExt(builder(), count, _i64, ""), tag(static_cast<basetype_t>(extra)),
+					memory_usage(), constant(_i64, 1)};
+				const auto result = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.make_aggregate), _support.make_aggregate, args, 4, "");
+				guard(compare(LLVMIntNE, result, constant(_i64, 0)), jit_status::array_limit);
+				store(top - 1, pack(result, native_array_type(arg)));
+				break;
+			}
+			case op::newtuple_:
+			{
+				const auto &fields = _support.tuple_fields.at(arg);
+				const auto first = top - static_cast<std::uint32_t>(fields.size());
+				for (std::uint32_t i = 0; i < fields.size(); ++i)
+					require_tag(load(first + i), fields[i], jit_status::value_type);
+				LLVMValueRef args[] = {constant(_i64, fields.size()), tag(basetype_t::void_), memory_usage(), constant(_i64, 2)};
+				const auto result = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.make_aggregate), _support.make_aggregate, args, 4, "");
+				guard(compare(LLVMIntNE, result, constant(_i64, 0)), jit_status::tuple_limit);
+				const auto pointer = LLVMPointerTypeInContext(_context, 0);
+				const auto tuple = LLVMBuildIntToPtr(builder(), result, pointer, "");
+				const auto data = aggregate_field(tuple, 1, pointer);
+				for (std::uint32_t i = 0; i < fields.size(); ++i)
+					assign(address(data, i), load(first + i));
+				store(first, pack(result, native_tuple_type(arg)));
+				break;
+			}
+			case op::ldtuple_:
+			{
+				const auto item = load(top - 1);
+				guard(compare(LLVMIntUGE, type_tag(item), constant(_i64, jit_tuple_type_base)), jit_status::operand_type);
+				const auto pointer = LLVMPointerTypeInContext(_context, 0);
+				const auto tuple = LLVMBuildIntToPtr(builder(), payload(item), pointer, "");
+				guard(compare(LLVMIntULT, constant(_i64, arg), aggregate_field(tuple, 0, _i64)), jit_status::tuple_bounds);
+				const auto data = aggregate_field(tuple, 1, pointer);
+				store(top - 1, LLVMBuildLoad2(builder(), _slot_type, address(data, arg), ""));
+				break;
+			}
+			case op::arrlen_:
+				store(top - 1, pack(aggregate_field(array(load(top - 1)), 0, _i64), basetype_t::int32_));
+				break;
+			case op::ldelem_:
+			{
+				const auto element = array_element(array(load(top - 2)), load(top - 1));
+				store(top - 2, LLVMBuildLoad2(builder(), _slot_type, element, ""));
+				break;
+			}
+			case op::stelem_:
+			{
+				const auto reference = array(load(top - 3));
+				const auto value = load(top - 1);
+				guard(compare(LLVMIntEQ, type_tag(value), aggregate_field(reference, 3, _i64)), jit_status::value_type);
+				assign(array_element(reference, load(top - 2)), value);
+				LLVMBuildStore(builder(), constant(_i64, 1),
+					LLVMBuildStructGEP2(builder(), _support.aggregate_descriptor, reference, 4, ""));
+				break;
+			}
+			case op::convert_integer_: case op::convert_floating_:
+				store(top - 1, convert_number(load(top - 1), static_cast<basetype_t>(arg)));
+				break;
+			case op::floating_binary_:
+				store(top - 2, floating_binary(static_cast<numeric_operation>(arg), load(top - 2), load(top - 1)));
+				break;
+			case op::wide_integer_binary_:
+				store(top - 2, wide_binary(static_cast<numeric_operation>(arg), load(top - 2), load(top - 1)));
+				break;
+			case op::wide_integer_unary_:
+				store(top - 1, wide_unary(static_cast<numeric_operation>(arg), load(top - 1)));
+				break;
+			case op::floating_negate_:
+			{
+				const auto slot = load(top - 1);
+				const auto type = type_tag(slot);
+				guard(is_floating(type), jit_status::operand_type);
+				store(top - 1, pack_floating(LLVMBuildFNeg(builder(), floating_number(slot), ""), type));
+				break;
+			}
 			case op::ldarg_: store(top, load(arg)); break;
 			case op::ldloc_:
 			{
 				const auto value = load(static_cast<std::uint32_t>(_parameters.size()) + arg);
-				guard(compare(LLVMIntNE, value, constant(_i64, 0)), jit_status::uninitialized_local);
+				guard(compare(LLVMIntNE, type_tag(value), tag(basetype_t::void_)), jit_status::uninitialized_local);
 				store(top, value);
 				break;
 			}
@@ -302,19 +879,46 @@ namespace
 				break;
 			}
 			case op::stloc_: store(static_cast<std::uint32_t>(_parameters.size()) + arg, load(top - 1)); break;
+			case op::ldglobal_:
+			{
+				const auto &slot = _globals[arg];
+				const auto value = LLVMBuildLoad2(builder(), _slot_type, global_address(slot), "");
+				guard(compare(LLVMIntNE, type_tag(value), tag(basetype_t::void_)), jit_status::uninitialized_global);
+				require_tag(value, slot.type, jit_status::value_type);
+				store(top, value);
+				break;
+			}
+			case op::stglobal_:
+			{
+				const auto &slot = _globals[arg];
+				const auto value = load(top - 1);
+				require_tag(value, slot.type, jit_status::value_type);
+				const auto address = global_address(slot);
+				if (!slot.is_mutable)
+				{
+					const auto previous = LLVMBuildLoad2(builder(), _slot_type, address, "");
+					guard(compare(LLVMIntEQ, type_tag(previous), tag(basetype_t::void_)), jit_status::const_global);
+				}
+				assign(address, value);
+				break;
+			}
 			case op::call_:
 			{
 				const auto &target = _calls[arg];
 				const auto base = address(_slots, top - static_cast<std::uint32_t>(target.parameters));
 				const auto depth = LLVMBuildAdd(builder(), LLVMGetParam(_function, 2), constant(_i32, 1), "");
-				LLVMValueRef args[] = {base, base, depth};
-				const auto status = LLVMBuildCall2(builder(), scalar_abi(_context, true), target.function, args, 3, "");
-				const auto success = block("call.succeeded");
-				const auto failed = block("call.failed");
-				LLVMBuildCondBr(builder(), compare(LLVMIntEQ, status, constant(_i32, 0)), success, failed);
-				at(failed);
-				LLVMBuildRet(builder(), status);
-				at(success);
+				LLVMValueRef args[] = {base, base, depth, _remaining_slots, LLVMGetParam(_function, 4), memory_usage(), LLVMGetParam(_function, 6)};
+				const auto status = LLVMBuildCall2(builder(), native_abi(_context), target.function, args, 7, "");
+				guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+				break;
+			}
+			case op::call_std_: case op::callnative_:
+			{
+				const auto text = load(top - 1);
+				require_tag(text, basetype_t::string_, jit_status::operand_type);
+				LLVMValueRef args[] = {LLVMGetParam(_function, 6), payload(text), constant(_i32, *output_newline(_instructions[index]))};
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.print), _support.print, args, 3, "");
+				guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
 				break;
 			}
 			case op::jmp_:
@@ -323,6 +927,8 @@ namespace
 			case op::jz_:
 			{
 				const auto condition = number(load(top - 1), basetype_t::bool_);
+				if (_support.assign)
+					store(top - 1, LLVMConstNull(_slot_type));
 				LLVMBuildCondBr(builder(), compare(LLVMIntNE, condition, constant(_i32, 0)),
 					_blocks[index + 1], _blocks[find_offset(_instructions, arg)]);
 				return;
@@ -332,10 +938,21 @@ namespace
 				{
 					const auto value = load(top - 1);
 					require_tag(value, _result, jit_status::value_type);
-					LLVMBuildStore(builder(), value, LLVMGetParam(_function, 1));
+					assign(LLVMGetParam(_function, 1), value);
 				}
-				LLVMBuildRet(builder(), constant(_i32, static_cast<std::uint32_t>(jit_status::success)));
+				finish(constant(_i32, static_cast<std::uint32_t>(jit_status::success)));
 				return;
+			case op::pop_: break;
+			case op::dup_: store(top, load(top - 1)); break;
+			case op::dup2_: store(top, load(top - 2)); store(top + 1, load(top - 1)); break;
+			case op::swap_:
+			{
+				const auto left = load(top - 2);
+				const auto right = load(top - 1);
+				LLVMBuildStore(builder(), right, address(_slots, top - 2));
+				LLVMBuildStore(builder(), left, address(_slots, top - 1));
+				break;
+			}
 			case op::neg_i32_: case op::not_:
 			{
 				const auto a = number(load(top - 1), basetype_t::int32_);
@@ -348,6 +965,12 @@ namespace
 				store(top - 2, binary(operation, load(top - 2), load(top - 1)));
 				break;
 			}
+			if (_support.assign)
+			{
+				const auto [popped, pushed] = *effect(_instructions[index], _result, _calls, _globals);
+				for (auto i = top - popped + pushed; i < top; ++i)
+					store(i, LLVMConstNull(_slot_type));
+			}
 			LLVMBuildBr(builder(), _blocks[index + 1]);
 		}
 
@@ -355,22 +978,31 @@ namespace
 		std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> _builder;
 		LLVMTypeRef _i32;
 		LLVMTypeRef _i64;
+		LLVMTypeRef _i128;
+		LLVMTypeRef _f32;
+		LLVMTypeRef _f64;
+		LLVMTypeRef _slot_type;
 		std::span<const jit_instruction> _instructions;
 		std::span<const basetype_t> _parameters;
 		std::span<const call_target> _calls;
+		std::span<const global_slot> _globals;
+		const native_support &_support;
 		basetype_t _result;
 		std::uint32_t _operand_base;
 		LLVMValueRef _function;
 		LLVMValueRef _slots;
+		LLVMValueRef _remaining_slots;
+		LLVMBasicBlockRef _cleanup = nullptr;
+		LLVMValueRef _exit_status = nullptr;
 		std::vector<LLVMBasicBlockRef> _blocks;
 	};
 }
 #endif
 
-#ifdef XLANG_ENABLE_AOT
+#if defined(XLANG_ENABLE_JIT) || defined(XLANG_ENABLE_AOT)
 namespace
 {
-	struct scalar_function
+	struct bytecode_function
 	{
 		std::vector<jit_instruction> instructions;
 		std::vector<basetype_t> parameters;
@@ -378,29 +1010,90 @@ namespace
 		std::uint32_t locals = 0;
 	};
 
-	basetype_t scalar_type(const module &source, std::uint32_t index)
+	std::optional<basetype_t> scalar_type(const module &source, std::uint32_t index)
 	{
 		const auto *type = std::get_if<module::type_section::base_type>(&source._type.entries.at(index).info);
 		if (type)
 		{
 			const auto &name = source._string.strings.at(type->name);
-			if (name == "int32") return basetype_t::int32_;
 			if (name == "bool") return basetype_t::bool_;
+			if (name == "float16") return basetype_t::float16_;
+			if (name == "float32") return basetype_t::float32_;
+			if (name == "float64") return basetype_t::float64_;
+			if (name == "string") return basetype_t::string_;
+			for (const auto &format : integer_formats)
+				if (format.name == name)
+					return format.type;
 		}
-		throw std::runtime_error("native compilation supports only int32 and bool in function signatures");
+		return std::nullopt;
 	}
 
-	scalar_function read_scalar_function(const module &source, std::uint32_t index)
+	std::optional<basetype_t> native_array_element(const module &source, std::uint32_t index)
+	{
+		const auto *array = std::get_if<module::type_section::array_type>(&source._type.entries.at(index).info);
+		if (array && array->dimensions == 1)
+			return scalar_type(source, array->type_index);
+		return {};
+	}
+
+	std::optional<std::vector<basetype_t>> native_tuple_fields(const module &source, std::uint32_t index)
+	{
+		const auto &type = source._type.entries.at(index).info;
+		const std::vector<std::uint32_t> *fields = nullptr;
+		if (const auto *tuple = std::get_if<module::type_section::tuple_type>(&type))
+			fields = &tuple->element_types;
+		else if (const auto *structure = std::get_if<module::type_section::struct_type>(&type))
+			fields = &structure->element_types;
+		if (!fields || fields->size() > 1024)
+			return {};
+		std::vector<basetype_t> result;
+		result.reserve(fields->size());
+		for (const auto index : *fields)
+		{
+			const auto field = scalar_type(source, index);
+			if (!field)
+				return {};
+			result.push_back(*field);
+		}
+		return result;
+	}
+
+	std::optional<basetype_t> native_value_type(const module &source, std::uint32_t index)
+	{
+		if (const auto type = scalar_type(source, index))
+			return *type;
+		if (native_array_element(source, index))
+			return native_array_type(index);
+		if (native_tuple_fields(source, index))
+			return native_tuple_type(index);
+		return {};
+	}
+
+	basetype_t signature_type(const module &source, std::uint32_t index)
+	{
+		if (const auto type = native_value_type(source, index))
+			return *type;
+		throw std::runtime_error("unsupported native function signature");
+	}
+
+	std::optional<basetype_t> native_global_type(const module &source, const module::global_section::entry &entry)
+	{
+		if (entry.is_thread || entry.data_index != no_module_index)
+			return std::nullopt;
+		return native_value_type(source, entry.type_index);
+	}
+
+	bytecode_function read_bytecode_function(const module &source, std::uint32_t index)
 	{
 		const auto &entry = source._function.entries.at(index);
 		const auto &signature = std::get<module::type_section::function_type>(source._type.entries.at(entry.type_index).info);
 		if (signature.results.size() > 1 || signature.params.size() > 1024)
 			throw std::runtime_error("unsupported native function signature");
-		scalar_function function;
+		bytecode_function function;
 		for (auto parameter : signature.params)
-			function.parameters.push_back(scalar_type(source, parameter));
+			function.parameters.push_back(signature_type(source, parameter));
 		if (!signature.results.empty())
-			function.result = scalar_type(source, signature.results.front());
+			function.result = signature_type(source, signature.results.front());
 		const auto &code = source._code.entries.at(entry.code_index).code;
 		int position = module::read_u32(code, 0, function.locals);
 		while (position < static_cast<int>(code.size()))
@@ -409,27 +1102,628 @@ namespace
 				throw std::runtime_error("native function exceeds the instruction limit");
 			const auto offset = static_cast<std::uint32_t>(position);
 			const auto instruction = decode_instruction(code, position);
-			function.instructions.push_back({offset, instruction.op, instruction.operand});
+			auto extra = instruction.extra;
+			if (instruction.op == op::newarr_)
+			{
+				const auto element = native_array_element(source, instruction.operand);
+				if (!element)
+					throw std::runtime_error("unsupported native bytecode for array element type");
+				extra = static_cast<std::uint32_t>(*element);
+			}
+			else if (instruction.op == op::newtuple_)
+			{
+				const auto fields = native_tuple_fields(source, instruction.operand);
+				if (!fields)
+					throw std::runtime_error("unsupported native bytecode for tuple field type");
+				extra = static_cast<std::uint32_t>(fields->size());
+			}
+			function.instructions.push_back({offset, instruction.op, instruction.operand, extra, instruction.literal});
 		}
 		return function;
 	}
 
-	void define_main(LLVMContextRef context, LLVMModuleRef module, const call_target &entry)
+	std::vector<std::optional<bytecode_function>> read_call_graph(const module &source, std::uint32_t entry)
+	{
+		std::vector<std::optional<bytecode_function>> functions(source._function.entries.size());
+		std::vector<std::uint32_t> pending{entry};
+		for (std::size_t i = 0; i < pending.size(); ++i)
+		{
+			const auto index = pending[i];
+			if (functions.at(index))
+				continue;
+			functions[index] = read_bytecode_function(source, index);
+			for (const auto &instruction : functions[index]->instructions)
+				if (instruction.opcode == op::call_)
+					pending.push_back(instruction.operand);
+		}
+		return functions;
+	}
+
+	void declare_reference_storage(LLVMContextRef context, LLVMModuleRef module, LLVMTypeRef descriptor,
+		native_support &strings, bool jit)
+	{
+		const auto layout = LLVMGetModuleDataLayout(module);
+		const auto size_type = LLVMIntPtrTypeInContext(context, layout);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		const auto i8 = LLVMInt8TypeInContext(context);
+		const auto i32 = LLVMInt32TypeInContext(context);
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto void_type = LLVMVoidTypeInContext(context);
+		const auto slot = slot_type(context);
+		const auto add_function = [&](const char *name, LLVMTypeRef result, std::initializer_list<LLVMTypeRef> params,
+			bool internal = false) {
+			std::vector<LLVMTypeRef> types(params);
+			const auto function = LLVMAddFunction(module, name, LLVMFunctionType(result, types.data(),
+				static_cast<unsigned>(types.size()), false));
+			if (internal)
+				LLVMSetLinkage(function, LLVMInternalLinkage);
+			return function;
+		};
+		strings.allocate = add_function(jit ? "xlang_jit_malloc" : "malloc", pointer, {size_type});
+		strings.deallocate = add_function(jit ? "xlang_jit_free" : "free", void_type, {pointer});
+		strings.copy = add_function(jit ? "xlang_jit_memcpy" : "memcpy", pointer, {pointer, pointer, size_type});
+		strings.assign = add_function("xlang_native_assign", void_type, {pointer, slot, pointer}, true);
+		strings.clean = add_function("xlang_native_clean", void_type, {pointer, i32, pointer}, true);
+		strings.concat = add_function("xlang_string_concat", i64, {i64, i64, pointer}, true);
+		const auto adjust = add_function("xlang_native_adjust", void_type, {slot, i64, pointer}, true);
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> owner(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		const auto builder = owner.get();
+		const auto block = [&](LLVMValueRef function, const char *name) {
+			return LLVMAppendBasicBlockInContext(context, function, name);
+		};
+		const auto at = [&](LLVMBasicBlockRef body) { LLVMPositionBuilderAtEnd(builder, body); };
+		const auto c64 = [&](std::uint64_t number) { return LLVMConstInt(i64, number, false); };
+		const auto cmp = [&](LLVMIntPredicate op, LLVMValueRef a, LLVMValueRef b) { return LLVMBuildICmp(builder, op, a, b, ""); };
+		const auto load = [&](LLVMTypeRef type, LLVMValueRef address) { return LLVMBuildLoad2(builder, type, address, ""); };
+		const auto field = [&](LLVMValueRef address, unsigned index) { return LLVMBuildStructGEP2(builder, descriptor, address, index, ""); };
+		const auto call = [&](LLVMValueRef target, std::initializer_list<LLVMValueRef> arguments) {
+			std::vector<LLVMValueRef> args(arguments);
+			return LLVMBuildCall2(builder, LLVMGlobalGetValueType(target), target, args.data(),
+				static_cast<unsigned>(args.size()), "");
+		};
+
+		const auto adjust_entry = block(adjust, "entry");
+		const auto reference = block(adjust, "reference");
+		const auto owned = block(adjust, "owned");
+		const auto release = block(adjust, "release");
+		const auto elements = block(adjust, "release.elements");
+		const auto free_memory = block(adjust, "free");
+		const auto done = block(adjust, "done");
+		at(adjust_entry);
+		const auto value = LLVMGetParam(adjust, 0);
+		const auto delta = LLVMGetParam(adjust, 1);
+		const auto used = LLVMGetParam(adjust, 2);
+		const auto value_type = LLVMBuildExtractValue(builder, value, 1, "");
+		const auto is_string = cmp(LLVMIntEQ, value_type, c64(static_cast<std::uint64_t>(basetype_t::string_)));
+		const auto is_aggregate = cmp(LLVMIntUGE, value_type, c64(jit_array_type_base));
+		const auto is_tuple = cmp(LLVMIntUGE, value_type, c64(jit_tuple_type_base));
+		LLVMBuildCondBr(builder, LLVMBuildOr(builder, is_string, is_aggregate, ""), reference, done);
+		at(reference);
+		const auto object = LLVMBuildIntToPtr(builder, LLVMBuildExtractValue(builder, value, 0, ""), pointer, "");
+		const auto references = field(object, 2);
+		const auto count = load(i64, references);
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, count, c64(jit_string_view::borrowed)), done, owned);
+		at(owned);
+		const auto updated = LLVMBuildAdd(builder, count, delta, "");
+		LLVMBuildStore(builder, updated, references);
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, updated, c64(0)), release, done);
+		at(release);
+		auto counter = LLVMBuildSelect(builder, is_tuple, c64(2), LLVMBuildZExt(builder, is_aggregate, i64, ""), "");
+		const auto usage = LLVMBuildInBoundsGEP2(builder, i64, used, &counter, 1, "");
+		const auto size = load(i64, field(object, 0));
+		const auto empty_aggregate = LLVMBuildAnd(builder, is_aggregate, cmp(LLVMIntEQ, size, c64(0)), "");
+		const auto bytes = LLVMBuildSelect(builder, empty_aggregate, c64(1), size, "");
+		LLVMBuildStore(builder, LLVMBuildSub(builder, load(i64, usage), bytes, ""), usage);
+		LLVMBuildCondBr(builder, is_aggregate, elements, free_memory);
+		at(elements);
+		const auto element_type = load(i64, LLVMBuildStructGEP2(builder, strings.aggregate_descriptor, object, 3, ""));
+		const auto clean_elements = block(adjust, "clean.elements");
+		const auto owns_references = LLVMBuildOr(builder, is_tuple,
+			cmp(LLVMIntEQ, element_type, c64(static_cast<std::uint64_t>(basetype_t::string_))), "");
+		LLVMBuildCondBr(builder, owns_references, clean_elements, free_memory);
+		at(clean_elements);
+		call(strings.clean, {load(pointer, field(object, 1)), LLVMBuildTrunc(builder, size, i32, ""), used});
+		LLVMBuildBr(builder, free_memory);
+		at(free_memory);
+		call(strings.deallocate, {object});
+		LLVMBuildBr(builder, done);
+		at(done);
+		LLVMBuildRetVoid(builder);
+
+		at(block(strings.assign, "entry"));
+		const auto destination = LLVMGetParam(strings.assign, 0);
+		const auto input = LLVMGetParam(strings.assign, 1);
+		const auto budget = LLVMGetParam(strings.assign, 2);
+		call(adjust, {input, c64(1), budget});
+		call(adjust, {load(slot, destination), c64(static_cast<std::uint64_t>(-1)), budget});
+		LLVMBuildStore(builder, input, destination);
+		LLVMBuildRetVoid(builder);
+
+		const auto clean_entry = block(strings.clean, "entry");
+		const auto loop = block(strings.clean, "loop");
+		const auto clean_done = block(strings.clean, "done");
+		at(clean_entry);
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, LLVMGetParam(strings.clean, 1), LLVMConstNull(i32)), clean_done, loop);
+		at(loop);
+		const auto index = LLVMBuildPhi(builder, i32, "index");
+		auto offset = index;
+		const auto current = LLVMBuildInBoundsGEP2(builder, slot, LLVMGetParam(strings.clean, 0), &offset, 1, "");
+		call(adjust, {load(slot, current), c64(static_cast<std::uint64_t>(-1)), LLVMGetParam(strings.clean, 2)});
+		const auto next = LLVMBuildAdd(builder, index, LLVMConstInt(i32, 1, false), "");
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, next, LLVMGetParam(strings.clean, 1)), clean_done, loop);
+		LLVMValueRef offsets[] = {LLVMConstInt(i32, 0, false), next};
+		LLVMBasicBlockRef predecessors[] = {clean_entry, loop};
+		LLVMAddIncoming(index, offsets, predecessors, 2);
+		at(clean_done);
+		LLVMBuildRetVoid(builder);
+
+		const auto concat_entry = block(strings.concat, "entry");
+		const auto empty = block(strings.concat, "empty");
+		const auto check = block(strings.concat, "check.size");
+		const auto allocate = block(strings.concat, "allocate");
+		const auto initialize = block(strings.concat, "initialize");
+		const auto failed = block(strings.concat, "failed");
+		at(concat_entry);
+		const auto lhs = LLVMGetParam(strings.concat, 0);
+		const auto rhs = LLVMGetParam(strings.concat, 1);
+		const auto string_usage = LLVMGetParam(strings.concat, 2);
+		const auto left = LLVMBuildIntToPtr(builder, lhs, pointer, "");
+		const auto right = LLVMBuildIntToPtr(builder, rhs, pointer, "");
+		const auto left_size = load(i64, field(left, 0));
+		const auto right_size = load(i64, field(right, 0));
+		const auto left_empty = cmp(LLVMIntEQ, left_size, c64(0));
+		LLVMBuildCondBr(builder, LLVMBuildOr(builder, left_empty, cmp(LLVMIntEQ, right_size, c64(0)), ""), empty, check);
+		at(empty);
+		LLVMBuildRet(builder, LLVMBuildSelect(builder, left_empty, rhs, lhs, ""));
+		at(check);
+		const auto length = LLVMBuildAdd(builder, left_size, right_size, "");
+		const auto live = LLVMBuildAdd(builder, load(i64, string_usage), length, "");
+		LLVMBuildCondBr(builder, cmp(LLVMIntULE, live, c64(x::module::max_file_size)), allocate, failed);
+		at(allocate);
+		const auto header = c64(LLVMABISizeOfType(layout, descriptor));
+		const auto allocation = call(strings.allocate, {LLVMBuildIntCast2(builder,
+			LLVMBuildAdd(builder, header, length, ""), size_type, false, "")});
+		LLVMBuildCondBr(builder, cmp(LLVMIntNE, allocation, LLVMConstNull(pointer)), initialize, failed);
+		at(initialize);
+		auto header_offset = header;
+		const auto data = LLVMBuildInBoundsGEP2(builder, i8, allocation, &header_offset, 1, "");
+		auto right_offset = left_size;
+		const auto right_data = LLVMBuildInBoundsGEP2(builder, i8, data, &right_offset, 1, "");
+		call(strings.copy, {data, load(pointer, field(left, 1)), LLVMBuildIntCast2(builder, left_size, size_type, false, "")});
+		call(strings.copy, {right_data, load(pointer, field(right, 1)), LLVMBuildIntCast2(builder, right_size, size_type, false, "")});
+		LLVMBuildStore(builder, length, field(allocation, 0));
+		LLVMBuildStore(builder, data, field(allocation, 1));
+		// The caller stores the result in a slot and takes the first reference.
+		LLVMBuildStore(builder, c64(0), field(allocation, 2));
+		LLVMBuildStore(builder, LLVMConstNull(pointer), field(allocation, 3));
+		LLVMBuildStore(builder, live, string_usage);
+		LLVMBuildRet(builder, LLVMBuildPtrToInt(builder, allocation, i64, ""));
+		at(failed);
+		LLVMBuildRet(builder, c64(0));
+	}
+
+	void declare_aggregate_storage(LLVMContextRef context, LLVMModuleRef module, LLVMTypeRef text_descriptor, native_support &support)
+	{
+		const auto layout = LLVMGetModuleDataLayout(module);
+		const auto i8 = LLVMInt8TypeInContext(context);
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		const auto size_type = LLVMIntPtrTypeInContext(context, layout);
+		const auto slot = slot_type(context);
+		const auto descriptor = support.aggregate_descriptor;
+		const auto empty_string = LLVMAddGlobal(module, text_descriptor, "xlang_native_empty_string");
+		LLVMValueRef fields[] = {LLVMConstNull(i64), LLVMConstNull(pointer), LLVMConstInt(i64, jit_string_view::borrowed, false),
+			LLVMConstNull(pointer)};
+		LLVMSetInitializer(empty_string, LLVMConstNamedStruct(text_descriptor, fields, 4));
+		LLVMSetLinkage(empty_string, LLVMPrivateLinkage);
+		LLVMSetGlobalConstant(empty_string, true);
+		LLVMTypeRef params[] = {i64, i64, pointer, i64};
+		const auto make = LLVMAddFunction(module, "xlang_native_aggregate_new", LLVMFunctionType(i64, params, 4, false));
+		LLVMSetLinkage(make, LLVMInternalLinkage);
+		support.make_aggregate = make;
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> owner(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		const auto builder = owner.get();
+		const auto block = [&](const char *name) { return LLVMAppendBasicBlockInContext(context, make, name); };
+		const auto at = [&](LLVMBasicBlockRef position) { LLVMPositionBuilderAtEnd(builder, position); };
+		const auto c64 = [&](std::uint64_t value) { return LLVMConstInt(i64, value, false); };
+		const auto cmp = [&](LLVMIntPredicate op, LLVMValueRef a, LLVMValueRef b) { return LLVMBuildICmp(builder, op, a, b, ""); };
+		const auto entry = block("entry");
+		const auto allocate = block("allocate");
+		const auto initialize = block("initialize");
+		const auto loop = block("initialize.elements");
+		const auto done = block("done");
+		const auto failed = block("failed");
+		at(entry);
+		const auto count = LLVMGetParam(make, 0);
+		const auto type = LLVMGetParam(make, 1);
+		auto counter_index = LLVMGetParam(make, 3);
+		const auto usage = LLVMBuildInBoundsGEP2(builder, i64, LLVMGetParam(make, 2), &counter_index, 1, "");
+		const auto empty = cmp(LLVMIntEQ, count, c64(0));
+		const auto cost = LLVMBuildSelect(builder, empty, c64(1), count, "");
+		const auto live = LLVMBuildAdd(builder, LLVMBuildLoad2(builder, i64, usage, ""), cost, "");
+		LLVMBuildCondBr(builder, cmp(LLVMIntULE, live, c64(native_aggregate_slot_limit)), allocate, failed);
+		at(allocate);
+		auto header = c64(LLVMABISizeOfType(layout, descriptor));
+		const auto content_size = LLVMBuildMul(builder, count, c64(LLVMABISizeOfType(layout, slot)), "");
+		auto size = LLVMBuildIntCast2(builder, LLVMBuildAdd(builder, header, content_size, ""), size_type, false, "");
+		const auto memory = LLVMBuildCall2(builder, LLVMGlobalGetValueType(support.allocate), support.allocate, &size, 1, "");
+		LLVMBuildCondBr(builder, cmp(LLVMIntNE, memory, LLVMConstNull(pointer)), initialize, failed);
+		at(initialize);
+		const auto data = LLVMBuildInBoundsGEP2(builder, i8, memory, &header, 1, "");
+		const auto field = [&](unsigned index) { return LLVMBuildStructGEP2(builder, descriptor, memory, index, ""); };
+		LLVMBuildStore(builder, count, field(0));
+		LLVMBuildStore(builder, data, field(1));
+		LLVMBuildStore(builder, c64(0), field(2));
+		LLVMBuildStore(builder, type, field(3));
+		LLVMBuildStore(builder, c64(0), field(4));
+		LLVMBuildStore(builder, LLVMConstNull(pointer), field(5));
+		LLVMBuildStore(builder, live, usage);
+		const auto is_string = cmp(LLVMIntEQ, type, c64(static_cast<std::uint64_t>(basetype_t::string_)));
+		const auto bits = LLVMBuildSelect(builder, is_string, LLVMConstPtrToInt(empty_string, i64), c64(0), "");
+		const auto initial = LLVMBuildInsertValue(builder, LLVMBuildInsertValue(builder, LLVMConstNull(slot), bits, 0, ""), type, 1, "");
+		LLVMBuildCondBr(builder, empty, done, loop);
+		at(loop);
+		auto index = LLVMBuildPhi(builder, i64, "index");
+		LLVMBuildStore(builder, initial, LLVMBuildInBoundsGEP2(builder, slot, data, &index, 1, ""));
+		const auto next = LLVMBuildAdd(builder, index, c64(1), "");
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, next, count), done, loop);
+		LLVMValueRef offsets[] = {c64(0), next};
+		LLVMBasicBlockRef previous[] = {initialize, loop};
+		LLVMAddIncoming(index, offsets, previous, 2);
+		at(done);
+		LLVMBuildRet(builder, LLVMBuildPtrToInt(builder, memory, i64, ""));
+		at(failed);
+		LLVMBuildRet(builder, c64(0));
+	}
+
+	void declare_tuple_comparison(LLVMContextRef context, LLVMModuleRef module, native_support &support)
+	{
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto f64 = LLVMDoubleTypeInContext(context);
+		const auto boolean = LLVMInt1TypeInContext(context);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		const auto slot = slot_type(context);
+		const auto equals = LLVMAddFunction(module, "xlang_native_tuple_equal", support.comparison_type);
+		LLVMSetLinkage(equals, LLVMInternalLinkage);
+		support.tuple_equals = equals;
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> owner(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		const auto builder = owner.get();
+		const auto block = [&](const char *name) { return LLVMAppendBasicBlockInContext(context, equals, name); };
+		const auto at = [&](LLVMBasicBlockRef position) { LLVMPositionBuilderAtEnd(builder, position); };
+		const auto c64 = [&](std::uint64_t value) { return LLVMConstInt(i64, value, false); };
+		const auto cmp = [&](LLVMIntPredicate op, LLVMValueRef a, LLVMValueRef b) { return LLVMBuildICmp(builder, op, a, b, ""); };
+		const auto entry = block("entry");
+		const auto layout = block("layout");
+		const auto loop = block("compare.fields");
+		const auto field = block("field");
+		const auto compare_value = block("compare.value");
+		const auto text = block("string.field");
+		const auto scalar = block("scalar.field");
+		const auto advance = block("next.field");
+		const auto equal = block("equal");
+		const auto different = block("different");
+		at(entry);
+		const auto left_bits = LLVMGetParam(equals, 0);
+		const auto right_bits = LLVMGetParam(equals, 1);
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, left_bits, right_bits), equal, layout);
+		at(layout);
+		const auto left = LLVMBuildIntToPtr(builder, left_bits, pointer, "");
+		const auto right = LLVMBuildIntToPtr(builder, right_bits, pointer, "");
+		const auto descriptor = [&](LLVMValueRef value, unsigned index, LLVMTypeRef type) {
+			return LLVMBuildLoad2(builder, type, LLVMBuildStructGEP2(builder, support.aggregate_descriptor, value, index, ""), "");
+		};
+		const auto count = descriptor(left, 0, i64);
+		const auto left_data = descriptor(left, 1, pointer);
+		const auto right_data = descriptor(right, 1, pointer);
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, count, descriptor(right, 0, i64)), loop, different);
+		at(loop);
+		auto index = LLVMBuildPhi(builder, i64, "index");
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, index, count), equal, field);
+		at(field);
+		const auto read = [&](LLVMValueRef data) {
+			return LLVMBuildLoad2(builder, slot, LLVMBuildInBoundsGEP2(builder, slot, data, &index, 1, ""), "");
+		};
+		const auto lhs = read(left_data);
+		const auto rhs = read(right_data);
+		const auto type = LLVMBuildExtractValue(builder, lhs, 1, "");
+		const auto matching = cmp(LLVMIntEQ, type, LLVMBuildExtractValue(builder, rhs, 1, ""));
+		LLVMBuildCondBr(builder, matching, compare_value, different);
+		at(compare_value);
+		const auto a = LLVMBuildExtractValue(builder, lhs, 0, "");
+		const auto b = LLVMBuildExtractValue(builder, rhs, 0, "");
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, type, c64(static_cast<std::uint64_t>(basetype_t::string_))), text, scalar);
+		at(text);
+		LLVMValueRef args[] = {a, b};
+		const auto same = LLVMBuildCall2(builder, support.comparison_type, support.equals, args, 2, "");
+		LLVMBuildCondBr(builder, same, advance, different);
+		at(scalar);
+		const auto floating = LLVMBuildAnd(builder, cmp(LLVMIntUGE, type, c64(static_cast<std::uint64_t>(basetype_t::float16_))),
+			cmp(LLVMIntULE, type, c64(static_cast<std::uint64_t>(basetype_t::float64_))), "");
+		const auto numbers = LLVMBuildFCmp(builder, LLVMRealOEQ, LLVMBuildBitCast(builder, a, f64, ""), LLVMBuildBitCast(builder, b, f64, ""), "");
+		LLVMBuildCondBr(builder, LLVMBuildSelect(builder, floating, numbers, cmp(LLVMIntEQ, a, b), ""), advance, different);
+		at(advance);
+		const auto next = LLVMBuildAdd(builder, index, c64(1), "");
+		LLVMBuildBr(builder, loop);
+		LLVMValueRef indices[] = {c64(0), next};
+		LLVMBasicBlockRef previous[] = {layout, advance};
+		LLVMAddIncoming(index, indices, previous, 2);
+		at(equal);
+		LLVMBuildRet(builder, LLVMConstInt(boolean, 1, false));
+		at(different);
+		LLVMBuildRet(builder, LLVMConstNull(boolean));
+	}
+
+	jit_status append_native_output(std::string *output, std::uint64_t bits, std::uint32_t newline) noexcept
+	{
+		const auto *text = reinterpret_cast<const jit_string_view *>(static_cast<std::uintptr_t>(bits));
+		if (text->size + newline > x::module::max_file_size - output->size())
+			return jit_status::output_limit;
+		try
+		{
+			if (text->size != 0)
+				output->append(text->data, static_cast<std::size_t>(text->size));
+			if (newline)
+				output->push_back('\n');
+		}
+		catch (const std::bad_alloc &)
+		{
+			return jit_status::output_limit;
+		}
+		return jit_status::success;
+	}
+
+	LLVMValueRef declare_output(LLVMContextRef context, LLVMModuleRef module, LLVMTypeRef descriptor, bool jit)
+	{
+		const auto i8 = LLVMInt8TypeInContext(context);
+		const auto i32 = LLVMInt32TypeInContext(context);
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		LLVMTypeRef arguments[] = {pointer, i64, i32};
+		const auto type = LLVMFunctionType(i32, arguments, 3, false);
+		const auto output = LLVMAddFunction(module, jit ? "xlang_jit_output" : "xlang_native_output", type);
+		if (jit)
+			return output;
+
+		LLVMSetLinkage(output, LLVMInternalLinkage);
+		auto character_type = i32;
+		const auto putchar_type = LLVMFunctionType(i32, &character_type, 1, false);
+		const auto putchar = LLVMAddFunction(module, "putchar", putchar_type);
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> owner(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		const auto builder = owner.get();
+		const auto block = [&](const char *name) { return LLVMAppendBasicBlockInContext(context, output, name); };
+		const auto at = [&](LLVMBasicBlockRef position) { LLVMPositionBuilderAtEnd(builder, position); };
+		const auto entry = block("entry");
+		const auto loop = block("loop");
+		const auto byte = block("print.byte");
+		const auto finished = block("finished.text");
+		const auto new_line = block("print.newline");
+		const auto done = block("success");
+		const auto error = block("write.error");
+		const auto emit_char = [&](LLVMValueRef value, LLVMBasicBlockRef success) {
+			const auto result = LLVMBuildCall2(builder, putchar_type, putchar, &value, 1, "");
+			LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntSGE, result, LLVMConstNull(i32), ""), success, error);
+		};
+		at(entry);
+		const auto view = LLVMBuildIntToPtr(builder, LLVMGetParam(output, 1), pointer, "");
+		const auto size = LLVMBuildLoad2(builder, i64, LLVMBuildStructGEP2(builder, descriptor, view, 0, ""), "");
+		const auto data = LLVMBuildLoad2(builder, pointer, LLVMBuildStructGEP2(builder, descriptor, view, 1, ""), "");
+		LLVMBuildBr(builder, loop);
+		at(loop);
+		auto offset = LLVMBuildPhi(builder, i64, "index");
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntULT, offset, size, ""), byte, finished);
+		at(byte);
+		const auto address = LLVMBuildInBoundsGEP2(builder, i8, data, &offset, 1, "");
+		const auto next = LLVMBuildAdd(builder, offset, LLVMConstInt(i64, 1, false), "");
+		emit_char(LLVMBuildZExt(builder, LLVMBuildLoad2(builder, i8, address, ""), i32, ""), loop);
+		LLVMValueRef indices[] = {LLVMConstNull(i64), next};
+		LLVMBasicBlockRef previous[] = {entry, byte};
+		LLVMAddIncoming(offset, indices, previous, 2);
+		at(finished);
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntNE, LLVMGetParam(output, 2), LLVMConstNull(i32), ""), new_line, done);
+		at(new_line);
+		emit_char(LLVMConstInt(i32, '\n', false), done);
+		at(done);
+		LLVMBuildRet(builder, LLVMConstNull(i32));
+		at(error);
+		LLVMBuildRet(builder, LLVMConstInt(i32, static_cast<std::uint32_t>(jit_status::output_error), false));
+		return output;
+	}
+
+	native_support declare_native_support(LLVMContextRef context, LLVMModuleRef module, const x::module &source,
+		const std::vector<std::optional<bytecode_function>> &functions, bool jit)
+	{
+		const auto i8 = LLVMInt8TypeInContext(context);
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto boolean = LLVMInt1TypeInContext(context);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		LLVMTypeRef fields[] = {i64, pointer, i64, pointer};
+		const auto descriptor = LLVMStructTypeInContext(context, fields, 4, false);
+		LLVMTypeRef parameters[] = {i64, i64};
+		const auto type = LLVMFunctionType(boolean, parameters, 2, false);
+		const auto equals = LLVMAddFunction(module, "xlang_native_string_equal", type);
+		LLVMSetLinkage(equals, LLVMInternalLinkage);
+		native_support strings{type, equals, std::vector<LLVMValueRef>(source._string.strings.size())};
+		LLVMTypeRef aggregate_fields[] = {i64, pointer, i64, i64, i64, pointer};
+		strings.aggregate_descriptor = LLVMStructTypeInContext(context, aggregate_fields, 6, false);
+		bool uses_concat = false;
+		bool uses_output = false;
+		bool uses_arrays = false;
+		bool writes_arrays = false;
+		bool uses_tuples = false;
+		bool constructs_tuples = false;
+		for (const auto &function : functions)
+			if (function)
+			{
+				uses_tuples |= is_native_tuple(function->result) || std::ranges::any_of(function->parameters, is_native_tuple);
+				for (const auto &instruction : function->instructions)
+					if (instruction.opcode == op::concat_str_)
+						uses_concat = true;
+					else if (instruction.opcode == op::newarr_)
+						uses_arrays = true;
+					else if (instruction.opcode == op::stelem_)
+						writes_arrays = true;
+					else if (instruction.opcode == op::newtuple_)
+					{
+						constructs_tuples = true;
+						uses_tuples = true;
+						if (strings.tuple_fields.empty())
+							strings.tuple_fields.resize(source._type.entries.size());
+						strings.tuple_fields[instruction.operand] = *native_tuple_fields(source, instruction.operand);
+					}
+					else if ((instruction.opcode == op::ldglobal_ || instruction.opcode == op::stglobal_) &&
+						instruction.operand < source._global.entries.size())
+					{
+						const auto type = native_global_type(source, source._global.entries[instruction.operand]);
+						uses_tuples |= type && is_native_tuple(*type);
+					}
+					else if (output_newline(instruction))
+						uses_output = true;
+					else if (instruction.opcode == op::ldc_str_ && !strings.literals.at(instruction.operand))
+					{
+						const auto index = instruction.operand;
+						const auto &text = source._string.strings[index];
+						const auto bytes = LLVMConstStringInContext2(context, text.data(), text.size(), true);
+						const auto data = LLVMAddGlobal(module, LLVMTypeOf(bytes), ("xlang_string_bytes_" + std::to_string(index)).c_str());
+						LLVMSetInitializer(data, bytes);
+						LLVMSetLinkage(data, LLVMPrivateLinkage);
+						LLVMSetGlobalConstant(data, true);
+						const auto view = LLVMAddGlobal(module, descriptor, ("xlang_string_" + std::to_string(index)).c_str());
+						LLVMValueRef values[] = {LLVMConstInt(i64, text.size(), false), data,
+							LLVMConstInt(i64, jit_string_view::borrowed, false), LLVMConstNull(pointer)};
+						LLVMSetInitializer(view, LLVMConstNamedStruct(descriptor, values, 4));
+						LLVMSetLinkage(view, LLVMPrivateLinkage);
+						LLVMSetGlobalConstant(view, true);
+						strings.literals[index] = view;
+					}
+			}
+
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> context_builder(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		const auto builder = context_builder.get();
+		const auto entry = LLVMAppendBasicBlockInContext(context, equals, "entry");
+		const auto sizes = LLVMAppendBasicBlockInContext(context, equals, "sizes");
+		const auto loop = LLVMAppendBasicBlockInContext(context, equals, "compare.bytes");
+		const auto bytes = LLVMAppendBasicBlockInContext(context, equals, "load.bytes");
+		const auto equal = LLVMAppendBasicBlockInContext(context, equals, "equal");
+		const auto different = LLVMAppendBasicBlockInContext(context, equals, "different");
+		LLVMPositionBuilderAtEnd(builder, entry);
+		const auto a = LLVMGetParam(equals, 0);
+		const auto b = LLVMGetParam(equals, 1);
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, a, b, ""), equal, sizes);
+		LLVMPositionBuilderAtEnd(builder, sizes);
+		const auto left = LLVMBuildIntToPtr(builder, a, pointer, "");
+		const auto right = LLVMBuildIntToPtr(builder, b, pointer, "");
+		const auto field = [&](LLVMValueRef address, LLVMTypeRef field_type, unsigned index) {
+			return LLVMBuildLoad2(builder, field_type, LLVMBuildStructGEP2(builder, descriptor, address, index, ""), "");
+		};
+		const auto size = field(left, i64, 0);
+		const auto left_data = field(left, pointer, 1);
+		const auto right_data = field(right, pointer, 1);
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, size, field(right, i64, 0), ""), loop, different);
+		LLVMPositionBuilderAtEnd(builder, loop);
+		auto index = LLVMBuildPhi(builder, i64, "");
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, index, size, ""), equal, bytes);
+		LLVMPositionBuilderAtEnd(builder, bytes);
+		const auto lhs = LLVMBuildLoad2(builder, i8, LLVMBuildInBoundsGEP2(builder, i8, left_data, &index, 1, ""), "");
+		const auto rhs = LLVMBuildLoad2(builder, i8, LLVMBuildInBoundsGEP2(builder, i8, right_data, &index, 1, ""), "");
+		const auto next = LLVMBuildAdd(builder, index, LLVMConstInt(i64, 1, false), "");
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, lhs, rhs, ""), loop, different);
+		LLVMValueRef offsets[] = {LLVMConstInt(i64, 0, false), next};
+		LLVMBasicBlockRef predecessors[] = {sizes, bytes};
+		LLVMAddIncoming(index, offsets, predecessors, 2);
+		LLVMPositionBuilderAtEnd(builder, equal);
+		LLVMBuildRet(builder, LLVMConstInt(boolean, 1, false));
+		LLVMPositionBuilderAtEnd(builder, different);
+		LLVMBuildRet(builder, LLVMConstInt(boolean, 0, false));
+		if (uses_concat || uses_arrays || writes_arrays || constructs_tuples)
+			declare_reference_storage(context, module, descriptor, strings, jit);
+		if (uses_arrays || constructs_tuples)
+			declare_aggregate_storage(context, module, descriptor, strings);
+		if (uses_tuples)
+			declare_tuple_comparison(context, module, strings);
+		if (uses_output)
+			strings.print = declare_output(context, module, descriptor, jit);
+		return strings;
+	}
+
+	std::vector<call_target> declare_call_graph(LLVMContextRef context, LLVMModuleRef module,
+		const std::vector<std::optional<bytecode_function>> &functions, std::uint32_t exported = no_module_index)
+	{
+		std::vector<call_target> calls(functions.size());
+		for (std::size_t i = 0; i < functions.size(); ++i)
+			if (functions[i])
+			{
+				const auto name = exported != no_module_index && i != exported
+					? "xlang_nested_" + std::to_string(exported) + "_" + std::to_string(i)
+					: "xlang_function_" + std::to_string(i);
+				const auto function = LLVMAddFunction(module, name.c_str(), native_abi(context));
+				if (i != exported)
+					LLVMSetLinkage(function, LLVMInternalLinkage);
+				calls[i] = {function, static_cast<int>(functions[i]->parameters.size()), functions[i]->result};
+			}
+		return calls;
+	}
+
+	std::optional<std::size_t> emit_call_graph(LLVMContextRef context, const std::vector<std::optional<bytecode_function>> &functions,
+		std::span<const call_target> calls, const native_support &strings, std::span<const global_slot> globals)
+	{
+		for (std::size_t i = 0; i < functions.size(); ++i)
+			if (functions[i])
+			{
+				const auto &function = *functions[i];
+				const auto layout = analyze(function.instructions, function.locals, function.parameters.size(), function.result,
+					calls, globals);
+				if (!layout)
+					return i;
+				ir_function body(context, calls[i].function, function.instructions, *layout,
+					function.locals, function.parameters, function.result, calls, strings, globals);
+			}
+		return {};
+	}
+}
+#endif
+
+#ifdef XLANG_ENABLE_AOT
+namespace
+{
+	void define_main(LLVMContextRef context, LLVMModuleRef module, const call_target &entry,
+		std::span<const global_slot> globals, const native_support &strings)
 	{
 		const auto i32 = LLVMInt32TypeInContext(context);
 		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		const auto slot = slot_type(context);
 		const auto main = LLVMAddFunction(module, "main", LLVMFunctionType(i32, nullptr, 0, false));
 		const auto block = LLVMAppendBasicBlockInContext(context, main, "entry");
 		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> builder(
 			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
 		LLVMPositionBuilderAtEnd(builder.get(), block);
-		const auto result = LLVMBuildAlloca(builder.get(), i64, "result");
-		LLVMBuildStore(builder.get(), LLVMConstInt(i64, 0, false), result);
-		LLVMValueRef arguments[] = {LLVMConstNull(LLVMPointerTypeInContext(context, 0)), result, LLVMConstInt(i32, 0, false)};
-		const auto status = LLVMBuildCall2(builder.get(), scalar_abi(context, true), entry.function, arguments, 3, "");
+		const auto result = LLVMBuildAlloca(builder.get(), slot, "result");
+		LLVMBuildStore(builder.get(), LLVMConstNull(slot), result);
+		LLVMValueRef used = LLVMConstNull(pointer);
+		if (strings.assign)
+		{
+			const auto memory_usage = LLVMArrayType2(i64, 3);
+			used = LLVMBuildAlloca(builder.get(), memory_usage, "memory.usage");
+			LLVMBuildStore(builder.get(), LLVMConstNull(memory_usage), used);
+		}
+		LLVMValueRef arguments[] = {LLVMConstNull(pointer), result, LLVMConstInt(i32, 0, false),
+			LLVMConstInt(i32, native_slot_limit, false), LLVMConstNull(pointer), used, LLVMConstNull(pointer)};
+		const auto status = LLVMBuildCall2(builder.get(), native_abi(context), entry.function, arguments, 7, "");
+		if (strings.assign)
+			for (const auto &global : globals)
+				if (global.type == basetype_t::string_ || is_native_array(global.type) || is_native_tuple(global.type))
+				{
+					LLVMValueRef clear[] = {global.address, LLVMConstNull(slot), used};
+					LLVMBuildCall2(builder.get(), LLVMGlobalGetValueType(strings.assign), strings.assign, clear, 3, "");
+				}
 		const auto succeeded = LLVMBuildICmp(builder.get(), LLVMIntEQ, status, LLVMConstInt(i32, 0, false), "");
-		const auto encoded = LLVMBuildLoad2(builder.get(), i64, result, "");
-		const auto exit_code = LLVMBuildTrunc(builder.get(), encoded, i32, "");
+		const auto encoded = LLVMBuildLoad2(builder.get(), slot, result, "");
+		const auto exit_code = LLVMBuildTrunc(builder.get(), LLVMBuildExtractValue(builder.get(), encoded, 0, ""), i32, "");
 		LLVMBuildRet(builder.get(), LLVMBuildSelect(builder.get(), succeeded, exit_code, LLVMConstInt(i32, 1, false), ""));
 	}
 }
@@ -441,21 +1735,10 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 		throw std::runtime_error("native compilation requires an application without binary module imports");
 
 	const auto names = module_function_names(source);
-	const auto count = source._function.entries.size();
-	std::vector<std::optional<scalar_function>> functions(count);
-	std::vector<std::uint32_t> pending{*entry};
-	for (std::size_t i = 0; i < pending.size(); ++i)
-	{
-		const auto index = pending[i];
-		if (functions.at(index))
-			continue;
-		functions[index] = read_scalar_function(source, index);
-		for (const auto &instruction : functions[index]->instructions)
-			if (instruction.opcode == op::call_)
-				pending.push_back(instruction.operand);
-	}
+	const auto functions = read_call_graph(source, *entry);
 	const auto &entry_signature = *functions[*entry];
-	if (!entry_signature.parameters.empty() || entry_signature.result == basetype_t::bool_)
+	if (!entry_signature.parameters.empty() ||
+		(entry_signature.result != basetype_t::int32_ && entry_signature.result != basetype_t::void_))
 		throw std::runtime_error("native entry must take no arguments and return int32 or void");
 
 	static const bool initialized = !LLVMInitializeNativeTarget() && !LLVMInitializeNativeAsmPrinter();
@@ -490,26 +1773,26 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 		LLVMCreateTargetDataLayout(machine.get()), LLVMDisposeTargetData);
 	LLVMSetModuleDataLayout(module.get(), data_layout.get());
 
-	std::vector<call_target> calls(count);
-	for (std::size_t i = 0; i < count; ++i)
-		if (functions[i])
+	const auto slot = slot_type(context.get());
+	std::vector<global_slot> globals(source._global.entries.size());
+	for (std::size_t i = 0; i < globals.size(); ++i)
+	{
+		const auto &entry = source._global.entries[i];
+		if (const auto type = native_global_type(source, entry))
 		{
-			const auto name = "xlang_function_" + std::to_string(i);
-			const auto function = LLVMAddFunction(module.get(), name.c_str(), scalar_abi(context.get(), true));
-			LLVMSetLinkage(function, LLVMInternalLinkage);
-			calls[i] = {function, static_cast<int>(functions[i]->parameters.size()), functions[i]->result};
+			const auto name = "xlang_global_" + std::to_string(i);
+			const auto storage = LLVMAddGlobal(module.get(), slot, name.c_str());
+			LLVMSetLinkage(storage, LLVMInternalLinkage);
+			LLVMSetInitializer(storage, LLVMConstNull(slot));
+			globals[i] = {storage, *type, entry.is_mutable};
 		}
-	for (std::size_t i = 0; i < count; ++i)
-		if (functions[i])
-		{
-			const auto &function = *functions[i];
-			const auto layout = analyze(function.instructions, function.locals, function.parameters.size(), function.result, calls);
-			if (!layout)
-				throw std::runtime_error("unsupported native bytecode in function '" + std::string(names[i]) + "'");
-			ir_function body(context.get(), module.get(), "", function.instructions, *layout,
-				function.locals, function.parameters, function.result, calls[i].function, calls);
-		}
-	define_main(context.get(), module.get(), calls[*entry]);
+	}
+
+	const auto calls = declare_call_graph(context.get(), module.get(), functions);
+	const auto strings = declare_native_support(context.get(), module.get(), source, functions, false);
+	if (const auto unsupported = emit_call_graph(context.get(), functions, calls, strings, globals))
+		throw std::runtime_error("unsupported native bytecode in function '" + std::string(names[*unsupported]) + "'");
+	define_main(context.get(), module.get(), calls[*entry], globals, strings);
 
 	error = nullptr;
 	const auto invalid = LLVMVerifyModule(module.get(), LLVMReturnStatusAction, &error);
@@ -517,7 +1800,7 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 	if (invalid)
 		throw std::runtime_error(std::string("invalid LLVM AOT IR: ") + diagnostic.get());
 	const auto options = LLVMCreatePassBuilderOptions();
-	const auto failed = LLVMRunPasses(module.get(), "function(sroa,instcombine,simplifycfg)", machine.get(), options);
+	const auto failed = LLVMRunPasses(module.get(), optimization_pipeline, machine.get(), options);
 	LLVMDisposePassBuilderOptions(options);
 	if (failed)
 	{
@@ -546,6 +1829,8 @@ struct x::jit_compiler::state
 {
 	LLVMContextRef context = LLVMContextCreate();
 	LLVMExecutionEngineRef engine = nullptr;
+	bool memory_symbols_mapped = false;
+	bool output_symbols_mapped = false;
 
 	~state()
 	{
@@ -575,12 +1860,17 @@ x::jit_compiler::jit_compiler() : _state(std::make_unique<state>())
 	}
 }
 
-x::jit_function x::jit_compiler::compile(std::uint32_t id, std::span<const jit_instruction> instructions,
-	std::uint32_t locals, std::span<const basetype_t> parameters, basetype_t result)
+x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 {
-	const auto layout = analyze(instructions, locals, parameters.size(), result);
-	if (!layout)
-		return nullptr;
+	std::vector<std::optional<bytecode_function>> functions;
+	try
+	{
+		functions = read_call_graph(source, id);
+	}
+	catch (const std::runtime_error &)
+	{
+		return {};
+	}
 	const auto name = "xlang_function_" + std::to_string(id);
 	std::unique_ptr<LLVMOpaqueModule, decltype(&LLVMDisposeModule)> module(
 		LLVMModuleCreateWithNameInContext(name.c_str(), _state->context), LLVMDisposeModule);
@@ -589,7 +1879,30 @@ x::jit_function x::jit_compiler::compile(std::uint32_t id, std::span<const jit_i
 	auto data_layout = LLVMGetExecutionEngineTargetData(_state->engine);
 	std::unique_ptr<char, decltype(&LLVMDisposeMessage)> data(LLVMCopyStringRepOfTargetData(data_layout), LLVMDisposeMessage);
 	LLVMSetDataLayout(module.get(), data.get());
-	ir_function body(_state->context, module.get(), name.c_str(), instructions, *layout, locals, parameters, result);
+	const auto calls = declare_call_graph(_state->context, module.get(), functions, id);
+	std::vector<global_slot> globals(source._global.entries.size());
+	jit_entry compiled;
+	for (const auto &function : functions)
+		if (function)
+			for (const auto &instruction : function->instructions)
+				if (instruction.opcode == op::ldglobal_ || instruction.opcode == op::stglobal_)
+				{
+					const auto index = instruction.operand;
+					if (index >= globals.size())
+						return {};
+					auto &slot = globals[index];
+					if (slot.argument != no_module_index)
+						continue;
+					const auto &entry = source._global.entries[index];
+					const auto type = native_global_type(source, entry);
+					if (!type)
+						return {};
+					slot = {nullptr, *type, entry.is_mutable, static_cast<std::uint32_t>(compiled.globals.size())};
+					compiled.globals.push_back(index);
+				}
+	const auto strings = declare_native_support(_state->context, module.get(), source, functions, true);
+	if (emit_call_graph(_state->context, functions, calls, strings, globals))
+		return {};
 
 	char *error = nullptr;
 	const auto invalid = LLVMVerifyModule(module.get(), LLVMReturnStatusAction, &error);
@@ -597,7 +1910,7 @@ x::jit_function x::jit_compiler::compile(std::uint32_t id, std::span<const jit_i
 	if (invalid)
 		throw std::runtime_error(std::string("invalid LLVM JIT IR: ") + detail.get());
 	const auto options = LLVMCreatePassBuilderOptions();
-	const auto failed = LLVMRunPasses(module.get(), "function(sroa,instcombine,simplifycfg)", nullptr, options);
+	const auto failed = LLVMRunPasses(module.get(), optimization_pipeline, nullptr, options);
 	LLVMDisposePassBuilderOptions(options);
 	if (failed)
 	{
@@ -605,10 +1918,23 @@ x::jit_function x::jit_compiler::compile(std::uint32_t id, std::span<const jit_i
 		throw std::runtime_error(std::string("LLVM JIT optimization failed: ") + message.get());
 	}
 	LLVMAddModule(_state->engine, module.release());
+	if (strings.allocate && !_state->memory_symbols_mapped)
+	{
+		LLVMAddGlobalMapping(_state->engine, strings.allocate, reinterpret_cast<void *>(&std::malloc));
+		LLVMAddGlobalMapping(_state->engine, strings.deallocate, reinterpret_cast<void *>(&std::free));
+		LLVMAddGlobalMapping(_state->engine, strings.copy, reinterpret_cast<void *>(&std::memcpy));
+		_state->memory_symbols_mapped = true;
+	}
+	if (strings.print && !_state->output_symbols_mapped)
+	{
+		LLVMAddGlobalMapping(_state->engine, strings.print, reinterpret_cast<void *>(&append_native_output));
+		_state->output_symbols_mapped = true;
+	}
 	const auto address = LLVMGetFunctionAddress(_state->engine, name.c_str());
 	if (address == 0)
 		throw std::runtime_error("LLVM JIT could not resolve generated function");
-	return reinterpret_cast<jit_function>(static_cast<std::uintptr_t>(address));
+	compiled.invoke = reinterpret_cast<jit_function>(static_cast<std::uintptr_t>(address));
+	return compiled;
 }
 
 #else
@@ -619,10 +1945,9 @@ x::jit_compiler::jit_compiler()
 	throw std::runtime_error("LLVM JIT requires an x runner built with XLANG_ENABLE_JIT");
 }
 
-x::jit_function x::jit_compiler::compile(std::uint32_t, std::span<const jit_instruction>, std::uint32_t,
-	std::span<const basetype_t>, basetype_t)
+x::jit_entry x::jit_compiler::compile(const module &, std::uint32_t)
 {
-	return nullptr;
+	return {};
 }
 #endif
 

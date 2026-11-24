@@ -73,6 +73,12 @@ namespace
 			auto &entry = _module._custom.entries.emplace_back();
 			entry.name = mir.entry ? entry_section_name : module_initializer_section_name;
 			module::write_u32(entry.data, _functions.at(mir.entry ? mir.entry : mir.initializer));
+			if (mir.entry && mir.initializer)
+			{
+				auto &initializer = _module._custom.entries.emplace_back();
+				initializer.name = worker_initializer_section_name;
+				module::write_u32(initializer.data, _functions.at(mir.initializer));
+			}
 			write_enum_contracts(mir);
 			write_object_contracts(mir);
 			write_exports(mir);
@@ -105,7 +111,7 @@ namespace
 			for (const auto &[name, type] : mir.types)
 			{
 				const auto is_class = type->kind == type_kind_t::class_;
-				if ((!is_class && type->kind != type_kind_t::interface_) || (!mir.initializer && type->imported_object_module.empty()))
+				if ((!is_class && type->kind != type_kind_t::interface_) || (mir.entry && type->imported_object_module.empty()))
 					continue;
 				const auto index = type_index(*type);
 				module::write_u32(section.data, index);
@@ -161,7 +167,7 @@ namespace
 		{
 			module::custom_section::entry contracts{std::string(enum_contracts_section_name), {}};
 			for (const auto &[name, type] : mir.types)
-				if (type->kind == type_kind_t::enum_ && (mir.initializer || !type->imported_enum_module.empty()))
+				if (type->kind == type_kind_t::enum_ && (!mir.entry || !type->imported_enum_module.empty()))
 				{
 					module::write_u32(contracts.data, type_index(*type));
 					module::write_u32(contracts.data, type->imported_enum_module.empty() ? no_module_index
@@ -570,8 +576,7 @@ namespace
 					if (builtin == std::end(standard_functions))
 						throw std::logic_error("unknown standard library intrinsic");
 					write(opcode::call_std_, static_cast<std::uint32_t>(builtin - std::begin(standard_functions)));
-					const bool array_result = builtin->result == standard_type::bytes || builtin->result == standard_type::strings;
-					module::write_u32(_code, array_result ? _owner.type_index(*inst.result_type) : no_module_index);
+					module::write_u32(_code, builtin->has_result_type_index() ? _owner.type_index(*inst.result_type) : no_module_index);
 				}
 				else
 					throw std::logic_error("unknown native function in MIR");

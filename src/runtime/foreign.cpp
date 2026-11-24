@@ -4,8 +4,11 @@
 #include <utility>
 
 #ifdef XLANG_ENABLE_FFI
+#include <algorithm>
 #include <bit>
+#include <cstring>
 #include <map>
+#include <type_traits>
 #include <variant>
 
 #include <ffi.h>
@@ -87,7 +90,7 @@ namespace
 	}
 
 	using abi_slot = std::variant<std::int8_t, std::uint8_t, std::int16_t, std::uint16_t,
-		std::int32_t, std::uint32_t, std::int64_t, std::uint64_t, float, double, const char *>;
+		std::int32_t, std::uint32_t, std::int64_t, std::uint64_t, float, double, const char *, std::byte *, std::vector<std::byte>>;
 
 	abi_slot abi_argument(basetype_t type, const foreign_value &input)
 	{
@@ -160,6 +163,80 @@ namespace
 			return {.integer = bits};
 		}
 	};
+
+	class abi_layout
+	{
+	public:
+		explicit abi_layout(const foreign_type &type) : _type(type)
+		{
+			if (!type.struct_index)
+				return;
+			_elements.reserve(type.fields.size() + 1);
+			for (const auto field : type.fields)
+				_elements.push_back(abi_type(field));
+			_elements.push_back(nullptr);
+			_structure.type = FFI_TYPE_STRUCT;
+			_structure.elements = _elements.data();
+			_offsets.resize(type.fields.size());
+			if (ffi_get_struct_offsets(FFI_DEFAULT_ABI, &_structure, _offsets.data()) != FFI_OK)
+				throw std::runtime_error("could not determine native struct layout");
+		}
+
+		ffi_type *type()
+		{
+			if (_type.struct_index)
+				return &_structure;
+			return _type.byte_buffer ? &ffi_type_pointer : abi_type(_type.scalar);
+		}
+
+		abi_slot argument(const foreign_value &value) const
+		{
+			if (_type.byte_buffer)
+				return value.bytes.empty() ? nullptr : value.bytes.data();
+			if (!_type.struct_index)
+				return abi_argument(_type.scalar, value);
+			std::vector<std::byte> bytes(_structure.size);
+			for (std::size_t i = 0; i < _offsets.size(); ++i)
+			{
+				const auto argument = abi_argument(_type.fields[i], value.fields[i]);
+				std::visit([&](const auto &field) {
+					if constexpr (std::is_arithmetic_v<std::decay_t<decltype(field)>>)
+						std::memcpy(bytes.data() + _offsets[i], &field, sizeof(field));
+				}, argument);
+			}
+			return bytes;
+		}
+
+		foreign_value decode_struct(std::span<const std::byte> bytes) const
+		{
+			foreign_value result;
+			result.fields.reserve(_offsets.size());
+			for (std::size_t i = 0; i < _offsets.size(); ++i)
+			{
+				auto slot = abi_argument(_type.fields[i], {});
+				result.fields.push_back(std::visit([&](auto &field) -> foreign_value {
+					using field_type = std::decay_t<decltype(field)>;
+					if constexpr (std::is_arithmetic_v<field_type>)
+					{
+						std::memcpy(&field, bytes.data() + _offsets[i], sizeof(field));
+						if constexpr (std::is_floating_point_v<field_type>)
+							return {.number = static_cast<double>(field)};
+						else
+							return {.integer = static_cast<std::uint64_t>(field)};
+					}
+					else
+						throw std::logic_error("invalid native struct field");
+				}, slot));
+			}
+			return result;
+		}
+
+	private:
+		const foreign_type &_type;
+		ffi_type _structure{};
+		std::vector<ffi_type *> _elements;
+		std::vector<std::size_t> _offsets;
+	};
 }
 
 struct x::foreign_runtime::state
@@ -194,21 +271,36 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 
 	std::vector<ffi_type *> types;
 	std::vector<abi_slot> slots;
+	std::vector<abi_layout> layouts;
+	layouts.reserve(arguments.size());
 	for (std::size_t i = 0; i < arguments.size(); ++i)
 	{
-		types.push_back(abi_type(signature.parameters[i]));
-		slots.push_back(abi_argument(signature.parameters[i], arguments[i]));
+		auto &layout = layouts.emplace_back(signature.parameters[i]);
+		types.push_back(layout.type());
+		slots.push_back(layout.argument(arguments[i]));
 	}
 	std::vector<void *> locations;
 	for (auto &slot : slots)
-		locations.push_back(std::visit([](auto &entry) -> void * { return &entry; }, slot));
+		locations.push_back(std::visit([](auto &entry) -> void * {
+			if constexpr (std::is_same_v<std::decay_t<decltype(entry)>, std::vector<std::byte>>)
+				return entry.data();
+			else
+				return &entry;
+		}, slot));
 	ffi_cif cif;
-	auto *result_type = abi_type(signature.result);
+	abi_layout result_layout(signature.result);
+	auto *result_type = result_layout.type();
 	if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, static_cast<unsigned>(types.size()), result_type, types.data()) != FFI_OK)
 		throw std::runtime_error("could not prepare native call");
+	if (signature.result.struct_index)
+	{
+		std::vector<std::byte> bytes(std::max(result_type->size, sizeof(ffi_arg)));
+		ffi_call(&cif, function, bytes.data(), locations.data());
+		return result_layout.decode_struct(bytes);
+	}
 	abi_result result;
-	ffi_call(&cif, function, result.address(signature.result, result_type->size), locations.data());
-	return result.value(signature.result, result_type->size);
+	ffi_call(&cif, function, result.address(signature.result.scalar, result_type->size), locations.data());
+	return result.value(signature.result.scalar, result_type->size);
 }
 
 #else

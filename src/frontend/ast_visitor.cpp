@@ -1127,12 +1127,15 @@ void x::copy_visitor::visit(template_declaration &node)
 		node.nominal->accept(*this);
 		_node->nominal = std::dynamic_pointer_cast<x::declaration>(pop());
 	}
-	for (auto &type : node.types)
+	for (auto &parameter : node.parameters)
 	{
-		if (type)
+		parameter.name->accept(*this);
+		auto &copy = _node->parameters.emplace_back(template_declaration::parameter{
+			std::dynamic_pointer_cast<x::type_node>(pop()), {}});
+		for (const auto &bound : parameter.bounds)
 		{
-			type->accept(*this);
-			_node->types.push_back(std::dynamic_pointer_cast<x::type_node>(pop()));
+			bound->accept(*this);
+			copy.bounds.push_back(std::dynamic_pointer_cast<x::type_node>(pop()));
 		}
 	}
 	if (node.base_class)

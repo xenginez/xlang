@@ -6,6 +6,7 @@
 #include "common/module_file.h"
 #include "frontend/compiler.h"
 #include "runtime/jit_compiler.h"
+#include "runtime/loader.h"
 
 int main(int argc, char **argv)
 {
@@ -44,11 +45,18 @@ int main(int argc, char **argv)
 		}
 		if (aot)
 		{
-			const auto artifact = x::compile_source(input, input_name, {.entry = entry});
+			auto artifact = x::compile_source(input, input_name, {.entry = entry});
 			if (!artifact)
 				return 1;
+			std::shared_ptr<x::module> linked;
+			if (!artifact->bytecode._import.modules.empty())
+			{
+				auto origin = std::filesystem::canonical(input);
+				origin.replace_extension(".xmod");
+				linked = x::load_module(x::module::save_to_memory(artifact->bytecode), origin, &artifact->libraries);
+			}
 			x::validate_output(*artifact, *output);
-			x::write_file_atomically(*output, x::emit_native_object(artifact->bytecode));
+			x::write_file_atomically(*output, x::emit_native_object(linked ? *linked : artifact->bytecode));
 			return 0;
 		}
 		return x::compile_file(input, input_name, output, {.library = library, .entry = entry}) ? 0 : 1;

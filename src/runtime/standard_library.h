@@ -7,21 +7,29 @@
 #include <vector>
 
 #include "common/standard_library.h"
-#include "standard_tcp.h"
+#include "standard_file.h"
+#include "standard_socket.h"
 
 namespace x
 {
 	using standard_value = std::variant<std::monostate, bool, std::int32_t, std::int64_t, double,
-		std::string, std::vector<std::byte>, std::vector<std::string>>;
+		std::string, std::vector<std::byte>, std::vector<std::string>, udp_datagram>;
 
 	class standard_library
 	{
 	public:
 		explicit standard_library(std::ostream &output) : _output(output) {}
-		standard_value invoke(standard_function function, std::span<const standard_value> arguments);
+		standard_value invoke(standard_function function, std::span<standard_value> arguments);
+		socket_operation start_socket(standard_function function, std::span<standard_value> arguments);
+		std::optional<socket_result> poll_socket(socket_operation &operation) { return _network.poll(operation); }
+		void wait_sockets(std::span<const socket_operation *const> operations, std::chrono::steady_clock::time_point deadline)
+		{
+			_network.wait(operations, deadline);
+		}
 
 	private:
 		std::ostream &_output;
-		tcp_network _tcp;
+		file_streams _files;
+		socket_network _network;
 	};
 }

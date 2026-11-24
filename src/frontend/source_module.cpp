@@ -6,6 +6,10 @@
 #include <set>
 #include <stdexcept>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 #include "common/bytecode.h"
 #include "common/module_file.h"
 #include "build_fingerprint.h"
@@ -19,6 +23,49 @@ namespace
 	using namespace x;
 
 	struct diagnostics_reported {};
+
+	constexpr arch_t host_architecture()
+	{
+#if defined(_M_X64) || defined(__x86_64__)
+		return arch_t::x64;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+		return arch_t::arm64;
+#elif defined(__mips64) || defined(__mips64__)
+		return arch_t::mips64;
+#elif defined(__riscv_xlen) && __riscv_xlen == 64
+		return arch_t::risc64;
+#else
+		return arch_t::none;
+#endif
+	}
+
+	constexpr platform_t host_platform()
+	{
+#if defined(__EMSCRIPTEN__)
+		return platform_t::web;
+#elif defined(_WIN32)
+		return platform_t::windows;
+#elif defined(__ANDROID__)
+		return platform_t::android;
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+		return platform_t::ios;
+#elif defined(__APPLE__)
+		return platform_t::macos;
+#elif defined(__linux__)
+		return platform_t::linux;
+#else
+		return platform_t::none;
+#endif
+	}
+
+	bool matches_target(const import_node &import)
+	{
+		const auto allowed = [](auto filter, auto target) {
+			using bits = std::underlying_type_t<decltype(filter)>;
+			return filter == decltype(filter)::none || (static_cast<bits>(filter) & static_cast<bits>(target)) != 0;
+		};
+		return allowed(import.arch, host_architecture()) && allowed(import.platform, host_platform());
+	}
 
 	std::filesystem::path standard_source(std::string_view name)
 	{
@@ -160,6 +207,10 @@ namespace
 			const auto index = _sources.size();
 			const auto record = _files.emplace(path, file_record{index, true}).first;
 			const auto program = parse(bytes, name);
+			std::erase_if(program->nodes, [](const auto &node) {
+				const auto *import = dynamic_cast<const import_node *>(node.get());
+				return import && !matches_target(*import);
+			});
 			_sources.push_back({program, {}, {}, {}});
 			std::set<std::string> aliases;
 			for (const auto &node : program->nodes)
@@ -171,8 +222,8 @@ namespace
 				{
 					if (!aliases.insert(import->alias).second)
 						throw std::runtime_error("duplicate import alias '" + import->alias + "'");
-					if (!import->version.empty() || import->arch != arch_t::none || import->platform != platform_t::none)
-						throw std::runtime_error("import version, architecture and platform filters are not supported");
+					if (!import->version.empty())
+						throw std::runtime_error("import version filters are not supported");
 					if (import->import_type == import_t::module_)
 					{
 						const auto library = (path.parent_path() / relative_module_path(import->source)).lexically_normal();

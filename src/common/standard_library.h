@@ -7,7 +7,8 @@
 
 namespace x
 {
-	enum class standard_type { void_, bool_, int32_, int64_, float64_, string_, bytes, strings };
+	enum class standard_type { void_, bool_, int32_, int64_, float64_, string_, bytes, strings, datagram, signal, any_task,
+		http_response, worker_function, worker_result, object_ };
 
 	enum class standard_function : std::uint32_t
 	{
@@ -18,13 +19,38 @@ namespace x
 		current_directory, environment_has, environment_get, platform, architecture,
 		wall_time, monotonic_time, thread_id, cpu_count, process_id, run_process,
 		tcp_listen, tcp_connect, tcp_accept, tcp_port, tcp_timeout, tcp_send, tcp_receive, tcp_close,
+		net_resolve, udp_bind, udp_send, udp_receive,
+		create_signal, notify_signal,
+		tcp_accept_async, tcp_send_async, tcp_receive_async, udp_receive_async,
+		cancel_task,
+		text_find, text_starts_with, text_ends_with, text_split, text_join, text_trim_ascii,
+		http_available, http_request,
+		run_parallel,
+		parallel_channel_create, parallel_channel_send, parallel_channel_receive, parallel_channel_close,
+		parallel_atomic_create, parallel_atomic_load, parallel_atomic_store, parallel_atomic_compare_exchange, parallel_atomic_add,
+		set_task_quantum,
+		enter_task_critical, leave_task_critical,
+		file_open_read, file_open_write, file_read, file_seek, file_write, file_flush, file_close,
+		path_absolute, path_canonical, path_is_absolute,
+		tcp_shutdown_write, udp_send_async,
+		reload_module,
+		net_resolve_async, tcp_connect_async,
 	};
+
+	inline constexpr std::size_t max_standard_arguments = 6;
 
 	struct standard_signature
 	{
 		std::string_view name;
 		standard_type result;
-		std::array<standard_type, 3> parameters;
+		std::array<standard_type, max_standard_arguments> parameters;
+		bool asynchronous = false;
+
+		bool has_result_type_index() const
+		{
+			return asynchronous || result == standard_type::bytes || result == standard_type::strings ||
+				result == standard_type::datagram || result == standard_type::signal || result == standard_type::http_response;
+		}
 
 		std::span<const standard_type> arguments() const
 		{
@@ -85,6 +111,57 @@ namespace x
 		{"tcpSend", standard_type::void_, {standard_type::int32_, standard_type::bytes}},
 		{"tcpReceive", standard_type::bytes, {standard_type::int32_, standard_type::int32_}},
 		{"tcpClose", standard_type::void_, {standard_type::int32_}},
+		{"netResolve", standard_type::strings, {standard_type::string_}},
+		{"udpBind", standard_type::int32_, {standard_type::string_, standard_type::int32_}},
+		{"udpSend", standard_type::void_, {standard_type::int32_, standard_type::string_, standard_type::int32_, standard_type::bytes}},
+		{"udpReceive", standard_type::datagram, {standard_type::int32_}},
+		{"createSignal", standard_type::signal, {}},
+		{"notifySignal", standard_type::void_, {standard_type::signal}},
+		{"tcpAcceptAsync", standard_type::int32_, {standard_type::int32_}, true},
+		{"tcpSendAsync", standard_type::void_, {standard_type::int32_, standard_type::bytes}, true},
+		{"tcpReceiveAsync", standard_type::bytes, {standard_type::int32_, standard_type::int32_}, true},
+		{"udpReceiveAsync", standard_type::datagram, {standard_type::int32_}, true},
+		{"cancelTask", standard_type::bool_, {standard_type::any_task}},
+		{"textFind", standard_type::int32_, {standard_type::string_, standard_type::string_}},
+		{"textStartsWith", standard_type::bool_, {standard_type::string_, standard_type::string_}},
+		{"textEndsWith", standard_type::bool_, {standard_type::string_, standard_type::string_}},
+		{"textSplit", standard_type::strings, {standard_type::string_, standard_type::string_}},
+		{"textJoin", standard_type::string_, {standard_type::strings, standard_type::string_}},
+		{"textTrimAscii", standard_type::string_, {standard_type::string_}},
+		{"httpAvailable", standard_type::bool_, {}},
+		{"httpRequest", standard_type::http_response, {
+			standard_type::string_, standard_type::string_, standard_type::strings, standard_type::bytes,
+			standard_type::int32_, standard_type::string_}, true},
+		{"runParallel", standard_type::worker_result, {standard_type::worker_function}, true},
+		{"parallelChannelCreate", standard_type::object_, {standard_type::int32_}},
+		{"parallelChannelSend", standard_type::void_, {standard_type::object_, standard_type::object_}, true},
+		{"parallelChannelReceive", standard_type::object_, {standard_type::object_}, true},
+		{"parallelChannelClose", standard_type::void_, {standard_type::object_}},
+		{"parallelAtomicCreate", standard_type::object_, {standard_type::int64_}},
+		{"parallelAtomicLoad", standard_type::int64_, {standard_type::object_}},
+		{"parallelAtomicStore", standard_type::void_, {standard_type::object_, standard_type::int64_}},
+		{"parallelAtomicCompareExchange", standard_type::bool_, {standard_type::object_, standard_type::int64_, standard_type::int64_}},
+		{"parallelAtomicAdd", standard_type::int64_, {standard_type::object_, standard_type::int64_}},
+		{"setTaskQuantum", standard_type::void_, {standard_type::int32_}},
+		{"enterTaskCritical", standard_type::void_, {}},
+		{"leaveTaskCritical", standard_type::void_, {}},
+		{"fileOpenRead", standard_type::int32_, {standard_type::string_}},
+		{"fileOpenWrite", standard_type::int32_, {standard_type::string_, standard_type::bool_}},
+		{"fileRead", standard_type::bytes, {standard_type::int32_, standard_type::int32_}},
+		{"fileSeek", standard_type::void_, {standard_type::int32_, standard_type::int64_}},
+		{"fileWrite", standard_type::void_, {standard_type::int32_, standard_type::bytes}},
+		{"fileFlush", standard_type::void_, {standard_type::int32_}},
+		{"fileClose", standard_type::void_, {standard_type::int32_}},
+		{"pathAbsolute", standard_type::string_, {standard_type::string_}},
+		{"pathCanonical", standard_type::string_, {standard_type::string_}},
+		{"pathIsAbsolute", standard_type::bool_, {standard_type::string_}},
+		{"tcpShutdownWrite", standard_type::void_, {standard_type::int32_}},
+		{"udpSendAsync", standard_type::void_,
+			{standard_type::int32_, standard_type::string_, standard_type::int32_, standard_type::bytes}, true},
+		{"reloadModule", standard_type::bool_, {standard_type::string_}},
+		{"netResolveAsync", standard_type::strings, {standard_type::string_, standard_type::int32_}, true},
+		{"tcpConnectAsync", standard_type::int32_,
+			{standard_type::string_, standard_type::int32_, standard_type::int32_}, true},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

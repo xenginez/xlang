@@ -4,6 +4,8 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <limits>
@@ -13,6 +15,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <streambuf>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -25,6 +28,10 @@
 #include "foreign.h"
 #include "gc.h"
 #include "jit_compiler.h"
+#include "loader.h"
+#include "parallel_shared.h"
+#include "parallel_workers.h"
+#include "standard_http.h"
 #include "standard_library.h"
 
 namespace
@@ -35,88 +42,118 @@ namespace
 	struct object_storage;
 	struct tuple_storage;
 	struct closure_storage;
+	struct string_storage;
 	struct task_storage;
-	using array_ref = array_storage *;
-	using object_ref = object_storage *;
-	using tuple_ref = tuple_storage *;
-	using closure_ref = closure_storage *;
+	using array_ref = gc_ref<array_storage>;
+	using object_ref = gc_ref<object_storage>;
+	using tuple_ref = gc_ref<tuple_storage>;
+	using closure_ref = gc_ref<closure_storage>;
+	using string_ref = gc_ref<string_storage>;
 	using task_ref = task_storage *;
 	struct generator_ref
 	{
 		task_ref context;
 		bool operator==(const generator_ref &) const = default;
 	};
-	struct string_storage : gc_node
+	struct string_storage
 	{
-		std::string text;
+		std::string_view text;
 
-		string_storage(std::string_view left, std::string_view right, std::size_t &used)
-			: gc_node(used, left.size() + right.size())
+		string_storage(std::span<std::byte> bytes, std::string_view left, std::string_view right) noexcept
+			: text(reinterpret_cast<const char *>(bytes.data()), bytes.size())
 		{
-			text.reserve(left.size() + right.size());
-			text.append(left);
-			text.append(right);
+			if (!left.empty())
+				std::memcpy(bytes.data(), left.data(), left.size());
+			if (!right.empty())
+				std::memcpy(bytes.data() + left.size(), right.data(), right.size());
 		}
+		string_storage(std::span<std::byte> bytes, string_storage &&old) noexcept : string_storage(bytes, old.text, {}) {}
+		void trace(const gc_visitor &) const {}
 	};
 	struct string_value
 	{
-		std::string_view text;
-		// Literals borrow module storage. Allocated strings keep their heap node.
-		string_storage *storage = nullptr;
+		std::string_view literal;
+		string_ref storage;
 
-		bool operator==(const string_value &other) const { return text == other.text; }
-	};
-	struct enum_value
-	{
-		std::uint32_t type_index;
-		std::int32_t number;
-		bool operator==(const enum_value &) const = default;
-	};
-	struct wide_integer
-	{
-		basetype_t type;
-		std::uint64_t bits;
-		bool operator==(const wide_integer &) const = default;
-	};
-	struct floating_value
-	{
-		basetype_t type;
-		double number;
-		bool operator==(const floating_value &) const = default;
+		string_value() = default;
+		explicit string_value(std::string_view text) : literal(text) {}
+		explicit string_value(string_ref managed) : storage(managed) {}
+		std::string_view text() const { return storage ? storage->text : literal; }
+		bool operator==(const string_value &other) const { return text() == other.text(); }
 	};
 	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value,
-		object_ref, tuple_ref, closure_ref, wide_integer, floating_value, task_ref, generator_ref>;
+		object_ref, tuple_ref, closure_ref, wide_integer, floating_value, task_ref, generator_ref,
+		parallel_channel_ref, parallel_atomic_ref>;
 
 	void trace_values(std::span<const value> values, const gc_visitor &visit);
 
-	struct object_storage : gc_node
+	class managed_slots
 	{
-		std::uint32_t type_index;
-		std::vector<value> fields;
-		object_storage(std::uint32_t type, std::size_t count, std::size_t &used)
-			: gc_node(used, count + 1), type_index(type) { fields.reserve(count); }
-		void trace(const gc_visitor &visit) const override { trace_values(fields, visit); }
+	public:
+		static std::size_t bytes_for(std::size_t count) { return count * sizeof(value); }
+
+		managed_slots(std::span<std::byte> bytes, const value &initial)
+			: _values(reinterpret_cast<value *>(bytes.data()), bytes.size() / sizeof(value))
+		{
+			std::uninitialized_fill_n(_values.data(), _values.size(), initial);
+		}
+		managed_slots(std::span<std::byte> bytes, std::span<const value> values)
+			: _values(reinterpret_cast<value *>(bytes.data()), values.size())
+		{
+			std::uninitialized_copy_n(values.data(), values.size(), _values.data());
+		}
+		managed_slots(std::span<std::byte> bytes, managed_slots &&old) noexcept
+			: _values(reinterpret_cast<value *>(bytes.data()), old.size())
+		{
+			static_assert(std::is_nothrow_move_constructible_v<value>);
+			std::uninitialized_move_n(old._values.data(), old.size(), _values.data());
+		}
+		~managed_slots() { std::destroy_n(_values.data(), _values.size()); }
+
+		std::size_t size() const noexcept { return _values.size(); }
+		std::span<const value> view() const noexcept { return _values; }
+		auto begin() const noexcept { return view().begin(); }
+		auto end() const noexcept { return view().end(); }
+		value &operator[](std::size_t index) noexcept { return _values[index]; }
+		const value &operator[](std::size_t index) const noexcept { return _values[index]; }
+
+	private:
+		std::span<value> _values;
 	};
 
-	struct tuple_storage : gc_node
+	struct alignas(value) object_storage
 	{
 		std::uint32_t type_index;
-		std::vector<value> elements;
-
-		tuple_storage(std::uint32_t type, std::span<const value> values, std::size_t &used)
-			: gc_node(used, values.size()), type_index(type), elements(values.begin(), values.end()) {}
-		void trace(const gc_visitor &visit) const override { trace_values(elements, visit); }
+		managed_slots fields;
+		object_storage(std::span<std::byte> bytes, std::uint32_t type) : type_index(type), fields(bytes, value{}) {}
+		object_storage(std::span<std::byte> bytes, object_storage &&old) noexcept
+			: type_index(old.type_index), fields(bytes, std::move(old.fields)) {}
+		void trace(const gc_visitor &visit) const { trace_values(fields.view(), visit); }
 	};
 
-	struct closure_storage : gc_node
+	struct alignas(value) tuple_storage
+	{
+		std::uint32_t type_index;
+		managed_slots elements;
+
+		tuple_storage(std::span<std::byte> bytes, std::uint32_t type, std::span<const value> values)
+			: type_index(type), elements(bytes, values) {}
+		tuple_storage(std::span<std::byte> bytes, tuple_storage &&old) noexcept
+			: type_index(old.type_index), elements(bytes, std::move(old.elements)) {}
+		void trace(const gc_visitor &visit) const { trace_values(elements.view(), visit); }
+	};
+
+	struct alignas(value) closure_storage
 	{
 		std::uint32_t type_index;
 		std::uint32_t target_index;
-		std::vector<value> captures;
+		managed_slots captures;
 
-		closure_storage(std::uint32_t type, std::uint32_t target, std::span<const value> values, std::size_t &used)
-			: gc_node(used, values.size() + 1), type_index(type), target_index(target), captures(values.begin(), values.end()) {}
-		void trace(const gc_visitor &visit) const override { trace_values(captures, visit); }
+		closure_storage(std::span<std::byte> bytes, std::uint32_t type, std::uint32_t target, std::span<const value> values)
+			: type_index(type), target_index(target), captures(bytes, values) {}
+		closure_storage(std::span<std::byte> bytes, closure_storage &&old) noexcept
+			: type_index(old.type_index), target_index(old.target_index), captures(bytes, std::move(old.captures)) {}
+		void trace(const gc_visitor &visit) const { trace_values(captures.view(), visit); }
 	};
 
 	struct value_type
@@ -138,15 +175,17 @@ namespace
 		}
 	};
 
-	struct array_storage : gc_node
+	struct alignas(value) array_storage
 	{
 		std::uint32_t type_index;
 		value_type element_type;
-		std::vector<value> elements;
+		managed_slots elements;
 
-		array_storage(std::uint32_t index, value_type type, std::size_t count, const value &initial, std::size_t &used)
-			: gc_node(used, std::max(std::size_t{1}, count)), type_index(index), element_type(type), elements(count, initial) {}
-		void trace(const gc_visitor &visit) const override { trace_values(elements, visit); }
+		array_storage(std::span<std::byte> bytes, std::uint32_t index, value_type type, const value &initial)
+			: type_index(index), element_type(type), elements(bytes, initial) {}
+		array_storage(std::span<std::byte> bytes, array_storage &&old) noexcept
+			: type_index(old.type_index), element_type(old.element_type), elements(bytes, std::move(old.elements)) {}
+		void trace(const gc_visitor &visit) const { trace_values(elements.view(), visit); }
 	};
 
 	gc_node *heap_reference(const value &input);
@@ -162,10 +201,42 @@ namespace
 	constexpr std::size_t max_values = 1024 * 1024;
 	constexpr int code_start = bytecode_header_size;
 
+	class worker_output : public std::streambuf
+	{
+	public:
+		std::string take() { return std::move(_text); }
+
+	private:
+		std::streamsize xsputn(const char *text, std::streamsize size) override
+		{
+			const auto count = std::min(static_cast<std::size_t>(size), module::max_file_size - _text.size());
+			_text.append(text, count);
+			return static_cast<std::streamsize>(count);
+		}
+
+		int_type overflow(int_type ch) override
+		{
+			if (traits_type::eq_int_type(ch, traits_type::eof()))
+				return traits_type::not_eof(ch);
+			if (_text.size() == module::max_file_size)
+				return traits_type::eof();
+			_text.push_back(traits_type::to_char_type(ch));
+			return ch;
+		}
+
+		std::string _text;
+	};
+
 	[[noreturn]] void invalid(const char *reason)
 	{
 		throw std::runtime_error(reason);
 	}
+
+	class allocation_limit_error : public std::runtime_error
+	{
+	public:
+		using std::runtime_error::runtime_error;
+	};
 
 	const integer_format &checked_integer_format(std::uint32_t input)
 	{
@@ -253,6 +324,8 @@ namespace
 	struct frame
 	{
 		const function *target;
+		const std::vector<std::byte> *code;
+		std::shared_ptr<const module> image;
 		std::size_t stack_base;
 		std::vector<value> arguments;
 		std::vector<value> locals;
@@ -261,7 +334,8 @@ namespace
 		std::vector<cleanup_return> cleanups;
 	};
 
-	enum class task_status { pending, finished, failed };
+	enum class task_status { pending, finished, failed, cancelled };
+	constexpr char cancellation_message[] = "task cancelled";
 
 	struct generator_state
 	{
@@ -278,6 +352,9 @@ namespace
 		std::uint64_t trace_id = 0;
 		task_status status = task_status::pending;
 		bool observed = false;
+		bool is_signal = false;
+		bool cancellation_requested = false;
+		std::uint32_t critical_depth = 0;
 		std::vector<frame> frames;
 		std::vector<value> stack;
 		std::optional<value> result;
@@ -325,8 +402,10 @@ namespace
 			using type = std::decay_t<decltype(item)>;
 			if constexpr (std::is_pointer_v<type>)
 				return item;
+			else if constexpr (requires { item.node(); })
+				return item.node();
 			else if constexpr (std::is_same_v<type, string_value>)
-				return item.storage;
+				return item.storage.node();
 			else if constexpr (std::is_same_v<type, generator_ref>)
 				return item.context;
 			else
@@ -393,9 +472,11 @@ namespace
 
 	bool standard_array(const module &mod, std::uint32_t index, standard_type type)
 	{
-		const auto *array = std::get_if<module::type_section::array_type>(&mod._type.entries.at(index).info);
 		const auto expected = type == standard_type::bytes ? basetype_t::byte_ : basetype_t::string_;
-		return array && read_type(mod, array->type_index) == value_type{expected};
+		if (!read_type(mod, index).array_index)
+			return false;
+		const auto &array = std::get<module::type_section::array_type>(mod._type.entries[index].info);
+		return read_type(mod, array.type_index) == value_type{expected};
 	}
 
 	const module::type_section::function_type &function_signature(const module &mod, std::uint32_t index)
@@ -419,6 +500,40 @@ namespace
 	{
 		const auto result = task_layout(mod, index).result;
 		return result == no_module_index ? value_type{} : read_type(mod, result);
+	}
+
+	bool standard_result(const module &mod, std::uint32_t index, standard_type type)
+	{
+		switch (type)
+		{
+		case standard_type::void_: return index == no_module_index;
+		case standard_type::int32_: return read_type(mod, index) == value_type{basetype_t::int32_};
+		case standard_type::string_: return read_type(mod, index) == value_type{basetype_t::string_};
+		case standard_type::object_: return read_type(mod, index).is_dynamic();
+		case standard_type::bytes: case standard_type::strings: return standard_array(mod, index, type);
+		case standard_type::datagram: case standard_type::http_response:
+		{
+			if (!read_type(mod, index).tuple_index)
+				return false;
+			const auto *tuple = std::get_if<module::type_section::tuple_type>(&mod._type.entries[index].info);
+			const auto fields = type == standard_type::datagram
+				? std::array{standard_type::bytes, standard_type::string_, standard_type::int32_}
+				: std::array{standard_type::int32_, standard_type::strings, standard_type::bytes};
+			if (!tuple || tuple->element_types.size() != fields.size())
+				return false;
+			for (std::size_t i = 0; i < fields.size(); ++i)
+				if (!standard_result(mod, tuple->element_types[i], fields[i]))
+					return false;
+			return true;
+		}
+		case standard_type::signal:
+			return read_type(mod, index).task_index.has_value() && task_result(mod, index) == value_type{};
+		case standard_type::worker_result:
+			if (index != no_module_index)
+				read_type(mod, index);
+			return true;
+		default: return false;
+		}
 	}
 
 	std::uint32_t generator_element(const module &mod, std::uint32_t index)
@@ -615,11 +730,14 @@ namespace
 			{
 				if (arg >= std::size(standard_functions))
 					invalid("unknown standard library intrinsic");
-				const auto result = standard_functions[arg].result;
-				if (result == standard_type::bytes || result == standard_type::strings)
+				const auto &signature = standard_functions[arg];
+				if (signature.has_result_type_index())
 				{
-					if (extra == no_module_index || !standard_array(mod, extra, result))
-						invalid("invalid standard library array result");
+					if (extra == no_module_index)
+						invalid("missing standard library result type");
+					const auto result_type = signature.asynchronous ? task_layout(mod, extra).result : extra;
+					if (!standard_result(mod, result_type, signature.result))
+						invalid("invalid standard library result type");
 				}
 				else if (extra != no_module_index)
 					invalid("unexpected standard library type index");
@@ -726,6 +844,8 @@ namespace
 			return {.base = basetype_t::object_, .task_index = (*task)->type_index};
 		if (const auto *generator = std::get_if<generator_ref>(&input))
 			return {.base = basetype_t::object_, .generator_index = generator->context->type_index};
+		if (std::holds_alternative<parallel_channel_ref>(input) || std::holds_alternative<parallel_atomic_ref>(input))
+			return {basetype_t::object_};
 		invalid("unexpected uninitialized value");
 	}
 
@@ -738,7 +858,7 @@ namespace
 		if (!first || !second)
 			return false;
 
-		using pair = std::pair<const tuple_storage *, const tuple_storage *>;
+		using pair = std::pair<tuple_ref, tuple_ref>;
 		std::set<pair> visited;
 		std::vector<pair> pending{{*first, *second}};
 		while (!pending.empty())
@@ -816,8 +936,9 @@ namespace
 	{
 	public:
 		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
-			execution_mode mode, std::ostream *trace = nullptr)
-			: _module(mod), _output(output), _trace(trace), _foreign(module_directory), _standard_library(output)
+			std::ostream *trace = nullptr, std::stop_token worker_stop = {})
+			: _module(mod), _module_directory(module_directory), _output(output), _trace(trace),
+			  _foreign(module_directory), _standard_library(output), _worker_stop(std::move(worker_stop))
 		{
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
@@ -875,8 +996,17 @@ namespace
 				_functions.push_back(std::move(fn));
 			}
 			read_foreign_functions();
+		}
 
-			const auto &entry = _functions[entry_index(mod)];
+		~interpreter()
+		{
+			for (const auto &[id, operation] : _shared_tasks)
+				operation.channel->cancel(_mailbox.get(), id);
+		}
+
+		std::int32_t run(execution_mode mode)
+		{
+			const auto &entry = _functions[entry_index(_module)];
 			if (entry.foreign || !entry.parameters.empty() || entry.result.array_index || entry.result.enum_index || entry.result.object_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
@@ -886,40 +1016,109 @@ namespace
 				_jit_cache.resize(_functions.size());
 				_require_native_entry = mode == execution_mode::jit_only;
 			}
-			_root = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
-			_active = _root;
-			_pending_tasks.insert(_root);
+			begin_root();
 			call(entry);
+			run_loop();
+			return _root->result ? std::get<std::int32_t>(*_root->result) : 0;
 		}
 
-		std::int32_t run()
+	private:
+		const module &current_module() const { return _replacement ? *_replacement : _module; }
+
+		bool reload_module(const std::string &path)
 		{
+			if (path.empty() || path.find('\0') != std::string::npos)
+				invalid("invalid replacement module path");
+			const auto replacement = load_module(_module_directory / utf8_path(path));
+			if (!_reload_signature)
+				_reload_signature = reload_module_signature(_module);
+			if (reload_module_signature(*replacement) != *_reload_signature)
+				invalid("replacement module has an incompatible layout");
+
+			const auto &current = current_module();
+			if (replacement->_string.strings == current._string.strings &&
+				std::ranges::equal(replacement->_code.entries, current._code.entries, {},
+					&module::code_section::entry::code, &module::code_section::entry::code))
+				return false;
+
+			// Validate the complete candidate before any live call target or JIT entry changes.
+			interpreter validated(*replacement, _output, _module_directory);
+			auto jit = _jit ? std::make_unique<jit_compiler>() : nullptr;
+			for (std::size_t i = 0; i < _functions.size(); ++i)
+			{
+				_functions[i].code = validated._functions[i].code;
+				_functions[i].local_count = validated._functions[i].local_count;
+			}
+			_replacement = replacement;
+			if (_jit)
+			{
+				std::fill(_jit_cache.begin(), _jit_cache.end(), std::nullopt);
+				_jit = std::move(jit);
+			}
+			return true;
+		}
+
+		const std::string &instruction_string(const frame &frame, std::uint32_t index) const
+		{
+			return (frame.image ? *frame.image : _module)._string.strings[index];
+		}
+
+		void begin_root()
+		{
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			_root = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
+			_root->observed = _worker_stop.stop_possible();
+			_active = _root;
+			_pending_tasks.insert(_root);
+		}
+
+		void run_loop()
+		{
+			std::uint32_t executed = 0;
 			for (;;)
 			{
+				interrupt_worker();
 				if (!_active)
 				{
 					wake_timers();
 					complete_file_tasks();
+					complete_socket_tasks();
+					complete_http_tasks();
+					complete_parallel_tasks();
+					complete_shared_tasks();
 					if (_ready_tasks.empty())
 					{
-						if (_timers.empty() && _file_tasks.empty())
+						if (_timers.empty() && _file_tasks.empty() && _socket_tasks.empty() && _http_tasks.empty() &&
+							_parallel_tasks.empty() && _shared_tasks.empty())
 							return finish_run();
-						if (!_file_tasks.empty())
-							_file_io->wait(_timers.empty() ? std::nullopt : std::optional(_timers.begin()->first));
-						else
-							std::this_thread::sleep_until(_timers.begin()->first);
+						wait_for_pending_work();
 						continue;
 					}
 					_active = _ready_tasks.front();
 					_ready_tasks.pop_front();
-					if (auto *awaited = std::exchange(_active->awaiting, nullptr))
-						deliver_task(*awaited);
+					executed = 0;
+					if (!check_task_cancellation())
+						if (auto *awaited = std::exchange(_active->awaiting, nullptr))
+							deliver_task(*awaited);
 					if (!_active)
 						continue;
 				}
+				if (_task_quantum != 0)
+				{
+					if (executed >= _task_quantum)
+					{
+						if (active_coroutine()->critical_depth == 0)
+						{
+							_ready_tasks.push_back(std::exchange(_active, nullptr));
+							continue;
+						}
+					}
+					else
+						++executed;
+				}
 				auto &frame = _active->frames.back();
 				const auto offset = frame.pc;
-				const auto instruction = decode_instruction(*frame.target->code, frame.pc);
+				const auto instruction = decode_instruction(*frame.code, frame.pc);
 				const auto [op, arg, extra, literal] = instruction;
 				if (_trace)
 					write_trace(frame, offset, instruction);
@@ -931,7 +1130,15 @@ namespace
 				case opcode::ldc_i32_: push(std::bit_cast<std::int32_t>(arg)); break;
 				case opcode::ldc_wide_integer_: push(wide_integer{static_cast<basetype_t>(arg), literal}); break;
 				case opcode::ldc_floating_: push(floating_value{static_cast<basetype_t>(arg), std::bit_cast<double>(literal)}); break;
-				case opcode::ldc_str_: push(string_value{_module._string.strings[arg]}); break;
+				case opcode::ldc_str_:
+				{
+					const auto &text = instruction_string(frame, arg);
+					if (!frame.image || (arg < _module._string.strings.size() && text == _module._string.strings[arg]))
+						push(string_value{_module._string.strings[arg]});
+					else
+						push(standard_string(text));
+					break;
+				}
 				case opcode::ldloc_:
 					if (std::holds_alternative<std::monostate>(frame.locals[arg]))
 						invalid("read of uninitialized local slot");
@@ -981,7 +1188,7 @@ namespace
 					break;
 				}
 				case opcode::callnative_:
-					_output << pop_as<string_value>().text << '\n';
+					_output << pop_as<string_value>().text() << '\n';
 					if (!_output)
 						invalid("cannot write standard output");
 					break;
@@ -1003,19 +1210,19 @@ namespace
 				case opcode::stfield_:
 				{
 					const auto input = pop();
-					auto *object = pop_as<object_ref>();
+					const auto object = pop_as<object_ref>();
 					auto &field = field_at(object, arg);
 					const auto &declaration = _module._member.entries[arg];
 					expect_type(_module, input, read_type(_module, declaration.type_index));
 					if (!declaration.is_mutable && !std::holds_alternative<std::monostate>(field))
 						invalid("cannot overwrite a const field");
-					write_managed(*object, field, input);
+					write_managed(*object.node(), field, input);
 					break;
 				}
 				case opcode::ld_dynamic_field_:
 				{
-					auto *object = pop_dynamic_object();
-					const auto index = dynamic_field(*object, arg);
+					const auto object = pop_dynamic_object();
+					const auto index = dynamic_field(*object, instruction_string(frame, arg));
 					const auto &field = field_at(object, index);
 					if (std::holds_alternative<std::monostate>(field))
 						invalid("read of uninitialized field");
@@ -1025,8 +1232,8 @@ namespace
 				case opcode::st_dynamic_field_:
 				{
 					auto input = pop();
-					auto *object = pop_dynamic_object();
-					const auto index = dynamic_field(*object, arg);
+					const auto object = pop_dynamic_object();
+					const auto index = dynamic_field(*object, instruction_string(frame, arg));
 					const auto &declaration = _module._member.entries[index];
 					if (!declaration.is_mutable)
 						invalid("cannot overwrite a const field");
@@ -1035,7 +1242,7 @@ namespace
 					const bool accepts_null = (type.object_index || type.is_dynamic()) && reference && !*reference;
 					if (!accepts_null && !matches_type(input, type))
 						invalid("value does not match the dynamic field type");
-					write_managed(*object, field_at(object, index), std::move(input));
+					write_managed(*object.node(), field_at(object, index), std::move(input));
 					break;
 				}
 				case opcode::cast_:
@@ -1106,7 +1313,7 @@ namespace
 					const auto index = pop_as<std::int32_t>();
 					const auto array = pop_as<array_ref>();
 					expect_type(_module, input, array->element_type);
-					write_managed(*array, element_at(array, index), input);
+					write_managed(*array.node(), element_at(array, index), input);
 					break;
 				}
 				case opcode::newtuple_: allocate_tuple(arg); break;
@@ -1133,6 +1340,8 @@ namespace
 				case opcode::yield_task_:
 					if (_active->generator)
 						invalid("a generator cannot suspend as a task");
+					if (check_task_cancellation())
+						break;
 					_ready_tasks.push_back(_active);
 					_active = nullptr;
 					break;
@@ -1220,7 +1429,6 @@ namespace
 			}
 		}
 
-	private:
 		void write_trace(const frame &frame, int offset, const decoded_instruction &instruction)
 		{
 			const auto index = static_cast<std::size_t>(frame.target - _functions.data());
@@ -1229,6 +1437,31 @@ namespace
 				_active->frames.size(), index, name.empty() ? "" : " ", name, offset, format_instruction(instruction));
 			if (!*_trace)
 				invalid("cannot write instruction trace");
+		}
+
+		std::optional<foreign_type> foreign_abi_type(const value_type &type, bool parameter) const
+		{
+			if (type == value_type{type.base} && (foreign_scalar(type.base) || (!parameter && type.base == basetype_t::void_)))
+				return foreign_type{.scalar = type.base};
+			if (parameter && type.array_index && standard_array(_module, *type.array_index, standard_type::bytes))
+				return foreign_type{.byte_buffer = true};
+			if (type.tuple_index)
+			{
+				const auto *structure = std::get_if<module::type_section::struct_type>(&_module._type.entries[*type.tuple_index].info);
+				if (!structure || structure->element_types.empty())
+					return {};
+				foreign_type result{.struct_index = type.tuple_index};
+				result.fields.reserve(structure->element_types.size());
+				for (const auto index : structure->element_types)
+				{
+					const auto field = read_type(_module, index);
+					if (field != value_type{field.base} || !foreign_struct_field(field.base))
+						return {};
+					result.fields.push_back(field.base);
+				}
+				return result;
+			}
+			return {};
 		}
 
 		void read_foreign_functions()
@@ -1270,15 +1503,16 @@ namespace
 						if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
 							invalid("invalid foreign library path");
 					}
-					foreign_signature signature{library, symbol, {}, function.result.base, is_static};
-					if (function.result.base != basetype_t::void_ &&
-						(!foreign_scalar(function.result.base) || function.result != value_type{function.result.base}))
+					auto result = foreign_abi_type(function.result, false);
+					if (!result)
 						invalid("unsupported foreign result type");
+					foreign_signature signature{library, symbol, {}, std::move(*result), is_static};
 					for (const auto &parameter : function.parameters)
 					{
-						if (!foreign_scalar(parameter.base) || parameter != value_type{parameter.base})
+						auto type = foreign_abi_type(parameter, true);
+						if (!type)
 							invalid("unsupported foreign parameter type");
-						signature.parameters.push_back(parameter.base);
+						signature.parameters.push_back(std::move(*type));
 					}
 					function.foreign = std::move(signature);
 				}
@@ -1289,7 +1523,7 @@ namespace
 			const char *failure, std::span<const value> extra_roots = {})
 		{
 			if (cost > limit)
-				invalid(failure);
+				throw allocation_limit_error(failure);
 			const bool near_limit = cost > limit - used;
 			if (near_limit || _allocation_debt >= _collection_threshold)
 			{
@@ -1298,11 +1532,16 @@ namespace
 					trace_values(_globals, visit);
 					trace_values(extra_roots, visit);
 					visit(_root);
-					for (auto *producer = _active; producer && producer->generator; producer = producer->generator->caller)
-					{
-						visit(producer);
-						producer->trace(visit);
-					}
+					const auto trace_generators = [&](task_ref context) {
+						for (auto *producer = context; producer && producer->generator; producer = producer->generator->caller)
+						{
+							visit(producer);
+							producer->trace(visit);
+						}
+					};
+					trace_generators(_active);
+					for (auto *ready : _ready_tasks)
+						trace_generators(ready);
 					for (auto *task : _pending_tasks)
 					{
 						visit(task);
@@ -1317,7 +1556,7 @@ namespace
 				_allocation_debt = 0;
 			}
 			if (cost > limit - used)
-				invalid(failure);
+				throw allocation_limit_error(failure);
 			_allocation_debt += cost;
 		}
 
@@ -1335,12 +1574,12 @@ namespace
 			destination = std::move(input);
 		}
 
-		string_storage *allocate_string(std::string_view left, std::string_view right,
-			std::span<const value> extra_roots = {})
+		string_ref allocate_string(std::string_view text, std::span<const value> extra_roots = {})
 		{
-			prepare_allocation(left.size() + right.size(), _string_bytes, module::max_file_size,
+			const auto bytes = std::max(std::size_t{1}, text.size());
+			prepare_allocation(bytes, _string_bytes, module::max_file_size,
 				"string allocation limit exceeded", extra_roots);
-			return keep(std::make_unique<string_storage>(left, right, _string_bytes));
+			return _heap.make_movable_with_tail<string_storage>(_string_bytes, bytes, text.size(), text, std::string_view{});
 		}
 
 		object_ref pop_dynamic_object()
@@ -1351,13 +1590,12 @@ namespace
 			invalid("dynamic field access requires a non-null class instance");
 		}
 
-		std::uint32_t dynamic_field(const object_storage &object, std::uint32_t name) const
+		std::uint32_t dynamic_field(const object_storage &object, const std::string &name) const
 		{
-			const auto &text = _module._string.strings[name];
 			for (auto index : class_type(_module, object.type_index).member_indices)
-				if (_public_fields[index] && _module._string.strings[_module._member.entries[index].name] == text)
+				if (_public_fields[index] && _module._string.strings[_module._member.entries[index].name] == name)
 					return index;
-			throw std::runtime_error("no public instance field named '" + text + "'");
+			throw std::runtime_error("no public instance field named '" + name + "'");
 		}
 
 		bool matches_type(const value &input, const value_type &type) const
@@ -1504,8 +1742,7 @@ namespace
 			}
 			std::string text;
 			append_type_name(text, type_of(input), 0);
-			auto *storage = allocate_string(text, {});
-			push(string_value{storage->text, storage});
+			push(string_value{allocate_string(text)});
 		}
 
 		const std::vector<std::uint32_t> &aggregate_elements(std::uint32_t index) const
@@ -1687,17 +1924,14 @@ namespace
 			const auto &layout = class_type(_module, index).member_indices;
 			const auto slots = layout.size() + 1;
 			prepare_allocation(slots, _object_slots, max_values, "object allocation limit exceeded");
-			auto object = std::make_unique<object_storage>(index, layout.size(), _object_slots);
-			for (auto member : layout)
+			const auto object = _heap.make_movable_with_tail<object_storage>(_object_slots, slots, managed_slots::bytes_for(layout.size()), index);
+			for (std::size_t i = 0; i < layout.size(); ++i)
 			{
-				const auto &field = _module._member.entries[member];
-				const auto type = read_type(_module, field.type_index);
-				if (!field.is_mutable)
-					object->fields.emplace_back(std::monostate{});
-				else
-					object->fields.push_back(default_value(type));
+				const auto &field = _module._member.entries[layout[i]];
+				if (field.is_mutable)
+					object->fields[i] = default_value(read_type(_module, field.type_index));
 			}
-			return keep(std::move(object));
+			return object;
 		}
 
 		value &field_at(object_ref object, std::uint32_t index)
@@ -1745,25 +1979,27 @@ namespace
 				_slot_count -= current.locals.size() + current.arguments.size();
 				_active->frames.pop_back();
 			}
-			if (_active == _root)
+			if (_active == _root && !_worker_stop.stop_possible())
 				report_uncaught("uncaught exception", exception);
-			complete_task(std::move(exception), task_status::failed);
+			const auto *text = std::get_if<string_value>(&exception);
+			// A VM cancellation retains this borrowed string through cleanup and rethrow.
+			const auto status = text && text->text().data() == cancellation_message ? task_status::cancelled : task_status::failed;
+			complete_task(std::move(exception), status);
 		}
 
 		[[noreturn]] static void report_uncaught(std::string_view prefix, const value &exception)
 		{
 			if (const auto *text = std::get_if<string_value>(&exception))
-				throw std::runtime_error(std::string(prefix) + ": " + std::string(text->text));
+				throw std::runtime_error(std::string(prefix) + ": " + std::string(text->text()));
 			throw std::runtime_error(std::string(prefix));
 		}
 
-		std::int32_t finish_run()
+		void finish_run()
 		{
 			if (!_pending_tasks.empty())
 				invalid("task deadlock: no task can make progress");
 			if (!_failed_tasks.empty())
 				report_uncaught("uncaught task exception", *(*_failed_tasks.begin())->result);
-			return _root->result ? std::get<std::int32_t>(*_root->result) : 0;
 		}
 
 		void complete_task(std::optional<value> result, task_status status)
@@ -1775,8 +2011,7 @@ namespace
 				state.current.reset();
 				const bool closing = state.closing;
 				_active = std::exchange(state.caller, nullptr);
-				--_generator_depth;
-				if (status == task_status::failed)
+				if (status == task_status::failed || status == task_status::cancelled)
 					throw_exception(std::move(*result));
 				else if (!closing)
 					push(false);
@@ -1797,6 +2032,86 @@ namespace
 				_ready_tasks.push_back(waiter);
 			task->waiters.clear();
 			_pending_tasks.erase(task);
+		}
+
+		void request_coroutine_cancel(task_ref task)
+		{
+			task->cancellation_requested = true;
+			if (auto *awaited = std::exchange(task->awaiting, nullptr); awaited && awaited->status == task_status::pending)
+			{
+				std::erase(awaited->waiters, task);
+				_ready_tasks.push_back(task);
+			}
+		}
+
+		bool cancel_task(task_ref task)
+		{
+			if (!task || task == _root || task->status != task_status::pending || task->is_signal || task->cancellation_requested)
+				return false;
+			if (!task->frames.empty())
+			{
+				request_coroutine_cancel(task);
+				return true;
+			}
+
+			const auto timer = std::ranges::find_if(_timers, [task](const auto &entry) { return entry.second == task; });
+			const auto socket = std::ranges::find_if(_socket_tasks, [task](const auto &entry) { return entry.first == task; });
+			const auto file = std::ranges::find_if(_file_tasks, [task](const auto &entry) { return entry.second == task; });
+			const auto web = std::ranges::find_if(_http_tasks, [task](const auto &entry) { return entry.second == task; });
+			const auto parallel = std::ranges::find_if(_parallel_tasks, [task](const auto &entry) { return entry.second == task; });
+			const auto shared = std::ranges::find_if(_shared_tasks, [task](const auto &entry) { return entry.second.task == task; });
+			if (timer != _timers.end())
+				_timers.erase(timer);
+			else if (socket != _socket_tasks.end())
+				_socket_tasks.erase(socket);
+			else if (file != _file_tasks.end() && _file_io->discard_pending(file->first))
+				_file_tasks.erase(file);
+			else if (web != _http_tasks.end())
+			{
+				_http.cancel(web->first);
+				_http_tasks.erase(web);
+			}
+			else if (parallel != _parallel_tasks.end() && _workers->cancel(parallel->first))
+				_parallel_tasks.erase(parallel);
+			else if (shared != _shared_tasks.end() && shared->second.channel->cancel(_mailbox.get(), shared->first))
+				_shared_tasks.erase(shared);
+			else
+				return false;
+			finish_task(task, string_value{cancellation_message}, task_status::cancelled);
+			return true;
+		}
+
+		task_ref active_coroutine() const
+		{
+			auto *task = _active;
+			while (task->generator)
+				task = task->generator->caller;
+			return task;
+		}
+
+		bool check_task_cancellation()
+		{
+			if (!std::exchange(active_coroutine()->cancellation_requested, false))
+				return false;
+			throw_exception(string_value{cancellation_message});
+			return true;
+		}
+
+		void interrupt_worker()
+		{
+			if (!_worker_stop.stop_requested() || (_active && active_coroutine()->critical_depth != 0) ||
+				std::exchange(_worker_interrupted, true))
+				return;
+			const std::vector<task_ref> pending(_pending_tasks.begin(), _pending_tasks.end());
+			for (auto *task : pending)
+			{
+				if (task == _root)
+					request_coroutine_cancel(task);
+				else
+					cancel_task(task);
+			}
+			if (_active)
+				check_task_cancellation();
 		}
 
 		void wake_timers()
@@ -1829,8 +2144,8 @@ namespace
 				invalid("too many pending async file operations");
 			std::optional<std::string> contents;
 			if (write)
-				contents.emplace(pop_as<string_value>().text);
-			auto path = std::string(pop_as<string_value>().text);
+				contents.emplace(pop_as<string_value>().text());
+			auto path = std::string(pop_as<string_value>().text());
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			if (!_file_io)
@@ -1850,8 +2165,7 @@ namespace
 				std::optional<value> payload;
 				if (result.text)
 				{
-					auto *storage = allocate_string(*result.text, {});
-					payload = string_value{storage->text, storage};
+					payload = string_value{allocate_string(*result.text)};
 				}
 				finish_task(task->second, std::move(payload),
 					result.failed ? task_status::failed : task_status::finished);
@@ -1859,9 +2173,475 @@ namespace
 			}
 		}
 
+		void check_socket_write(std::int32_t handle) const
+		{
+			if (std::ranges::any_of(_socket_tasks, [handle](const auto &pending) {
+				return pending.second.handle == handle && pending.second.action == socket_action::send;
+			}))
+				throw std::runtime_error("another TCP send is pending on this socket");
+		}
+
+		void submit_socket_task(standard_function function, std::uint32_t type_index, std::span<standard_value> arguments)
+		{
+			if (_socket_tasks.size() >= 32)
+				throw std::runtime_error("too many pending async socket operations");
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			_pending_tasks.insert(task);
+			try
+			{
+				if (function == standard_function::tcp_send_async)
+					check_socket_write(std::get<std::int32_t>(arguments[0]));
+				_socket_tasks.emplace_back(task, _standard_library.start_socket(function, arguments));
+			}
+			catch (const std::runtime_error &error)
+			{
+				finish_task(task, standard_string(error.what()), task_status::failed);
+			}
+			push(task);
+		}
+
+		void complete_socket_tasks()
+		{
+			for (auto pending = _socket_tasks.begin(); pending != _socket_tasks.end();)
+			{
+				auto &[task, operation] = *pending;
+				std::optional<socket_result> result;
+				try
+				{
+					result = _standard_library.poll_socket(operation);
+				}
+				catch (const std::runtime_error &error)
+				{
+					finish_task(task, standard_string(error.what()), task_status::failed);
+					pending = _socket_tasks.erase(pending);
+					continue;
+				}
+				if (!result)
+				{
+					++pending;
+					continue;
+				}
+				const auto result_type = task_layout(_module, task->type_index).result;
+				const auto payload = std::visit([&](const auto &item) {
+					return standard_result_value(item, result_type);
+				}, *result);
+				finish_task(task, payload, task_status::finished);
+				pending = _socket_tasks.erase(pending);
+			}
+		}
+
+		void wait_for_sockets(std::chrono::steady_clock::time_point deadline)
+		{
+			std::vector<const socket_operation *> operations;
+			operations.reserve(_socket_tasks.size());
+			for (const auto &pending : _socket_tasks)
+				operations.push_back(&pending.second);
+			_standard_library.wait_sockets(operations, deadline);
+		}
+
+		void wait_for_pending_work()
+		{
+			using clock = std::chrono::steady_clock;
+			const bool files = !_file_tasks.empty();
+			const bool sockets = !_socket_tasks.empty();
+			const bool http = !_http_tasks.empty();
+			const bool parallel = !_parallel_tasks.empty();
+			const bool shared = !_shared_tasks.empty();
+			auto deadline = _timers.empty() ? clock::time_point::max() : _timers.begin()->first;
+			if (_worker_stop.stop_possible() ||
+				static_cast<int>(files) + static_cast<int>(sockets) + static_cast<int>(http) +
+					static_cast<int>(parallel) + static_cast<int>(shared) > 1)
+				deadline = std::min(deadline, clock::now() + std::chrono::milliseconds(2));
+			if (files)
+				_file_io->wait(deadline == clock::time_point::max() ? std::nullopt : std::optional(deadline));
+			else if (sockets)
+				wait_for_sockets(deadline);
+			else if (http)
+				_http.wait(deadline);
+			else if (shared)
+				_mailbox->wait(deadline == clock::time_point::max() ? std::nullopt : std::optional(deadline));
+			else if (parallel)
+				_workers->wait(deadline == clock::time_point::max() ? std::nullopt : std::optional(deadline));
+			else
+				std::this_thread::sleep_until(deadline);
+		}
+
+		void submit_http_task(std::uint32_t type_index, std::span<standard_value> arguments)
+		{
+			if (_http_tasks.size() >= 16)
+				throw std::runtime_error("too many pending HTTP requests");
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			_pending_tasks.insert(task);
+			try
+			{
+				const auto id = _http.submit({
+					std::get<std::string>(std::move(arguments[0])),
+					std::get<std::string>(std::move(arguments[1])),
+					std::get<std::vector<std::string>>(std::move(arguments[2])),
+					std::get<std::vector<std::byte>>(std::move(arguments[3])),
+					std::get<std::int32_t>(arguments[4]),
+					std::get<std::string>(std::move(arguments[5]))
+				});
+				_http_tasks.emplace(id, task);
+			}
+			catch (const std::runtime_error &error)
+			{
+				finish_task(task, standard_string(error.what()), task_status::failed);
+			}
+			push(task);
+		}
+
+		void complete_http_tasks()
+		{
+			if (_http_tasks.empty())
+				return;
+			for (const auto &completed : _http.take_completed())
+			{
+				const auto pending = _http_tasks.find(completed.id);
+				auto *task = pending->second;
+				if (const auto *response = std::get_if<http_response>(&completed.result))
+					finish_task(task, standard_result_value(*response, task_layout(_module, task->type_index).result),
+						task_status::finished);
+				else
+					finish_task(task, standard_string(std::get<std::string>(completed.result)), task_status::failed);
+				_http_tasks.erase(pending);
+			}
+		}
+
+		struct worker_snapshot
+		{
+			std::map<const gc_node *, worker_aggregate_ref> copies;
+			std::set<const gc_node *> visiting;
+			std::size_t values = 0;
+			std::size_t text_bytes = 0;
+			bool channel_message = false;
+		};
+
+		static worker_value snapshot(const value &input, worker_snapshot &state, std::size_t depth = 0)
+		{
+			if (++state.values > max_values || depth > max_inheritance_depth)
+				invalid("parallel value size or nesting limit exceeded");
+			return std::visit([&](const auto &item) -> worker_value {
+				using T = std::decay_t<decltype(item)>;
+				if constexpr (std::is_same_v<T, array_ref> || std::is_same_v<T, tuple_ref> || std::is_same_v<T, closure_ref>)
+				{
+					if (const auto found = state.copies.find(item.node()); found != state.copies.end())
+						return found->second;
+					if (!state.visiting.insert(item.node()).second)
+						invalid("parallel values cannot contain cycles");
+					auto copied = std::make_shared<worker_aggregate>();
+					copied->type_index = item->type_index;
+					std::span<const value> elements;
+					if constexpr (std::is_same_v<T, closure_ref>)
+					{
+						copied->storage = worker_aggregate::kind::closure;
+						copied->target_index = item->target_index;
+						elements = item->captures.view();
+					}
+					else
+					{
+						copied->storage = std::is_same_v<T, array_ref> ? worker_aggregate::kind::array : worker_aggregate::kind::tuple;
+						elements = item->elements.view();
+					}
+					copied->elements.reserve(elements.size());
+					for (const auto &element : elements)
+						copied->elements.push_back(snapshot(element, state, depth + 1));
+					state.visiting.erase(item.node());
+					return state.copies.emplace(item.node(), std::move(copied)).first->second;
+				}
+				else if constexpr (std::is_same_v<T, string_value>)
+				{
+					const auto text = item.text();
+					if (text.size() > module::max_file_size - state.text_bytes)
+						invalid("parallel value text exceeds 16 MiB");
+					state.text_bytes += text.size();
+					return std::string(text);
+				}
+				else if constexpr (std::is_same_v<T, object_ref>)
+				{
+					if (!item)
+						return worker_null{};
+					invalid("parallel values cannot contain class instances");
+				}
+				else if constexpr (std::is_same_v<T, task_ref> || std::is_same_v<T, generator_ref>)
+					invalid("parallel values cannot contain tasks or generators");
+				else if constexpr (std::is_same_v<T, parallel_channel_ref>)
+				{
+					// Queueing a channel in itself or in another queued channel would form a native ownership cycle.
+					if (state.channel_message)
+						invalid("parallel channel messages cannot contain channel handles");
+					return item;
+				}
+				else
+					return item;
+			}, input);
+		}
+
+		struct worker_restore
+		{
+			std::map<const worker_aggregate *, value> copies;
+			std::vector<value> roots;
+		};
+
+		value restore(const worker_value &input, worker_restore &state)
+		{
+			return std::visit([&](const auto &item) -> value {
+				using T = std::decay_t<decltype(item)>;
+				if constexpr (std::is_same_v<T, std::string>)
+				{
+					const auto restored = standard_string(item, state.roots);
+					if (restored.storage)
+						state.roots.emplace_back(restored);
+					return restored;
+				}
+				else if constexpr (std::is_same_v<T, worker_null>)
+					return static_cast<object_ref>(nullptr);
+				else if constexpr (std::is_same_v<T, worker_aggregate_ref>)
+				{
+					if (const auto found = state.copies.find(item.get()); found != state.copies.end())
+						return found->second;
+					value copied;
+					if (item->storage == worker_aggregate::kind::array)
+					{
+						const auto count = item->elements.size();
+						prepare_allocation(std::max(std::size_t{1}, count), _array_slots, max_values,
+							"array allocation limit exceeded", state.roots);
+						const auto array = make_array(item->type_index, count);
+						state.roots.emplace_back(array);
+						for (std::size_t i = 0; i < count; ++i)
+						{
+							auto element = restore(item->elements[i], state);
+							write_managed(*array.node(), array->elements[i], std::move(element));
+						}
+						copied = array;
+					}
+					else
+					{
+						std::vector<value> elements;
+						elements.reserve(item->elements.size());
+						for (const auto &element : item->elements)
+							elements.push_back(restore(element, state));
+						if (item->storage == worker_aggregate::kind::tuple)
+							copied = make_tuple(item->type_index, elements, state.roots);
+						else
+						{
+							prepare_allocation(elements.size() + 1, _closure_slots, max_values,
+								"closure allocation limit exceeded", state.roots);
+							copied = _heap.make_movable_with_tail<closure_storage>(_closure_slots, elements.size() + 1,
+								managed_slots::bytes_for(elements.size()), item->type_index, item->target_index, elements);
+						}
+						state.roots.push_back(copied);
+					}
+					return state.copies.emplace(item.get(), copied).first->second;
+				}
+				else
+					return item;
+			}, input);
+		}
+
+		worker_result worker_outcome()
+		{
+			worker_snapshot state;
+			const bool failed = _root->status != task_status::finished;
+			try
+			{
+				return {_root->result ? snapshot(*_root->result, state) : worker_value{}, failed, {}};
+			}
+			catch (const std::runtime_error &error)
+			{
+				return {std::string("parallel worker could not transfer its ") + (failed ? "exception: " : "result: ") + error.what(),
+					true, {}};
+			}
+		}
+
+		worker_result run_worker(std::uint32_t target, const std::vector<worker_value> &captures)
+		{
+			if (_worker_stop.stop_requested())
+				return {std::string(cancellation_message), true, {}};
+			begin_root();
+			worker_restore state;
+			for (const auto &capture : captures)
+				push(restore(capture, state));
+			call(_functions[target]);
+			if (const auto startup = module_function_record(_module, worker_initializer_section_name))
+			{
+				const auto &initializer = _functions[*startup];
+				if (initializer.foreign || !initializer.parameters.empty() || initializer.result != value_type{})
+					invalid("invalid parallel worker initializer");
+				// Execute initialization on top of the worker frame before its first instruction.
+				call(initializer);
+			}
+			run_loop();
+			return worker_outcome();
+		}
+
+		void submit_parallel_task(std::uint32_t type_index, closure_ref operation)
+		{
+			if (_worker_stop.stop_possible())
+				invalid("a parallel worker cannot spawn another parallel worker");
+			const auto index = operation->target_index;
+			const auto &target = _functions[index];
+			if (target.foreign || function_signature(_module, operation->type_index).params.size() != 0 ||
+				target.result != task_result(_module, type_index))
+				invalid("parallel operation must be a matching xlang function with no arguments");
+			worker_snapshot state;
+			std::vector<worker_value> captures;
+			captures.reserve(operation->captures.size());
+			for (const auto &value : operation->captures)
+				captures.push_back(snapshot(value, state));
+
+			if (!_workers)
+				_workers = std::make_unique<parallel_workers>();
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			const auto id = _workers->submit([original = &_module, image = _replacement, directory = _module_directory,
+				index, captures = std::move(captures)](std::stop_token stop) {
+				worker_output buffer;
+				std::ostream output(&buffer);
+				worker_result result;
+				try
+				{
+					result = interpreter(image ? *image : *original, output, directory, nullptr, std::move(stop)).run_worker(index, captures);
+				}
+				catch (const std::runtime_error &error)
+				{
+					result = {std::string(error.what()), true, {}};
+				}
+				result.output = buffer.take();
+				return result;
+			});
+			_parallel_tasks.emplace(id, task);
+			_pending_tasks.insert(task);
+			push(task);
+		}
+
+		void complete_parallel_tasks()
+		{
+			if (_parallel_tasks.empty())
+				return;
+			for (const auto &completed : _workers->take_completed())
+			{
+				const auto pending = _parallel_tasks.find(completed.id);
+				auto *task = pending->second;
+				const auto &result = completed.result;
+				if (!result.output.empty())
+				{
+					_output << result.output;
+					if (!_output)
+						invalid("cannot write parallel worker output");
+				}
+				worker_restore state;
+				std::optional<value> payload;
+				if (!std::holds_alternative<std::monostate>(result.payload))
+					payload = restore(result.payload, state);
+				if (!result.failed)
+				{
+					const auto expected = task_result(_module, task->type_index);
+					if (payload)
+						expect_type(_module, *payload, expected);
+					else if (expected != value_type{})
+						invalid("parallel worker returned no value");
+				}
+				finish_task(task, std::move(payload), result.failed ? task_status::failed : task_status::finished);
+				_parallel_tasks.erase(pending);
+			}
+		}
+
+		void submit_channel_task(std::uint32_t type_index, parallel_channel_ref channel, std::optional<worker_value> message)
+		{
+			if (_shared_tasks.size() >= 1024)
+				invalid("parallel channel task limit exceeded");
+			if (!_mailbox)
+				_mailbox = std::make_shared<parallel_mailbox>();
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			const auto id = _next_shared_task++;
+			_shared_tasks.emplace(id, shared_operation{channel, task});
+			_pending_tasks.insert(task);
+			if (message)
+				channel->send(_mailbox, id, std::move(*message));
+			else
+				channel->receive(_mailbox, id);
+			push(task);
+		}
+
+		void complete_shared_tasks()
+		{
+			if (_shared_tasks.empty())
+				return;
+			for (const auto &completed : _mailbox->take_completed())
+			{
+				const auto pending = _shared_tasks.find(completed.id);
+				worker_restore state;
+				std::optional<value> payload;
+				if (!std::holds_alternative<std::monostate>(completed.payload))
+					payload = restore(completed.payload, state);
+				finish_task(pending->second.task, std::move(payload),
+					completed.failed ? task_status::failed : task_status::finished);
+				_shared_tasks.erase(pending);
+			}
+		}
+
+		std::int64_t pop_shared_integer()
+		{
+			const auto item = pop_as<wide_integer>();
+			if (item.type != basetype_t::int64_)
+				invalid("parallel atomic expected int64");
+			return std::bit_cast<std::int64_t>(item.bits);
+		}
+
+		void push_shared_integer(std::int64_t item)
+		{
+			push(wide_integer{basetype_t::int64_, std::bit_cast<std::uint64_t>(item)});
+		}
+
+		void call_shared(standard_function function, std::uint32_t type_index)
+		{
+			using fn = standard_function;
+			switch (function)
+			{
+			case fn::parallel_channel_create: push(std::make_shared<parallel_channel>(pop_as<std::int32_t>())); break;
+			case fn::parallel_channel_send:
+			{
+				const auto message = pop();
+				const auto channel = pop_as<parallel_channel_ref>();
+				worker_snapshot state;
+				state.channel_message = true;
+				submit_channel_task(type_index, channel, snapshot(message, state));
+				break;
+			}
+			case fn::parallel_channel_receive: submit_channel_task(type_index, pop_as<parallel_channel_ref>(), {}); break;
+			case fn::parallel_channel_close: pop_as<parallel_channel_ref>()->close(); break;
+			case fn::parallel_atomic_create: push(std::make_shared<parallel_atomic>(pop_shared_integer())); break;
+			case fn::parallel_atomic_load: push_shared_integer(pop_as<parallel_atomic_ref>()->load()); break;
+			case fn::parallel_atomic_store:
+			{
+				const auto desired = pop_shared_integer();
+				pop_as<parallel_atomic_ref>()->store(desired);
+				break;
+			}
+			case fn::parallel_atomic_compare_exchange:
+			{
+				const auto desired = pop_shared_integer();
+				const auto expected = pop_shared_integer();
+				push(pop_as<parallel_atomic_ref>()->compare_exchange(expected, desired));
+				break;
+			}
+			case fn::parallel_atomic_add:
+			{
+				const auto amount = pop_shared_integer();
+				push_shared_integer(pop_as<parallel_atomic_ref>()->add(amount));
+				break;
+			}
+			default: invalid("unknown parallel shared operation");
+			}
+		}
+
 		void deliver_task(const task_storage &task)
 		{
-			if (task.status == task_status::failed)
+			if (task.status == task_status::failed || task.status == task_status::cancelled)
 				throw_exception(*task.result);
 			else if (task.result)
 				push(*task.result);
@@ -1871,6 +2651,8 @@ namespace
 		{
 			if (_active->generator)
 				invalid("a generator cannot await a task");
+			if (check_task_cancellation())
+				return;
 			auto *task = pop_as<task_ref>();
 			if (task == _active)
 				invalid("task cannot await itself");
@@ -1915,7 +2697,7 @@ namespace
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			if (_trace)
 				task->trace_id = _next_trace_id++;
-			task->frames.push_back({&target, 0,
+			task->frames.push_back({&target, target.code, _replacement, 0,
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
 			_slot_count += slots;
 			_active->stack.resize(base);
@@ -1950,9 +2732,10 @@ namespace
 				producer->status = task_status::finished;
 				return;
 			}
-			if (_generator_depth >= max_inheritance_depth)
-				invalid("generator nesting limit exceeded");
-			++_generator_depth;
+			unsigned depth = 1;
+			for (auto *caller = _active; caller->generator; caller = caller->generator->caller)
+				if (++depth > max_inheritance_depth)
+					invalid("generator nesting limit exceeded");
 			state.caller = _active;
 			state.closing = closing;
 			if (closing)
@@ -1975,7 +2758,6 @@ namespace
 			// A suspended generator keeps its frame when it is no longer an active GC root.
 			_active->trace([&](gc_node *child) { _heap.write_barrier(*_active, child); });
 			_active = caller;
-			--_generator_depth;
 			push(true);
 		}
 
@@ -1986,23 +2768,37 @@ namespace
 				invalid("array length cannot be negative");
 			const auto count = static_cast<std::size_t>(length);
 			prepare_allocation(std::max(std::size_t{1}, count), _array_slots, max_values, "array allocation limit exceeded");
+			push(make_array(index, count));
+		}
+
+		array_ref make_array(std::uint32_t index, std::size_t count)
+		{
 			const auto &layout = std::get<module::type_section::array_type>(_module._type.entries[index].info);
 			const auto type = read_type(_module, layout.type_index);
-			push(keep(std::make_unique<array_storage>(index, type, count, default_value(type), _array_slots)));
+			return _heap.make_movable_with_tail<array_storage>(_array_slots, std::max(std::size_t{1}, count),
+				managed_slots::bytes_for(count), index, type, default_value(type));
+		}
+
+		tuple_ref make_tuple(std::uint32_t index, std::span<const value> elements, std::span<const value> extra_roots = {})
+		{
+			const auto &layout = aggregate_elements(index);
+			const auto count = layout.size();
+			const auto slots = std::max(std::size_t{1}, count);
+			prepare_allocation(slots, _tuple_slots, max_values, "tuple allocation limit exceeded",
+				extra_roots.empty() ? elements : extra_roots);
+			for (std::size_t i = 0; i < count; ++i)
+				expect_type(_module, elements[i], read_type(_module, layout[i]));
+			return _heap.make_movable_with_tail<tuple_storage>(_tuple_slots, slots, managed_slots::bytes_for(count), index, elements);
 		}
 
 		void allocate_tuple(std::uint32_t index)
 		{
-			const auto &layout = aggregate_elements(index);
-			const auto count = layout.size();
+			const auto count = aggregate_elements(index).size();
 			if (count > _active->stack.size() - _active->frames.back().stack_base)
 				invalid("not enough operands to construct tuple");
-			prepare_allocation(count, _tuple_slots, max_values, "tuple allocation limit exceeded");
 			const auto base = _active->stack.size() - count;
 			const auto elements = std::span<const value>(_active->stack).subspan(base);
-			for (std::size_t i = 0; i < count; ++i)
-				expect_type(_module, elements[i], read_type(_module, layout[i]));
-			auto *tuple = keep(std::make_unique<tuple_storage>(index, elements, _tuple_slots));
+			const auto tuple = make_tuple(index, elements);
 			_active->stack.resize(base);
 			push(tuple);
 		}
@@ -2025,7 +2821,8 @@ namespace
 			const auto captures = std::span<const value>(_active->stack).subspan(base);
 			for (std::size_t i = 0; i < count; ++i)
 				expect_type(_module, captures[i], target.parameters[i]);
-			auto *closure = keep(std::make_unique<closure_storage>(type_index, target_index, captures, _closure_slots));
+			const auto closure = _heap.make_movable_with_tail<closure_storage>(_closure_slots, count + 1,
+				managed_slots::bytes_for(count), type_index, target_index, captures);
 			_active->stack.resize(base);
 			push(closure);
 		}
@@ -2064,38 +2861,194 @@ namespace
 			const auto slots = count + target.local_count;
 			if (_active->frames.size() >= max_frames || slots > max_values - _slot_count)
 				invalid("call stack limit exceeded");
-			if (_jit && call_jit(target, base))
+			if (_jit && _task_quantum == 0 && call_jit(target, base))
 				return;
 			if (_require_native_entry && _active == _root && _active->frames.empty())
 				invalid("entry function is not supported by LLVM JIT");
-			_active->frames.push_back({&target, base,
+			_active->frames.push_back({&target, target.code, _replacement, base,
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
 			_active->stack.resize(base);
 			_slot_count += slots;
 		}
 
-		jit_function compile_jit(const function &target, std::uint32_t index)
+		struct jit_string_input
 		{
-			const auto is_scalar = [](const value_type &type) {
-				return type == value_type{type.base} && (type.base == basetype_t::int32_ || type.base == basetype_t::bool_);
-			};
-			if ((!is_scalar(target.result) && target.result != value_type{basetype_t::void_}) ||
-				!std::all_of(target.parameters.begin(), target.parameters.end(), is_scalar))
-				return nullptr;
+			jit_string_view view;
+			string_value source;
+		};
 
-			std::vector<jit_instruction> instructions;
-			for (int pc = code_start; pc < static_cast<int>(target.code->size());)
+		struct jit_aggregate_input
+		{
+			std::vector<jit_value> elements;
+			jit_aggregate_view view{};
+		};
+
+		static void release_jit_value(jit_value item)
+		{
+			const auto address = static_cast<std::uintptr_t>(item.bits);
+			if (item.type == static_cast<std::uint64_t>(basetype_t::string_))
 			{
-				if (instructions.size() == jit_instruction_limit)
-					return nullptr;
-				const auto offset = static_cast<std::uint32_t>(pc);
-				const auto inst = decode_instruction(*target.code, pc);
-				instructions.push_back({offset, inst.op, inst.operand});
+				auto *view = reinterpret_cast<jit_string_view *>(address);
+				if (view->references != jit_string_view::borrowed && --view->references == 0)
+					std::free(view);
 			}
-			std::vector<basetype_t> parameters;
-			for (const auto &parameter : target.parameters)
-				parameters.push_back(parameter.base);
-			return _jit->compile(index, instructions, target.local_count, parameters, target.result.base);
+			else if (item.type >= jit_array_type_base)
+			{
+				auto *view = reinterpret_cast<jit_aggregate_view *>(address);
+				if (view->references != jit_string_view::borrowed && --view->references == 0)
+				{
+					if (item.type >= jit_tuple_type_base || view->element_type == static_cast<std::uint64_t>(basetype_t::string_))
+						for (std::uint64_t i = 0; i < view->size; ++i)
+							release_jit_value(view->data[i]);
+					std::free(view);
+				}
+			}
+		}
+
+		struct jit_inputs
+		{
+			std::map<std::pair<const void *, std::size_t>, jit_string_input> strings;
+			std::map<array_ref, jit_aggregate_input> arrays;
+			std::map<tuple_ref, jit_aggregate_input> tuples;
+			~jit_inputs()
+			{
+				for (const auto &[array, snapshot] : arrays)
+					if (snapshot.view.modified && snapshot.view.element_type == static_cast<std::uint64_t>(basetype_t::string_))
+						for (const auto element : snapshot.elements)
+							release_jit_value(element);
+			}
+		};
+
+		struct jit_decoded_references
+		{
+			std::map<const jit_string_view *, string_value> strings;
+			std::map<const jit_aggregate_view *, value> aggregates;
+			std::vector<value> roots;
+		};
+
+		struct jit_outputs
+		{
+			std::vector<jit_value> globals;
+			jit_value result{};
+
+			~jit_outputs()
+			{
+				for (const auto item : globals)
+					release_jit_value(item);
+				release_jit_value(result);
+			}
+		};
+
+		static jit_value encode_jit_value(const value &input, jit_inputs &inputs)
+		{
+			if (std::holds_alternative<std::monostate>(input))
+				return {};
+			if (const auto *integer = std::get_if<std::int32_t>(&input))
+				return {std::bit_cast<std::uint32_t>(*integer), static_cast<std::uint64_t>(basetype_t::int32_)};
+			if (const auto *wide = std::get_if<wide_integer>(&input))
+				return {wide->bits, static_cast<std::uint64_t>(wide->type)};
+			if (const auto *floating = std::get_if<floating_value>(&input))
+				return {std::bit_cast<std::uint64_t>(floating->number), static_cast<std::uint64_t>(floating->type)};
+			if (const auto *text = std::get_if<string_value>(&input))
+			{
+				const auto view = text->text();
+				const auto key = text->storage ? static_cast<const void *>(text->storage.node()) : view.data();
+				const auto [stored, inserted] = inputs.strings.try_emplace({key, view.size()});
+				auto &snapshot = stored->second;
+				if (inserted)
+				{
+					snapshot.source = *text;
+					snapshot.view = {.size = view.size(), .data = view.data(), .origin = &snapshot.source};
+				}
+				return {reinterpret_cast<std::uintptr_t>(&snapshot.view), static_cast<std::uint64_t>(basetype_t::string_)};
+			}
+			const auto aggregate = [&](auto reference, auto &snapshots, std::uint64_t tag, basetype_t element_type) {
+				const auto [stored, inserted] = snapshots.try_emplace(reference);
+				auto &snapshot = stored->second;
+				if (inserted)
+				{
+					const auto &elements = reference->elements;
+					snapshot.elements.reserve(elements.size());
+					for (const auto &element : elements)
+						snapshot.elements.push_back(encode_jit_value(element, inputs));
+					snapshot.view = {.size = elements.size(), .data = snapshot.elements.data(),
+						.element_type = static_cast<std::uint64_t>(element_type), .origin = &stored->first};
+				}
+				return jit_value{reinterpret_cast<std::uintptr_t>(&snapshot.view), tag + reference->type_index};
+			};
+			if (const auto *array = std::get_if<array_ref>(&input))
+				return aggregate(*array, inputs.arrays, jit_array_type_base, (*array)->element_type.base);
+			if (const auto *tuple = std::get_if<tuple_ref>(&input))
+				return aggregate(*tuple, inputs.tuples, jit_tuple_type_base, basetype_t::void_);
+			return {std::get<bool>(input), static_cast<std::uint64_t>(basetype_t::bool_)};
+		}
+
+		static value decode_jit_scalar(jit_value input)
+		{
+			const auto type = static_cast<basetype_t>(input.type);
+			if (type == basetype_t::void_)
+				return {};
+			if (type == basetype_t::int32_)
+				return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(input.bits));
+			if (type == basetype_t::bool_)
+				return input.bits != 0;
+			if (integer_format_of(type))
+				return wide_integer{type, input.bits};
+			if (floating_format_of(type))
+				return floating_value{type, std::bit_cast<double>(input.bits)};
+			invalid("unknown LLVM JIT scalar type");
+		}
+
+		value decode_jit_value(jit_value input, jit_decoded_references &copied)
+		{
+			const auto address = static_cast<std::uintptr_t>(input.bits);
+			if (input.type == static_cast<std::uint64_t>(basetype_t::string_))
+			{
+				const auto *text = reinterpret_cast<const jit_string_view *>(address);
+				if (text->origin)
+					return *static_cast<const string_value *>(text->origin);
+				if (text->size == 0)
+					return string_value{};
+				if (const auto existing = copied.strings.find(text); existing != copied.strings.end())
+					return existing->second;
+				// Both generated strings and native literals can outlive this compiled image.
+				const std::string_view view(text->data, static_cast<std::size_t>(text->size));
+				const string_value decoded{allocate_string(view, copied.roots)};
+				copied.roots.emplace_back(decoded);
+				return copied.strings.emplace(text, decoded).first->second;
+			}
+			if (input.type >= jit_array_type_base)
+			{
+				const auto *view = reinterpret_cast<const jit_aggregate_view *>(address);
+				const bool tuple = input.type >= jit_tuple_type_base;
+				if (view->origin)
+					return tuple ? value(*static_cast<const tuple_ref *>(view->origin)) : value(*static_cast<const array_ref *>(view->origin));
+				if (const auto existing = copied.aggregates.find(view); existing != copied.aggregates.end())
+					return existing->second;
+				const auto count = static_cast<std::size_t>(view->size);
+				if (tuple)
+				{
+					std::vector<value> fields;
+					fields.reserve(count);
+					for (std::size_t i = 0; i < count; ++i)
+						fields.push_back(decode_jit_value(view->data[i], copied));
+					const auto result = make_tuple(static_cast<std::uint32_t>(input.type - jit_tuple_type_base), fields, copied.roots);
+					copied.roots.emplace_back(result);
+					return copied.aggregates.emplace(view, result).first->second;
+				}
+				prepare_allocation(std::max(std::size_t{1}, count), _array_slots, max_values,
+					"array allocation limit exceeded", copied.roots);
+				const auto array = make_array(static_cast<std::uint32_t>(input.type - jit_array_type_base), count);
+				copied.roots.emplace_back(array);
+				copied.aggregates.emplace(view, array);
+				for (std::size_t i = 0; i < count; ++i)
+				{
+					auto element = decode_jit_value(view->data[i], copied);
+					write_managed(*array.node(), array->elements[i], std::move(element));
+				}
+				return array;
+			}
+			return decode_jit_scalar(input);
 		}
 
 		bool call_jit(const function &target, std::size_t base)
@@ -2103,40 +3056,110 @@ namespace
 			const auto index = static_cast<std::uint32_t>(&target - _functions.data());
 			auto &compiled = _jit_cache[index];
 			if (!compiled)
-				compiled = compile_jit(target, index);
-			if (!*compiled)
+				compiled = _jit->compile(current_module(), index);
+			if (!compiled->invoke)
 				return false;
 
-			std::vector<std::uint64_t> arguments;
+			std::vector<jit_value> arguments;
 			arguments.reserve(target.parameters.size());
+			jit_inputs inputs;
 			for (std::size_t i = base; i < _active->stack.size(); ++i)
 			{
-				const auto &argument = _active->stack[i];
-				if (const auto *integer = std::get_if<std::int32_t>(&argument))
-					arguments.push_back(jit_integer_tag | std::bit_cast<std::uint32_t>(*integer));
-				else
-					arguments.push_back(jit_boolean_tag | static_cast<std::uint32_t>(std::get<bool>(argument)));
+				arguments.push_back(encode_jit_value(_active->stack[i], inputs));
 			}
-			std::uint64_t encoded = 0;
-			switch ((*compiled)(arguments.data(), &encoded))
+			jit_outputs outputs;
+			outputs.globals.reserve(compiled->globals.size());
+			for (const auto global : compiled->globals)
+				outputs.globals.push_back(encode_jit_value(_globals[global], inputs));
+			jit_memory_usage memory{_string_bytes, _array_slots, _tuple_slots};
+			std::string output;
+			const auto remaining = std::min<std::size_t>(native_frame_limit, max_frames - _active->frames.size());
+			const auto depth = native_frame_limit - static_cast<std::uint32_t>(remaining);
+			const auto slots = std::min<std::size_t>(native_slot_limit, max_values - _slot_count);
+			const auto status = compiled->invoke(arguments.data(), &outputs.result, depth, static_cast<std::uint32_t>(slots),
+				outputs.globals.data(), &memory, &output);
+			const bool native_required = _require_native_entry && _active == _root && _active->frames.empty();
+			const auto write_output = [&] {
+				if (output.empty())
+					return;
+				_output << output;
+				if (!_output)
+					invalid("cannot write standard output");
+			};
+			if (!native_required && (status == jit_status::stack_limit || status == jit_status::string_limit ||
+				status == jit_status::output_limit || status == jit_status::array_limit || status == jit_status::tuple_limit))
+				return false;
+			if (status != jit_status::success)
+				write_output();
+			switch (status)
 			{
 			case jit_status::success: break;
 			case jit_status::uninitialized_local: invalid("read of uninitialized local slot");
+			case jit_status::uninitialized_global: invalid("read of uninitialized global variable");
+			case jit_status::const_global: invalid("cannot update a const global variable");
 			case jit_status::operand_type: invalid("unexpected operand type");
 			case jit_status::value_type: invalid("unexpected value type in bytecode");
 			case jit_status::overflow: invalid("int32 arithmetic overflow");
+			case jit_status::float16_overflow: invalid("float16 arithmetic overflow");
+			case jit_status::float32_overflow: invalid("float32 arithmetic overflow");
+			case jit_status::float64_overflow: invalid("float64 arithmetic overflow");
 			case jit_status::division_by_zero: invalid("division by zero");
 			case jit_status::remainder_by_zero: invalid("remainder by zero");
 			case jit_status::bad_shift: invalid("shift count must be between 0 and 31");
-			default: invalid("unknown LLVM JIT result status");
+			case jit_status::wide_shift: invalid("shift count is out of range for integer width");
+			case jit_status::string_limit: invalid("string allocation limit exceeded");
+			case jit_status::stack_limit: invalid("native call stack limit exceeded");
+			case jit_status::output_limit: invalid("native output limit exceeded");
+			case jit_status::output_error: invalid("cannot write standard output");
+			case jit_status::negative_array_length: invalid("array length cannot be negative");
+			case jit_status::array_limit: invalid("array allocation limit exceeded");
+			case jit_status::array_bounds: invalid("array index out of bounds");
+			case jit_status::tuple_limit: invalid("tuple allocation limit exceeded");
+			case jit_status::tuple_bounds: invalid("invalid tuple element index");
+			default:
+			{
+				const auto code = static_cast<std::uint32_t>(status);
+				const auto first = static_cast<std::uint32_t>(jit_status::integer_overflow_base);
+				if (code >= first)
+					if (const auto *format = integer_format_of(static_cast<basetype_t>(code - first)))
+						integer_overflow(*format);
+				invalid("unknown LLVM JIT result status");
 			}
-			_active->stack.resize(base);
-			const auto bits = static_cast<std::uint32_t>(encoded);
+			}
+			std::vector<value> decoded;
+			decoded.reserve(outputs.globals.size());
+			jit_decoded_references copied;
+			std::map<array_ref, std::vector<value>> mutations;
 			std::optional<value> result;
-			if (target.result.base == basetype_t::int32_)
-				result = std::bit_cast<std::int32_t>(bits);
-			else if (target.result.base == basetype_t::bool_)
-				result = bits != 0;
+			try
+			{
+				for (const auto item : outputs.globals)
+					decoded.push_back(decode_jit_value(item, copied));
+				if (target.result.base != basetype_t::void_)
+					result = decode_jit_value(outputs.result, copied);
+				for (const auto &[array, snapshot] : inputs.arrays)
+					if (snapshot.view.modified)
+					{
+						auto &elements = mutations[array];
+						elements.reserve(snapshot.elements.size());
+						for (const auto item : snapshot.elements)
+							elements.push_back(decode_jit_value(item, copied));
+					}
+			}
+			catch (const allocation_limit_error &)
+			{
+				if (!native_required)
+					return false;
+				write_output();
+				throw;
+			}
+			write_output();
+			for (auto &[array, elements] : mutations)
+				for (std::size_t i = 0; i < elements.size(); ++i)
+					write_managed(*array.node(), array->elements[i], std::move(elements[i]));
+			for (std::size_t i = 0; i < decoded.size(); ++i)
+				_globals[compiled->globals[i]] = decoded[i];
+			_active->stack.resize(base);
 			if (_active->frames.empty())
 				complete_task(std::move(result), task_status::finished);
 			else if (result)
@@ -2144,43 +3167,80 @@ namespace
 			return true;
 		}
 
+		static foreign_value encode_foreign_scalar(const value &input)
+		{
+			if (const auto *small = std::get_if<std::int32_t>(&input))
+				return {.integer = static_cast<std::uint64_t>(static_cast<std::int64_t>(*small))};
+			if (const auto *wide = std::get_if<wide_integer>(&input))
+				return {.integer = wide->bits};
+			if (const auto *boolean = std::get_if<bool>(&input))
+				return {.integer = *boolean};
+			if (const auto *floating = std::get_if<floating_value>(&input))
+				return {.number = floating->number};
+			const auto text = std::get<string_value>(input).text();
+			if (text.find('\0') != std::string_view::npos)
+				invalid("native C string arguments cannot contain NUL bytes");
+			return {.text = std::string(text)};
+		}
+
+		value decode_foreign_scalar(const foreign_value &returned, basetype_t type)
+		{
+			if (type == basetype_t::bool_)
+				return returned.integer != 0;
+			if (const auto *integer = integer_format_of(type))
+				return checked_integer(*integer, split_integer(*integer, returned.integer));
+			if (const auto *floating = floating_format_of(type))
+				return checked_floating(*floating, returned.number);
+			return string_value{allocate_string(returned.text)};
+		}
+
 		void call_foreign(const foreign_signature &signature, std::size_t base)
 		{
 			std::vector<foreign_value> arguments;
+			arguments.reserve(signature.parameters.size());
+			std::map<array_ref, std::vector<std::byte>> buffers;
 			for (std::size_t i = base; i < _active->stack.size(); ++i)
 			{
 				const auto &input = _active->stack[i];
-				if (const auto *small = std::get_if<std::int32_t>(&input))
-					arguments.push_back({.integer = static_cast<std::uint64_t>(static_cast<std::int64_t>(*small))});
-				else if (const auto *wide = std::get_if<wide_integer>(&input))
-					arguments.push_back({.integer = wide->bits});
-				else if (const auto *boolean = std::get_if<bool>(&input))
-					arguments.push_back({.integer = *boolean});
-				else if (const auto *floating = std::get_if<floating_value>(&input))
-					arguments.push_back({.number = floating->number});
-				else
+				const auto &type = signature.parameters[i - base];
+				if (type.byte_buffer)
 				{
-					const auto text = std::get<string_value>(input).text;
-					if (text.find('\0') != std::string_view::npos)
-						invalid("native C string arguments cannot contain NUL bytes");
-					arguments.push_back({.text = std::string(text)});
+					const auto array = std::get<array_ref>(input);
+					const auto [buffer, inserted] = buffers.try_emplace(array);
+					if (inserted)
+					{
+						buffer->second.reserve(array->elements.size());
+						for (const auto &element : array->elements)
+							buffer->second.push_back(static_cast<std::byte>(std::get<wide_integer>(element).bits));
+					}
+					arguments.push_back({.bytes = buffer->second});
 				}
+				else if (type.struct_index)
+				{
+					const auto &elements = std::get<tuple_ref>(input)->elements;
+					auto &fields = arguments.emplace_back().fields;
+					fields.reserve(elements.size());
+					for (const auto &field : elements)
+						fields.push_back(encode_foreign_scalar(field));
+				}
+				else
+					arguments.push_back(encode_foreign_scalar(input));
 			}
 			const auto returned = _foreign.call(signature, arguments);
+			for (const auto &[array, bytes] : buffers)
+				for (std::size_t i = 0; i < bytes.size(); ++i)
+					array->elements[i] = wide_integer{basetype_t::byte_, std::to_integer<std::uint64_t>(bytes[i])};
 			_active->stack.resize(base);
-			if (signature.result == basetype_t::void_)
-				return;
-			if (signature.result == basetype_t::bool_)
-				push(returned.integer != 0);
-			else if (const auto *integer = integer_format_of(signature.result))
-				push(checked_integer(*integer, split_integer(*integer, returned.integer)));
-			else if (const auto *floating = floating_format_of(signature.result))
-				push(checked_floating(*floating, returned.number));
-			else
+			if (signature.result.struct_index)
 			{
-				auto *storage = allocate_string(returned.text, {});
-				push(string_value{storage->text, storage});
+				std::vector<value> fields;
+				fields.reserve(returned.fields.size());
+				for (std::size_t i = 0; i < returned.fields.size(); ++i)
+					fields.push_back(decode_foreign_scalar(returned.fields[i], signature.result.fields[i]));
+				push(make_tuple(*signature.result.struct_index, fields));
 			}
+			else if (signature.result.scalar != basetype_t::void_)
+				push(decode_foreign_scalar(returned, signature.result.scalar));
 		}
 
 		void push(value input)
@@ -2228,10 +3288,10 @@ namespace
 					invalid("standard library expected float64");
 				return number.number;
 			}
-			case standard_type::string_: return std::string(pop_as<string_value>().text);
+			case standard_type::string_: return std::string(pop_as<string_value>().text());
 			case standard_type::bytes:
 			{
-				const auto *array = pop_as<array_ref>();
+				const auto array = pop_as<array_ref>();
 				if (array->element_type != value_type{basetype_t::byte_})
 					invalid("standard library expected byte[]");
 				std::vector<std::byte> bytes;
@@ -2242,72 +3302,180 @@ namespace
 			}
 			case standard_type::strings:
 			{
-				const auto *array = pop_as<array_ref>();
+				const auto array = pop_as<array_ref>();
 				if (array->element_type != value_type{basetype_t::string_})
 					invalid("standard library expected string[]");
 				std::vector<std::string> strings;
 				strings.reserve(array->elements.size());
 				for (const auto &element : array->elements)
-					strings.emplace_back(std::get<string_value>(element).text);
+					strings.emplace_back(std::get<string_value>(element).text());
 				return strings;
 			}
 			default: invalid("unexpected standard library argument");
 			}
 		}
 
-		string_value standard_string(std::string_view text)
+		string_value standard_string(std::string_view text, std::span<const value> roots = {})
 		{
-			auto *storage = allocate_string(text, {});
-			return {storage->text, storage};
+			return string_value{allocate_string(text, roots)};
 		}
 
-		void push_standard(const standard_value &result, std::uint32_t array_type)
+		template<typename T>
+		array_ref standard_array_value(const std::vector<T> &items, std::uint32_t type_index,
+			std::span<const value> extra_roots = {})
 		{
-			std::visit([&](const auto &item) {
-				using T = std::decay_t<decltype(item)>;
-				if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::int32_t>)
-					push(item);
-				else if constexpr (std::is_same_v<T, std::int64_t>)
-					push(wide_integer{basetype_t::int64_, std::bit_cast<std::uint64_t>(item)});
-				else if constexpr (std::is_same_v<T, double>)
-					push(floating_value{basetype_t::float64_, item});
-				else if constexpr (std::is_same_v<T, std::string>)
-					push(standard_string(item));
-				else if constexpr (!std::is_same_v<T, std::monostate>)
+			prepare_allocation(std::max(std::size_t{1}, items.size()), _array_slots, max_values,
+				"array allocation limit exceeded", extra_roots);
+			const auto array = make_array(type_index, items.size());
+			if constexpr (std::is_same_v<T, std::byte>)
+			{
+				for (std::size_t i = 0; i < items.size(); ++i)
+					array->elements[i] = wide_integer{basetype_t::byte_, std::to_integer<unsigned char>(items[i])};
+			}
+			else
+			{
+				std::vector<value> roots(extra_roots.begin(), extra_roots.end());
+				roots.push_back(array);
+				for (std::size_t i = 0; i < items.size(); ++i)
 				{
-					if (item.size() > max_values)
-						invalid("standard library array exceeds element limit");
-					push(static_cast<std::int32_t>(item.size()));
-					allocate_array(array_type);
-					const auto array = std::get<array_ref>(_active->stack.back());
-					for (std::size_t i = 0; i < item.size(); ++i)
-					{
-						if constexpr (std::is_same_v<T, std::vector<std::byte>>)
-							array->elements[i] = wide_integer{basetype_t::byte_, std::to_integer<unsigned char>(item[i])};
-						else
-							write_managed(*array, array->elements[i], standard_string(item[i]));
-					}
+					const auto element = standard_string(items[i], roots);
+					write_managed(*array.node(), array->elements[i], element);
 				}
-			}, result);
+			}
+			return array;
 		}
 
-		void call_standard(std::uint32_t id, std::uint32_t array_type)
+		template<typename T>
+		std::optional<value> standard_result_value(const T &item, std::uint32_t type_index)
 		{
+			if constexpr (std::is_same_v<T, std::monostate>)
+				return std::nullopt;
+			else if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::int32_t>)
+				return item;
+			else if constexpr (std::is_same_v<T, std::int64_t>)
+				return wide_integer{basetype_t::int64_, std::bit_cast<std::uint64_t>(item)};
+			else if constexpr (std::is_same_v<T, double>)
+				return floating_value{basetype_t::float64_, item};
+			else if constexpr (std::is_same_v<T, std::string>)
+				return standard_string(item);
+			else if constexpr (std::is_same_v<T, udp_datagram>)
+			{
+				const value data = standard_array_value(item.data, aggregate_elements(type_index).front());
+				const auto address = standard_string(item.address, std::span(&data, 1));
+				const std::array<value, 3> fields{data, address, item.port};
+				return make_tuple(type_index, fields);
+			}
+			else if constexpr (std::is_same_v<T, http_response>)
+			{
+				const auto &layout = aggregate_elements(type_index);
+				const value headers = standard_array_value(item.headers, layout[1]);
+				const value body = standard_array_value(item.body, layout[2], std::span(&headers, 1));
+				const std::array<value, 3> fields{item.status, headers, body};
+				return make_tuple(type_index, fields);
+			}
+			else
+				return standard_array_value(item, type_index);
+		}
+
+		void call_standard(std::uint32_t id, std::uint32_t type_index)
+		{
+			const auto function = static_cast<standard_function>(id);
+			if (function == standard_function::enter_task_critical || function == standard_function::leave_task_critical)
+			{
+				auto &depth = active_coroutine()->critical_depth;
+				if (function == standard_function::enter_task_critical)
+					++depth;
+				else if (depth != 0)
+					--depth;
+				else
+					invalid("parallel critical scope is not active");
+				return;
+			}
+			if (function == standard_function::set_task_quantum)
+			{
+				const auto instructions = pop_as<std::int32_t>();
+				if (instructions < 0)
+					throw_exception(standard_string("task quantum cannot be negative"));
+				else
+					_task_quantum = static_cast<std::uint32_t>(instructions);
+				return;
+			}
+			if (function >= standard_function::parallel_channel_create && function <= standard_function::parallel_atomic_add)
+			{
+				try
+				{
+					call_shared(function, type_index);
+				}
+				catch (const std::runtime_error &error)
+				{
+					throw_exception(standard_string(error.what()));
+				}
+				return;
+			}
+			if (function == standard_function::create_signal)
+			{
+				prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+				auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+				task->is_signal = true;
+				push(task);
+				return;
+			}
+			if (function == standard_function::notify_signal)
+			{
+				auto *task = pop_as<task_ref>();
+				if (!task->is_signal)
+					invalid("expected a scheduler signal");
+				if (task->status == task_status::pending)
+					finish_task(task, {}, task_status::finished);
+				return;
+			}
+			if (function == standard_function::cancel_task)
+			{
+				push(cancel_task(pop_as<task_ref>()));
+				return;
+			}
+			if (function == standard_function::run_parallel)
+			{
+				try
+				{
+					submit_parallel_task(type_index, pop_as<closure_ref>());
+				}
+				catch (const std::runtime_error &error)
+				{
+					throw_exception(standard_string(error.what()));
+				}
+				return;
+			}
 			const auto signature = standard_functions[id].arguments();
-			std::array<standard_value, 3> arguments;
+			std::array<standard_value, max_standard_arguments> arguments;
 			for (auto i = signature.size(); i != 0; --i)
 				arguments[i - 1] = pop_standard(signature[i - 1]);
 			standard_value result;
 			try
 			{
-				result = _standard_library.invoke(static_cast<standard_function>(id), std::span(arguments).first(signature.size()));
+				if (standard_functions[id].asynchronous)
+				{
+					const auto args = std::span(arguments).first(signature.size());
+					if (function == standard_function::http_request)
+						submit_http_task(type_index, args);
+					else
+						submit_socket_task(function, type_index, args);
+					return;
+				}
+				if (function == standard_function::tcp_send || function == standard_function::tcp_shutdown_write)
+					check_socket_write(std::get<std::int32_t>(arguments[0]));
+				if (function == standard_function::reload_module)
+					result = reload_module(std::get<std::string>(arguments[0]));
+				else
+					result = _standard_library.invoke(function, std::span(arguments).first(signature.size()));
 			}
 			catch (const std::runtime_error &error)
 			{
 				throw_exception(standard_string(error.what()));
 				return;
 			}
-			push_standard(result, array_type);
+			if (auto payload = std::visit([&](const auto &item) { return standard_result_value(item, type_index); }, result))
+				push(std::move(*payload));
 		}
 
 		void stringify()
@@ -2330,22 +3498,24 @@ namespace
 				text = std::to_string(item->number);
 			else
 				invalid("unsupported value in string interpolation");
-			auto *storage = allocate_string(text, {});
-			push(string_value{storage->text, storage});
+			push(string_value{allocate_string(text)});
 		}
 
 		void concatenate()
 		{
 			const auto right = pop_as<string_value>();
 			const auto left = pop_as<string_value>();
-			if (left.text.empty() || right.text.empty())
+			const auto left_size = left.text().size();
+			const auto right_size = right.text().size();
+			if (left_size == 0 || right_size == 0)
 			{
-				push(left.text.empty() ? right : left);
+				push(left_size == 0 ? right : left);
 				return;
 			}
 			const std::array<value, 2> operands{left, right};
-			auto *storage = allocate_string(left.text, right.text, operands);
-			push(string_value{storage->text, storage});
+			const auto bytes = left_size + right_size;
+			prepare_allocation(bytes, _string_bytes, module::max_file_size, "string allocation limit exceeded", operands);
+			push(string_value{_heap.make_movable_with_tail<string_storage>(_string_bytes, bytes, bytes, left.text(), right.text())});
 		}
 
 		void convert_integer(const integer_format &target)
@@ -2536,6 +3706,9 @@ namespace
 		}
 
 		const module &_module;
+		std::shared_ptr<const module> _replacement;
+		std::optional<std::vector<std::byte>> _reload_signature;
+		std::filesystem::path _module_directory;
 		std::ostream &_output;
 		std::ostream *_trace;
 		std::vector<std::string_view> _function_names;
@@ -2544,7 +3717,7 @@ namespace
 		standard_library _standard_library;
 		std::vector<function> _functions;
 		std::unique_ptr<jit_compiler> _jit;
-		std::vector<std::optional<jit_function>> _jit_cache;
+		std::vector<std::optional<jit_entry>> _jit_cache;
 		bool _require_native_entry = false;
 		std::vector<bool> _abstract_classes;
 		std::vector<bool> _public_fields;
@@ -2555,7 +3728,7 @@ namespace
 		std::size_t _closure_slots = 0;
 		std::size_t _task_slots = 0;
 		std::size_t _slot_count = 0;
-		std::size_t _generator_depth = 0;
+		std::uint32_t _task_quantum = 0;
 		gc_heap _heap;
 		std::size_t _allocation_debt = 0;
 		std::size_t _collection_threshold = 1024;
@@ -2569,17 +3742,32 @@ namespace
 		std::multimap<std::chrono::steady_clock::time_point, task_ref> _timers;
 		std::unique_ptr<async_file_io> _file_io;
 		std::map<std::uint64_t, task_ref> _file_tasks;
+		std::deque<std::pair<task_ref, socket_operation>> _socket_tasks;
+		http_client _http;
+		std::map<std::uint64_t, task_ref> _http_tasks;
+		std::stop_token _worker_stop;
+		bool _worker_interrupted = false;
+		std::map<std::uint64_t, task_ref> _parallel_tasks;
+		std::unique_ptr<parallel_workers> _workers;
+		struct shared_operation
+		{
+			parallel_channel_ref channel;
+			task_ref task;
+		};
+		std::shared_ptr<parallel_mailbox> _mailbox;
+		std::map<std::uint64_t, shared_operation> _shared_tasks;
+		std::uint64_t _next_shared_task = 0;
 	};
 }
 
 std::int32_t x::execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
 	execution_mode mode)
 {
-	return interpreter(mod, output, module_directory, mode).run();
+	return interpreter(mod, output, module_directory).run(mode);
 }
 
 std::int32_t x::trace_execution(const module &mod, std::ostream &output, std::ostream &trace,
 	const std::filesystem::path &module_directory)
 {
-	return interpreter(mod, output, module_directory, execution_mode::interpreted, &trace).run();
+	return interpreter(mod, output, module_directory, &trace).run(execution_mode::interpreted);
 }

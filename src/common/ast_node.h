@@ -332,9 +332,15 @@ namespace x
 	class template_declaration : public declaration
 	{
 	public:
+		struct parameter
+		{
+			std::shared_ptr<x::type_node> name;
+			std::vector<std::shared_ptr<x::type_node>> bounds;
+		};
+
 		template_declaration(size_t line, size_t column) : declaration(x::astnode_t::template_declaration, line, column) {}
 		std::string name;
-		std::vector<std::shared_ptr<x::type_node>> types;
+		std::vector<parameter> parameters;
 		std::shared_ptr<x::function_declaration> function;
 		std::shared_ptr<x::declaration> nominal;
 		std::shared_ptr<x::type_node> base_class;

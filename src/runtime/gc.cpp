@@ -1,6 +1,25 @@
 #include "gc.h"
 
 #include <algorithm>
+#include <cassert>
+
+void x::gc_space::reserve(std::size_t bytes)
+{
+	if (bytes == 0 || (!_blocks.empty() && bytes <= _blocks.back().remaining))
+		return;
+	const auto capacity = std::max(bytes, std::size_t{64 * 1024});
+	_blocks.push_back({std::unique_ptr<std::byte[]>(new std::byte[capacity]), capacity});
+}
+
+void *x::gc_space::take(std::size_t bytes) noexcept
+{
+	auto &block = _blocks.back();
+	assert(bytes <= block.remaining);
+	auto *result = block.data.get() + block.used;
+	block.used += bytes;
+	block.remaining -= bytes;
+	return result;
+}
 
 x::gc_node::gc_node(std::size_t &used, std::size_t cost) : _used(used), _cost(cost)
 {
@@ -53,12 +72,40 @@ void x::gc_heap::collect(const std::function<void(const gc_visitor &)> &roots, b
 		current->trace(mark);
 	}
 
+	std::size_t young_bytes = 0;
+	std::size_t old_bytes = 0;
+	std::size_t promotions = 0;
+	for (const auto &node : _young)
+		if (node->_marked)
+		{
+			if (node->_survivals == 0)
+				young_bytes += node->relocation_size();
+			else
+			{
+				old_bytes += node->relocation_size();
+				++promotions;
+			}
+		}
+	if (full)
+		for (const auto &node : _old)
+			if (node->_marked)
+				old_bytes += node->relocation_size();
+	gc_space compacted_young;
+	gc_space compacted_old;
+	auto &old_target = full ? compacted_old : _old_space;
+	// Reserve destinations before moving any survivor. Anchors stay in place during compaction.
+	compacted_young.reserve(young_bytes);
+	old_target.reserve(old_bytes);
+	if (_old.size() + promotions > _old.capacity())
+		_old.reserve(std::max(_old.size() + promotions, _old.capacity() + _old.capacity() / 2));
+
 	if (full)
 	{
 		_remembered.clear();
 		std::erase_if(_old, [](const auto &node) { return !node->_marked; });
 		for (const auto &node : _old)
 		{
+			node->relocate(old_target);
 			node->_marked = false;
 			node->_remembered = false;
 		}
@@ -77,17 +124,22 @@ void x::gc_heap::collect(const std::function<void(const gc_visitor &)> &roots, b
 		node->_marked = false;
 		if (++node->_survivals >= 2)
 		{
+			node->relocate(old_target);
 			node->_old = true;
 			_old.push_back(std::move(node));
 		}
 		else
 		{
+			node->relocate(compacted_young);
 			if (kept != i)
 				_young[kept] = std::move(node);
 			++kept;
 		}
 	}
 	_young.resize(kept);
+	_young_space = std::move(compacted_young);
+	if (full)
+		_old_space = std::move(compacted_old);
 
 	for (std::size_t i = full ? 0 : previously_old; i < _old.size(); ++i)
 		remember_young_edges(*_old[i]);

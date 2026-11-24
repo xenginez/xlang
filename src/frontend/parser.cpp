@@ -205,7 +205,7 @@ std::shared_ptr<x::ast_node> x::parser::parse_import_node()
 					error("expected identifier for architecture in import options");
 					break;
 				}
-			} while (match(x::operator_t::or_));
+			} while (match(x::operator_t::bitor_));
 		}
 		else if (key == "version")
 		{
@@ -248,7 +248,7 @@ std::shared_ptr<x::ast_node> x::parser::parse_import_node()
 					error("expected identifier for platform in import options");
 					break;
 				}
-			} while (match(x::operator_t::or_));
+			} while (match(x::operator_t::bitor_));
 		}
 		else
 		{
@@ -1080,7 +1080,20 @@ std::shared_ptr<x::declaration> x::parser::parse_template_declaration()
 			error("expected type parameter in template declaration");
 			break;
 		}
-		template_node->types.push_back(type_param);
+		auto &parameter = template_node->parameters.emplace_back(x::template_declaration::parameter{std::move(type_param), {}});
+		if (match(x::operator_t::colon_))
+		{
+			do
+			{
+				auto bound = parse_type_node();
+				if (!bound)
+				{
+					error("expected a type bound for the template parameter");
+					return template_node;
+				}
+				parameter.bounds.push_back(std::move(bound));
+			} while (match(x::operator_t::bitand_));
+		}
 	} while (match(x::operator_t::comma_));
 
 	if (!match(x::operator_t::gre_))

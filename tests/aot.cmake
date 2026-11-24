@@ -11,12 +11,19 @@ function(run expected_code expected_error)
 		ENCODING UTF-8
 		TIMEOUT 45
 	)
-	if(NOT code STREQUAL expected_code OR NOT error MATCHES "${expected_error}")
+	if(NOT code STREQUAL expected_code OR NOT error MATCHES "${expected_error}" OR
+		(DEFINED expected_output AND NOT output STREQUAL expected_output))
 		message(FATAL_ERROR "Command failed: ${ARGN}\nExit: ${code}\nOutput: ${output}\nError: ${error}")
 	endif()
 endfunction()
 
 file(WRITE "${work}/math.x" [=[
+var calls: int32 = 0;
+public var const ready: bool = true;
+public var const bias: int32 = 6;
+
+public func next() -> int32 { calls += 1; return calls; }
+
 public func fib(n: int32) -> int32 {
 	if (n < 2) { return n; }
 	return fib(n - 1) + fib(n - 2);
@@ -24,18 +31,121 @@ public func fib(n: int32) -> int32 {
 ]=])
 file(WRITE "${work}/program.x" [=[
 import "./math.x" as math;
+var first: int32 = math.next();
 func main() -> int32 {
+	if (!math.ready || first != 1 || math.next() != 2 || math.next() != 3) { return 2; }
 	var sum = 0;
 	foreach (i : 0..6) { sum += i; }
-	return math.fib(8) + sum + 6;
+	return math.fib(8) + sum + math.bias;
 }
 ]=])
 file(WRITE "${work}/failure.x" [=[
 func divide(n: int32) -> int32 { return 42 / n; }
 func main() -> int32 { return divide(0); }
 ]=])
+file(WRITE "${work}/binary-dependency.x" [=[
+import "./math.xmod", type=module as math;
+public func answer() -> int32 {
+	if (!math.ready || math.next() != 1 || math.next() != 2) { return 2; }
+	return math.fib(8) + math.bias + 15;
+}
+]=])
+file(WRITE "${work}/binary.x" [=[
+import "./binary-dependency.xmod", type=module as dependency;
+func main() -> int32 { return dependency.answer(); }
+]=])
+file(WRITE "${work}/floating.x" [=[
+var scale: float64 = 1.25;
+func apply(input: float32) -> float64 { return cast<float64>(input) * scale; }
+func product(a: uint64, b: uint64) -> uint64 { return a * b; }
+func half(value: float64) -> float16 { return cast<float16>(value); }
+func main() -> int32 {
+	var zero: float32 = 0.0;
+	if (zero != -zero || apply(34.0) != 42.5 || product(9223372036854775807, 2) != 18446744073709551614) { return 2; }
+	if (half(1.00048828125) != 1.0) { return 3; }
+	return cast<int32>(apply(34.0));
+}
+]=])
+file(WRITE "${work}/uninitialized.x" [=[
+var first: int32 = readSecond();
+var second: int32 = 42;
+func readSecond() -> int32 { return second; }
+func main() -> int32 { return first; }
+]=])
 file(WRITE "${work}/unsupported.x" [=[
-func main() -> int32 { var text = "requires runtime strings"; return 42; }
+func main() -> int32 { var items: int32[][] = [[42]]; return items[0][0]; }
+]=])
+file(WRITE "${work}/arrays.x" [=[
+var shared = [0, 0];
+var initialAlias = shared;
+func update(values: int32[]) -> int32[] { values[1] = 42; return values; }
+func main() -> int32 {
+	var values = [1, 2];
+	var alias = update(values);
+	var flags = new bool[](3);
+	var reals: float64[] = [0.5, -0.25];
+	if (values != alias || len(flags) != 3 || flags[2] || reals[1] != -0.25) { return 2; }
+	var empty: uint64[] = [];
+	if (len(empty) != 0 || empty == new uint64[](0)) { return 3; }
+	var labels = new string[](2);
+	if (labels[0] != "") { return 6; }
+	labels[0] = "标签" + "一";
+	labels[1] = labels[0];
+	labels[0] += "修改";
+	if (labels[0] != "标签一修改" || labels[1] != "标签一") { return 7; }
+	for (var i = 0; i < 200; i++) {
+		var temporary = new int32[](8192);
+		temporary[8191] = i;
+		if (temporary[8191] != i) { return 4; }
+	}
+	shared = values;
+	if (shared != alias || shared == initialAlias || initialAlias[1] != 0) { return 5; }
+	return shared[1];
+}
+]=])
+file(WRITE "${work}/array-failure.x" [=[
+func main() -> int32 { var items = [42]; return items[-1]; }
+]=])
+file(WRITE "${work}/tuples.x" [=[
+struct Point { x: int32; label: string; offset: float64; }
+var origin = Point(40, "起" + "点", -0.0);
+func summarize(point: Point) -> int32, string, bool {
+	point.x += 2;
+	return point.x, point.label, point.offset == 0.0;
+}
+func main() -> int32 {
+	var result = summarize(origin);
+	if (result != (42, "起点", true) || origin.x != 40) { return 1; }
+	var n = 0;
+	var label = "";
+	var valid = false;
+	tuple(n, label, valid) = result;
+	if (!valid || label != "起点") { return 2; }
+	var negative: float64 = -0.0;
+	if ((negative, "same") != (0.0, "same")) { return 3; }
+	return n;
+}
+]=])
+file(WRITE "${work}/strings.x" [=[
+import "std.io" as io;
+var text = "中文";
+func echo(value: string) -> string { return value; }
+func join(a: string, b: string) -> string { return a + b; }
+func main() -> int32 {
+	if (echo(text) != "中文" || echo("") != "" || echo(text) == "中英") { return 2; }
+	text = join(echo("更"), "新");
+	var i = 0;
+	while (i < 1000000) {
+		text = join("使累计分配量超过", "每次调用的字符串容量");
+		i += 1;
+	}
+	if (text != "使累计分配量超过每次调用的字符串容量") { return 4; }
+	text = join("更", join("", echo("新")));
+	if (text != "更新") { return 3; }
+	io.print(text);
+	io.println("完成");
+	return 42;
+}
 ]=])
 
 if(WIN32)
@@ -44,7 +154,17 @@ else()
 	set(object_ext o)
 endif()
 run(0 "^$" "${XC}" --aot program.x)
+run(0 "^$" "${XC}" --library math.x)
+run(0 "^$" "${XC}" --library binary-dependency.x)
+run(1 "output path refers to an imported library module" "${XC}" --aot binary.x -o math.xmod)
+run(0 "^$" "${XC}" --aot binary.x)
+run(0 "^$" "${XC}" --aot floating.x)
+run(0 "^$" "${XC}" --aot strings.x)
+run(0 "^$" "${XC}" --aot arrays.x)
+run(0 "^$" "${XC}" --aot array-failure.x)
+run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
+run(0 "^$" "${XC}" --aot uninitialized.x)
 run(1 "unsupported native bytecode" "${XC}" --aot unsupported.x)
 if(EXISTS "${work}/unsupported.${object_ext}")
 	message(FATAL_ERROR "An unsupported program produced a native object")
@@ -53,7 +173,7 @@ endif()
 set(link_project [=[
 cmake_minimum_required(VERSION 3.14)
 project(xlang_native_fixture C)
-foreach(name IN ITEMS program failure)
+foreach(name IN ITEMS program binary floating strings arrays array-failure tuples failure uninitialized)
 	set_source_files_properties("${name}.@object_ext@" PROPERTIES EXTERNAL_OBJECT TRUE)
 	add_executable(${name} "${name}.@object_ext@")
 	set_target_properties(${name} PROPERTIES LINKER_LANGUAGE C)
@@ -72,6 +192,22 @@ endif()
 run(0 "" "${CMAKE_COMMAND}" -S . -B linked ${generator_args})
 run(0 "" "${CMAKE_COMMAND}" --build linked --config "${CONFIG}")
 file(READ "${work}/linked/program-${CONFIG}.txt" program)
+file(READ "${work}/linked/binary-${CONFIG}.txt" binary)
+file(READ "${work}/linked/floating-${CONFIG}.txt" floating)
+file(READ "${work}/linked/strings-${CONFIG}.txt" strings)
+file(READ "${work}/linked/arrays-${CONFIG}.txt" arrays)
+file(READ "${work}/linked/array-failure-${CONFIG}.txt" array_failure)
+file(READ "${work}/linked/tuples-${CONFIG}.txt" tuples)
 file(READ "${work}/linked/failure-${CONFIG}.txt" failure)
+file(READ "${work}/linked/uninitialized-${CONFIG}.txt" uninitialized)
 run(42 "^$" "${program}")
+run(42 "^$" "${binary}")
+run(42 "^$" "${floating}")
+set(expected_output "更新完成\n")
+run(42 "^$" "${strings}")
+unset(expected_output)
+run(42 "^$" "${arrays}")
+run(1 "^$" "${array_failure}")
+run(42 "^$" "${tuples}")
 run(1 "^$" "${failure}")
+run(1 "^$" "${uninitialized}")

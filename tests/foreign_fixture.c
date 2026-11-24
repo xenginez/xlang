@@ -34,3 +34,31 @@ EXPORT const char *echo_text(const char *text)
 {
 	return text;
 }
+
+EXPORT int32_t edit_bytes(uint8_t *first, uint8_t *second, int32_t count)
+{
+	if (count == 0)
+		return first == 0 && second == 0;
+	if (count != 2 || first[0] != 0 || first[1] != 255)
+		return -1;
+	first[0] = 42;
+	second[1] = 0;
+	return first == second;
+}
+
+struct measurement
+{
+	uint8_t tag;
+	double number;
+	int16_t change;
+	uint8_t valid;
+};
+
+EXPORT struct measurement update_measurement(struct measurement item, int32_t increment)
+{
+	item.valid = item.valid && item.tag == 17 && item.change == -5;
+	item.tag = 42;
+	item.number += increment;
+	item.change *= 2;
+	return item;
+}

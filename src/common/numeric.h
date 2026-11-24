@@ -81,6 +81,11 @@ namespace x
 			type == basetype_t::float32_ || type == basetype_t::float64_;
 	}
 
+	constexpr bool foreign_struct_field(basetype_t type)
+	{
+		return type != basetype_t::string_ && foreign_scalar(type);
+	}
+
 	inline std::optional<double> round_floating(const floating_format &format, double value)
 	{
 		if (!std::isfinite(value))
