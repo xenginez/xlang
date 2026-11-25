@@ -8,6 +8,7 @@
 #include <tuple>
 
 #include "common/bytecode.h"
+#include "common/library_version.h"
 #include "common/module_file.h"
 #include "common/module_interface.h"
 
@@ -230,6 +231,7 @@ namespace
 		struct library
 		{
 			bool visiting = true;
+			std::string version;
 			std::map<symbol_key, std::uint32_t> functions;
 			std::map<std::string, std::pair<module_global_signature, std::uint32_t>> globals;
 			std::map<std::string, std::pair<module_type_ref, std::uint32_t>> enums;
@@ -255,6 +257,7 @@ namespace
 			if (size > 4 * module::max_file_size - _decoded_size)
 				throw std::runtime_error("linked xlang modules exceed 64 MiB");
 			_decoded_size += size;
+			result.version = read_library_version(*input);
 			module_interface_reader reader(*input, _type_pool, path);
 			const auto exports = reader.exports();
 			const auto imports = resolve_imports(*input, path, depth, reader);
@@ -292,6 +295,7 @@ namespace
 			if (input._version != module_version || !input._data.entries.empty())
 				throw std::runtime_error("unsupported xlang module version or data section");
 			bindings result;
+			const auto requirements = read_version_requirements(input);
 			for (const auto &import : input._import.modules)
 			{
 				const auto &name = input._string.strings.at(import.name);
@@ -301,6 +305,11 @@ namespace
 						throw std::runtime_error("unsupported imported module version");
 					const auto dependency = (path.parent_path() / relative_module_path(name)).lexically_normal();
 					const auto &symbols = load_library(dependency, depth + 1);
+					const auto [first, last] = requirements.equal_range(name);
+					for (auto required = first; required != last; ++required)
+						if (!library_version_matches(symbols.version, required->second))
+							throw std::runtime_error("library requires version '" + required->second + "', found '" +
+								(symbols.version.empty() ? "unversioned" : symbols.version) + "'");
 					for (const auto &item : import.entries)
 					{
 						using kind = module::import_section::import_t;

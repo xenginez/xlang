@@ -7,6 +7,7 @@
 #include "backend/escape_analysis.h"
 #include "build_fingerprint.h"
 #include "common/bytecode.h"
+#include "common/library_version.h"
 #include "common/module_file.h"
 #include "common/module_interface.h"
 #include "compiler_build_id.h"
@@ -57,6 +58,7 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		fingerprint.add(XLANG_COMPILER_ID);
 		fingerprint.add(options.library ? "library" : "application");
 		fingerprint.add(options.entry);
+		fingerprint.add(options.library_version);
 		fingerprint.add_path(directory);
 	}
 	const auto sources = load_source_modules(input, display_name, options.environment,
@@ -80,6 +82,13 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		const auto mir = generate_mir(*hir);
 		eliminate_nonescaping_aggregates(*mir);
 		result.bytecode = generate_bytecode(*mir);
+		write_library_version(result.bytecode, options.library_version);
+		library_version_requirements requirements;
+		for (const auto &source : sources)
+			for (const auto &[alias, binary] : source.binary_libraries)
+				for (const auto &constraint : binary.version_requirements)
+					requirements.emplace(binary.runtime_path, constraint);
+		write_version_requirements(result.bytecode, requirements);
 		if (options.previous_output)
 			result.bytecode._custom.entries.push_back({std::string(fingerprint_section), std::move(key)});
 	}

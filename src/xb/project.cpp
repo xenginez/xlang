@@ -102,8 +102,6 @@ x::project_config x::load_project(const std::filesystem::path &manifest, const s
 		if (file.extension() != ".xproj" && file.extension() != ".xmod")
 			throw std::runtime_error("expected a .xproj or .xmod path for '" + setting + "'");
 		const auto version = read_string(fields, "version", setting + ".version");
-		if (file.extension() == ".xmod" && !version.empty())
-			throw std::runtime_error("version checks require a .xproj dependency for '" + setting + "'");
 		config.dependencies.emplace(key, project_dependency{(directory / file).lexically_normal(), version});
 	}
 	return config;

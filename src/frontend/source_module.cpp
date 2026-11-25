@@ -11,6 +11,7 @@
 #endif
 
 #include "common/bytecode.h"
+#include "common/library_version.h"
 #include "common/module_file.h"
 #include "build_fingerprint.h"
 #include "compiler.h"
@@ -113,7 +114,14 @@ namespace
 			bool visiting;
 		};
 
-		source_module::binary_import load_library(const std::filesystem::path &path, const module *artifact = nullptr)
+		struct library_record
+		{
+			std::shared_ptr<const module_library_interface> exports;
+			std::string version;
+		};
+
+		source_module::binary_import load_library(const std::filesystem::path &path, const module *artifact = nullptr,
+			std::string_view constraint = {}, std::string_view project_constraint = {})
 		{
 			const auto file = artifact ? std::filesystem::weakly_canonical(path) : std::filesystem::canonical(path);
 			const auto relative = path.lexically_relative(_module_directory);
@@ -125,8 +133,8 @@ namespace
 				_fingerprint->add_path(file);
 				_fingerprint->add_path(relative);
 			}
-			auto &exports = _library_exports[file];
-			if (!exports)
+			auto &library = _library_exports[file];
+			if (!library.exports)
 			{
 				const auto disk_bytes = artifact ? std::vector<std::byte>{} : read_file(file);
 				const auto compiled = artifact ? nullptr : module::load_from_memory(disk_bytes);
@@ -141,17 +149,28 @@ namespace
 					artifact = compiled.get();
 				if (!artifact || artifact->_version != module_version)
 					throw std::runtime_error("invalid or unsupported xlang library module");
-				exports = std::make_shared<const module_library_interface>(module_interface_reader(*artifact, _export_types, path).exports());
+				library.version = read_library_version(*artifact);
+				library.exports = std::make_shared<const module_library_interface>(
+					module_interface_reader(*artifact, _export_types, path).exports());
 			}
+			std::vector<std::string> requirements;
+			for (const auto required : {constraint, project_constraint})
+				if (!required.empty())
+				{
+					if (!library_version_matches(library.version, required))
+						throw std::runtime_error("library requires version '" + std::string(required) + "', found '" +
+							(library.version.empty() ? "unversioned" : library.version) + "'");
+					requirements.emplace_back(required);
+				}
 			const auto utf8 = relative.generic_u8string();
-			return {std::string(utf8.begin(), utf8.end()), exports};
+			return {std::string(utf8.begin(), utf8.end()), library.exports, std::move(requirements)};
 		}
 
-		source_module::binary_import load_package(const std::string &name)
+		source_module::binary_import load_package(const std::string &name, std::string_view constraint)
 		{
 			if (_environment)
 				if (const auto found = _environment->packages.find(name); found != _environment->packages.end())
-					return load_library(found->second.file, found->second.compiled);
+					return load_library(found->second.file, found->second.compiled, constraint, found->second.version);
 			throw std::runtime_error("package '" + name + "' is not a declared project dependency");
 		}
 
@@ -222,17 +241,17 @@ namespace
 				{
 					if (!aliases.insert(import->alias).second)
 						throw std::runtime_error("duplicate import alias '" + import->alias + "'");
-					if (!import->version.empty())
-						throw std::runtime_error("import version filters are not supported");
+					if (!import->version.empty() && import->import_type != import_t::module_ && import->import_type != import_t::package_)
+						throw std::runtime_error("version constraints require a binary module or package import");
 					if (import->import_type == import_t::module_)
 					{
 						const auto library = (path.parent_path() / relative_module_path(import->source)).lexically_normal();
-						_sources[index].binary_libraries.emplace(import->alias, load_library(library));
+						_sources[index].binary_libraries.emplace(import->alias, load_library(library, nullptr, import->version));
 						continue;
 					}
 					if (import->import_type == import_t::package_)
 					{
-						_sources[index].binary_libraries.emplace(import->alias, load_package(import->source));
+						_sources[index].binary_libraries.emplace(import->alias, load_package(import->source, import->version));
 						continue;
 					}
 					if (import->import_type == import_t::dynamic_)
@@ -291,7 +310,7 @@ namespace
 		build_fingerprint *_fingerprint;
 		std::filesystem::path _module_directory;
 		module_type_pool _export_types;
-		std::map<std::filesystem::path, std::shared_ptr<const module_library_interface>> _library_exports;
+		std::map<std::filesystem::path, library_record> _library_exports;
 		std::vector<source_module> _sources;
 		std::size_t _source_bytes = 0;
 	};

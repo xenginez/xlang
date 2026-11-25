@@ -569,3 +569,18 @@ func main() -> int32 {
 expect_command(0 "" "^$" "${XC}" --library generators/lib.x)
 expect_command(0 "" "^$" "${XC}" generators/app.x)
 expect_command(42 "" "^$" "${X}" run generators/app.xmod)
+
+file(MAKE_DIRECTORY "${work}/versions")
+file(WRITE "${work}/versions/lib.x" "public func answer() -> int32 { return 42; }")
+file(WRITE "${work}/versions/app.x" [=[
+import "./lib.xmod", type=module, version=">=1.4.0-rc.2,<1.4.0" as lib;
+func main() -> int32 { return lib.answer(); }
+]=])
+expect_command(0 "" "^$" "${XC}" --library --library-version 1.4.0-rc.10+build.2 versions/lib.x)
+expect_command(0 "" "^$" "${XC}" versions/app.x)
+expect_command(42 "" "^$" "${X}" run versions/app.xmod)
+expect_command(0 "" "^$" "${XC}" --library --library-version 1.4.0 versions/lib.x)
+expect_command(1 "" "requires version .*found '1.4.0'" "${XC}" --check versions/app.x)
+expect_command(1 "" "requires version .*found '1.4.0'" "${X}" run versions/app.xmod)
+expect_command(0 "" "^$" "${XC}" --library versions/lib.x)
+expect_command(1 "" "found 'unversioned'" "${X}" run versions/app.xmod)

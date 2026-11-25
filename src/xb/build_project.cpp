@@ -4,6 +4,7 @@
 #include <set>
 
 #include "common/bytecode.h"
+#include "common/library_version.h"
 #include "common/module_file.h"
 #include "common/module_interface.h"
 #include "frontend/compiler.h"
@@ -81,7 +82,7 @@ namespace
 			}
 			if (is_dependency && !node.config.library)
 				throw std::runtime_error("dependency '" + display(manifest) + "' must build a library");
-			if (!version.empty() && node.config.version != version)
+			if (!library_version_matches(node.config.version, version))
 				throw std::runtime_error("dependency '" + display(manifest) + "' requires version '" + std::string(version) +
 					"', found '" + node.config.version + "'");
 			if (!fresh)
@@ -98,10 +99,17 @@ namespace
 					if (dependency.file.extension() == ".xproj")
 					{
 						const auto &lib = compile_project(dependency.file, true, dependency.version, depth + 1, check_only);
-						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode});
+						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode, dependency.version});
 					}
 					else
-						environment.packages.emplace(name, package_module{dependency.file, read_prebuilt(dependency.file)});
+					{
+						const auto *prebuilt = read_prebuilt(dependency.file);
+						const auto version = read_library_version(*prebuilt);
+						if (!library_version_matches(version, dependency.version))
+							throw std::runtime_error("dependency requires version '" + dependency.version + "', found '" +
+								(version.empty() ? "unversioned" : version) + "'");
+						environment.packages.emplace(name, package_module{dependency.file, prebuilt, dependency.version});
+					}
 				}
 				catch (const std::exception &error)
 				{
@@ -110,7 +118,8 @@ namespace
 			}
 			node.artifact = compile_source(config.input, display(config.input),
 				{.library = config.library, .entry = config.entry, .environment = &environment,
-				 .previous_output = check_only ? nullptr : &config.output});
+				 .previous_output = check_only ? nullptr : &config.output,
+				 .library_version = config.library ? std::string_view(config.version) : std::string_view{}});
 			if (!node.artifact)
 				throw std::runtime_error("could not compile project '" + config.name + "'");
 			_pending.push_back(&node);

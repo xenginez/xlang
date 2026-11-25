@@ -14,6 +14,7 @@ namespace x
 	{
 		std::filesystem::path file;
 		const module *compiled = nullptr;
+		std::string version;
 	};
 
 	struct module_environment
@@ -28,6 +29,7 @@ namespace x
 		std::string_view entry;
 		const module_environment *environment = nullptr;
 		const std::filesystem::path *previous_output = nullptr;
+		std::string_view library_version;
 	};
 
 	struct compiled_module

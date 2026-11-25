@@ -1,4 +1,5 @@
-add_library(xlang_module STATIC common/bytecode.cpp common/module.cpp common/module_file.cpp common/module_interface.cpp)
+add_library(xlang_module STATIC common/bytecode.cpp common/module.cpp common/module_file.cpp common/module_interface.cpp
+	common/library_version.cpp)
 target_include_directories(xlang_module PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(xlang_module PUBLIC cxx_std_20)
 target_compile_options(xlang_module PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)

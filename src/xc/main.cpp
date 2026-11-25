@@ -14,6 +14,7 @@ int main(int argc, char **argv)
 	std::string input_name;
 	std::string output_name;
 	std::string entry;
+	std::string library_version;
 	bool check_only = false;
 	bool library = false;
 	bool aot = false;
@@ -21,6 +22,7 @@ int main(int argc, char **argv)
 	auto *output_option = app.add_option("-o,--output", output_name, "Output module path (default: source.xmod)");
 	auto *check = app.add_flag("--check", check_only, "Validate the source without writing a module")->excludes(output_option);
 	auto *library_flag = app.add_flag("--library", library, "Compile a library module without an executable entry function");
+	app.add_option("--library-version", library_version, "Version recorded in the library module")->needs(library_flag);
 	app.add_option("--entry", entry, "Qualified name of the application entry function")->excludes(library_flag);
 	app.add_flag("--aot", aot, "Emit a native object file for the system linker")->excludes(check)->excludes(library_flag);
 	app.set_version_flag("--version", x::version);
@@ -59,7 +61,7 @@ int main(int argc, char **argv)
 			x::write_file_atomically(*output, x::emit_native_object(linked ? *linked : artifact->bytecode));
 			return 0;
 		}
-		return x::compile_file(input, input_name, output, {.library = library, .entry = entry}) ? 0 : 1;
+		return x::compile_file(input, input_name, output, {.library = library, .entry = entry, .library_version = library_version}) ? 0 : 1;
 	}
 	catch (const std::exception &error)
 	{

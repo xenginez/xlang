@@ -108,7 +108,7 @@ public func next() -> Item { count += 1; return new Item(count); }
 ]=])
 foreach(name left right)
 	file(WRITE "${work}/graph/${name}/project.xproj"
-		"[project]\nname='${name}'\n[build]\ntype='library'\noutput='../dist/libs/${name}.xmod'\n[dependencies]\nclock={path='../core/core.xproj', version='1.2.3'}\n")
+		"[project]\nname='${name}'\n[build]\ntype='library'\noutput='../dist/libs/${name}.xmod'\n[dependencies]\nclock={path='../core/core.xproj', version='>=1.2.0,<2.0.0'}\n")
 	file(WRITE "${work}/graph/${name}/src/lib.x" [=[
 import "clock", type=package as core;
 public using Item = core.Item;
@@ -177,6 +177,9 @@ func main() -> int32 { return core.next().value; }
 file(WRITE "${work}/graph/dry/app.xproj"
 	"[project]\nname='dry-app'\n[build]\noutput='../dry-output/app.xmod'\n[dependencies]\ncore={path='../core/dry.xproj'}\n")
 expect_command(0 "" "^$" "${XB}" check graph/dry/app.xproj)
+file(WRITE "${work}/graph/dry/prebuilt-version.xproj"
+	"[project]\nname='prebuilt-version'\n[dependencies]\ncore={path='../dist/libs/core.xmod', version='>=1.2.0,<2.0.0'}\n")
+expect_command(0 "" "^$" "${XB}" check graph/dry/prebuilt-version.xproj)
 if(EXISTS "${work}/graph/dry-output")
 	message(FATAL_ERROR "xb check wrote project dependencies or the root artifact")
 endif()

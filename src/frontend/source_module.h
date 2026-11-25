@@ -30,6 +30,7 @@ namespace x
 		{
 			std::string runtime_path;
 			std::shared_ptr<const module_library_interface> exports;
+			std::vector<std::string> version_requirements;
 		};
 		std::map<std::string, binary_import> binary_libraries;
 	};
