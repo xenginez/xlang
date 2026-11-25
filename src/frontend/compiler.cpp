@@ -62,7 +62,8 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		fingerprint.add(options.library_version);
 		fingerprint.add_path(directory);
 	}
-	const auto sources = load_source_modules(input, display_name, options.environment,
+	embedded_libraries embedded;
+	const auto sources = load_source_modules(input, display_name, embedded, options.environment,
 		options.previous_output ? &fingerprint : nullptr, options.library);
 	if (sources.empty())
 		return {};
@@ -85,6 +86,7 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		result.bytecode = generate_bytecode(*mir);
 		write_library_version(result.bytecode, options.library_version);
 		write_template_source(result.bytecode, sources.front().template_source);
+		write_embedded_libraries(result.bytecode, embedded);
 		library_version_requirements requirements;
 		for (const auto &source : sources)
 			for (const auto &[alias, binary] : source.binary_libraries)

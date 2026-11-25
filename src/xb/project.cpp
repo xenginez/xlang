@@ -9,6 +9,7 @@
 #include <toml.hpp>
 
 #include "common/module_file.h"
+#include "common/digest.h"
 
 namespace
 {
@@ -95,13 +96,24 @@ x::project_config x::load_project(const std::filesystem::path &manifest, const s
 	{
 		const auto setting = "dependencies." + key;
 		if (!is_package_name(key) || !value.is_table())
-			throw std::runtime_error("expected a local dependency table for '" + setting + "'");
+			throw std::runtime_error("expected a dependency table for '" + setting + "'");
 		const auto &fields = value.as_table();
-		check_keys(fields, setting + ".", {"path", "version"});
+		check_keys(fields, setting + ".", {"path", "version", "url", "hash"});
+		const auto version = read_string(fields, "version", setting + ".version");
+		if (const auto url = read_string(fields, "url", setting + ".url"); !url.empty())
+		{
+			if (fields.contains("path"))
+				throw std::runtime_error("choose a path or URL for '" + setting + "'");
+			const auto hash = read_string(fields, "hash", setting + ".hash");
+			config.dependencies.emplace(key, project_dependency{{}, version, url,
+				hash.empty() ? std::string{} : sha256_constraint(hash)});
+			continue;
+		}
+		if (fields.contains("hash"))
+			throw std::runtime_error("hash requires a URL dependency for '" + setting + "'");
 		const auto file = relative_path(read_string(fields, "path", setting + ".path"), setting + ".path");
 		if (file.extension() != ".xproj" && file.extension() != ".xmod")
 			throw std::runtime_error("expected a .xproj or .xmod path for '" + setting + "'");
-		const auto version = read_string(fields, "version", setting + ".version");
 		config.dependencies.emplace(key, project_dependency{(directory / file).lexically_normal(), version});
 	}
 	return config;

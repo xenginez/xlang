@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 #include <string>
 
@@ -135,6 +136,7 @@ namespace x
 		std::string alias;
 		std::string source;
 		std::string version;
+		std::optional<std::string> hash;
 		arch_t arch = arch_t::none;
 		platform_t platform = platform_t::none;
 		import_t import_type = import_t::source_;

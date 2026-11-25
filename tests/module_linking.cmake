@@ -641,12 +641,19 @@ expect_command(1 "" "private to its source module" "${XC}" --check template-depl
 
 if(HTTP)
 	file(REMOVE "${work}/remote.port")
+	file(WRITE "${work}/remote-binary-lib.x" [=[
+public struct Sample { value: int32; }
+var count = 40;
+public func next() -> Sample { count++; return Sample(count); }
+public template<T> func identity(value: T) -> T { return value; }
+]=])
+	expect_command(0 "" "^$" "${XC}" --library --library-version 1.2.3 remote-binary-lib.x)
 	file(WRITE "${work}/remote-server.x" [=[
 import "std.net" as net;
 import "std.fs" as fs;
 import "std.encoding" as encoding;
 import "std.text" as text;
-func reply(listener: net.TcpSocket, expected: string, status: string, headers: string, body: string) {
+func respond(listener: net.TcpSocket, expected: string, status: string, headers: string, data: byte[]) {
 	var client = await listener.acceptAsync();
 	defer { client.close(); }
 	var request = "";
@@ -656,9 +663,11 @@ func reply(listener: net.TcpSocket, expected: string, status: string, headers: s
 		request += encoding.decodeUtf8(part);
 	}
 	if (!text.startsWith(request, expected)) { throw $"unexpected remote request: {request}"; }
-	var data = encoding.encodeUtf8(body);
 	await client.sendAllAsync(encoding.encodeUtf8($"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len(data)}\r\n{headers}\r\n"));
 	if (len(data) != 0) { await client.sendAllAsync(data); }
+}
+func reply(listener: net.TcpSocket, expected: string, status: string, headers: string, body: string) {
+	respond(listener, expected, status, headers, encoding.encodeUtf8(body));
 }
 func main() {
 	var listener = net.listen("127.0.0.1", 0);
@@ -669,6 +678,12 @@ func main() {
 		"import \"./detail.x\" as data; var calls = 0; public func next() -> int32 { calls++; return data.initial() + calls; }");
 	reply(listener, "GET /nested/detail.x HTTP/", "200 OK", "", "public func initial() -> int32 { return 40; }");
 	reply(listener, "GET /missing.x HTTP/", "404 Not Found", "", "");
+	var binary = fs.readBytes("remote-binary-lib.xmod");
+	respond(listener, "GET /binary-redirect.xmod HTTP/", "302 Found", "Location: /nested/library.xmod\r\n", []);
+	respond(listener, "GET /nested/library.xmod HTTP/", "200 OK", "", binary);
+	respond(listener, "GET /nested/library.xmod HTTP/", "200 OK", "", binary);
+	respond(listener, "GET /nested/library.xmod HTTP/", "200 OK", "", binary);
+	respond(listener, "GET /nested/library.xmod HTTP/", "200 OK", "", binary);
 }
 ]=])
 	expect_command(0 "" "^$" "${XC}" remote-server.x)
@@ -707,10 +722,61 @@ execute_process(COMMAND "${XC}" --check remote-missing.x WORKING_DIRECTORY "${WO
 if(NOT missing STREQUAL "1" OR NOT diagnostic MATCHES "remote source returned HTTP 404")
 	message(FATAL_ERROR "Unexpected missing source result: ${missing}: ${diagnostic}")
 endif()
+file(SHA256 "${WORK}/remote-binary-lib.xmod" hash)
+file(WRITE "${WORK}/remote-binary-app.x" "
+import \"http://127.0.0.1:${port}/binary-redirect.xmod\", type=module, version=\">=1.2.0,<2.0.0\", hash=\"sha256:${hash}\" as first;
+import \"http://127.0.0.1:${port}/nested/library.xmod\", type=module, hash=\"${hash}\" as second;
+func main() -> int32 {
+	var item: second.Sample = first.next();
+	if (item.value != 41) { return 1; }
+	return second.identity(second.next()).value;
+}")
+execute_process(COMMAND "${XC}" remote-binary-app.x WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE compiled)
+if(NOT compiled STREQUAL "0")
+	message(FATAL_ERROR "Remote binary module failed to compile")
+endif()
+
+string(REPEAT "0" 64 wrong_hash)
+file(WRITE "${WORK}/remote-wrong-hash.x" "import \"http://127.0.0.1:${port}/nested/library.xmod\", type=module, hash=\"${wrong_hash}\" as lib; func main() {}")
+execute_process(COMMAND "${XC}" --check remote-wrong-hash.x WORKING_DIRECTORY "${WORK}"
+	RESULT_VARIABLE rejected ERROR_VARIABLE diagnostic)
+if(NOT rejected STREQUAL "1" OR NOT diagnostic MATCHES "SHA-256 mismatch")
+	message(FATAL_ERROR "Unexpected wrong binary hash result: ${rejected}: ${diagnostic}")
+endif()
+file(WRITE "${WORK}/remote-wrong-version.x" "import \"http://127.0.0.1:${port}/nested/library.xmod\", type=module, version=\">=2.0.0\" as lib; func main() {}")
+execute_process(COMMAND "${XC}" --check remote-wrong-version.x WORKING_DIRECTORY "${WORK}"
+	RESULT_VARIABLE rejected ERROR_VARIABLE diagnostic)
+if(NOT rejected STREQUAL "1" OR NOT diagnostic MATCHES "library requires version")
+	message(FATAL_ERROR "Unexpected wrong binary version result: ${rejected}: ${diagnostic}")
+endif()
+
+file(WRITE "${WORK}/remote-package.x" "import \"library\", type=package as lib; func main() -> int32 { return lib.next().value + 1; }")
+file(WRITE "${WORK}/remote-package.xproj" "
+[project]
+name = \"remote-package\"
+sources = \".\"
+root = \"remote-package.x\"
+[build]
+output = \"published/remote-package.xmod\"
+[dependencies]
+library = {url = \"http://127.0.0.1:${port}/nested/library.xmod\", version = \">=1.0.0,<2.0.0\", hash = \"${hash}\"}
+")
+execute_process(COMMAND "${XB}" build remote-package.xproj WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE built)
+if(NOT built STREQUAL "0")
+	message(FATAL_ERROR "Remote URL package failed to build")
+endif()
+file(MAKE_DIRECTORY "${WORK}/published")
+file(COPY "${WORK}/remote-binary-app.xmod" DESTINATION "${WORK}/published")
+foreach(app IN ITEMS remote-binary-app remote-package)
+	execute_process(COMMAND "${X}" run "${app}.xmod" WORKING_DIRECTORY "${WORK}/published" RESULT_VARIABLE code)
+	if(NOT code STREQUAL "42")
+		message(FATAL_ERROR "Embedded binary application ${app} returned ${code}")
+	endif()
+endforeach()
 ]=])
 	execute_process(
 		COMMAND "${X}" run remote-server.xmod
-		COMMAND "${CMAKE_COMMAND}" "-DWORK=${work}" "-DXC=${XC}" "-DX=${X}" -P "${work}/remote-client.cmake"
+		COMMAND "${CMAKE_COMMAND}" "-DWORK=${work}" "-DXC=${XC}" "-DXB=${XB}" "-DX=${X}" -P "${work}/remote-client.cmake"
 		WORKING_DIRECTORY "${work}" RESULTS_VARIABLE remote_results ERROR_VARIABLE errors TIMEOUT 30)
 	if(NOT remote_results STREQUAL "0;0")
 		message(FATAL_ERROR "Remote import fixture failed: ${remote_results}\n${errors}")
@@ -718,4 +784,6 @@ endif()
 else()
 	file(WRITE "${work}/remote-disabled.x" "import \"http://127.0.0.1/source.x\" as lib; func main() {}")
 	expect_command(1 "" "remote source imports require a build with XLANG_ENABLE_HTTP" "${XC}" --check remote-disabled.x)
+	file(WRITE "${work}/remote-binary-disabled.x" "import \"http://127.0.0.1/library.xmod\", type=module as lib; func main() {}")
+	expect_command(1 "" "remote binary module imports require a build with XLANG_ENABLE_HTTP" "${XC}" --check remote-binary-disabled.x)
 endif()

@@ -15,6 +15,8 @@ namespace x
 		std::filesystem::path file;
 		const module *compiled = nullptr;
 		std::string version;
+		std::string url;
+		std::string hash;
 	};
 
 	struct module_environment

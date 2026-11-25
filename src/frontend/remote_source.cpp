@@ -63,7 +63,7 @@ namespace
 	}
 }
 
-std::string x::source_url(std::string_view reference, std::string_view base)
+static std::string resolve_url(std::string_view reference, std::string_view base, std::string_view extension)
 {
 	initialize_curl();
 	if (reference.empty() || reference.find('\0') != reference.npos)
@@ -82,13 +82,14 @@ std::string x::source_url(std::string_view reference, std::string_view base)
 	const auto scheme = url_part(url.get(), CURLUPART_SCHEME);
 	if (scheme != "http" && scheme != "https")
 		throw std::runtime_error("remote source URLs must use HTTP or HTTPS");
-	if (!url_part(url.get(), CURLUPART_PATH).ends_with(".x"))
-		throw std::runtime_error("expected a remote .x source file");
+	if (!url_part(url.get(), CURLUPART_PATH).ends_with(extension))
+		throw std::runtime_error("expected a remote " + std::string(extension) + " file");
 	curl_url_set(url.get(), CURLUPART_FRAGMENT, nullptr, 0);
 	return url_part(url.get(), CURLUPART_URL, CURLU_NO_DEFAULT_PORT);
 }
 
-x::downloaded_source x::fetch_source(std::string_view location, std::size_t limit)
+static x::downloaded_source fetch(std::string_view location, std::size_t limit, std::string_view extension,
+	std::string_view description)
 {
 	initialize_curl();
 	const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> request(curl_easy_init(), curl_easy_cleanup);
@@ -102,7 +103,8 @@ x::downloaded_source x::fetch_source(std::string_view location, std::size_t limi
 	source_transfer transfer{limit};
 	set(CURLOPT_URL, address.c_str());
 	set(CURLOPT_PROTOCOLS_STR, "http,https");
-	set(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+	set(CURLOPT_REDIR_PROTOCOLS_STR, address.starts_with("https://") ? "https" : "http,https");
+	set(CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
 	set(CURLOPT_FOLLOWLOCATION, 1L);
 	set(CURLOPT_MAXREDIRS, 5L);
 	set(CURLOPT_CONNECTTIMEOUT, 5L);
@@ -113,16 +115,36 @@ x::downloaded_source x::fetch_source(std::string_view location, std::size_t limi
 	set(CURLOPT_WRITEDATA, &transfer);
 	const auto fetched = curl_easy_perform(request.get());
 	if (transfer.overflow)
-		throw std::runtime_error("source files exceed 16 MiB in total");
+		throw std::runtime_error(std::string(description) + " exceeds the download size limit");
 	if (fetched != CURLE_OK)
-		throw std::runtime_error(std::string("cannot fetch remote source: ") + curl_easy_strerror(fetched));
+		throw std::runtime_error("cannot fetch " + std::string(description) + ": " + curl_easy_strerror(fetched));
 	long status = 0;
 	curl_easy_getinfo(request.get(), CURLINFO_RESPONSE_CODE, &status);
 	if (status != 200)
-		throw std::runtime_error("remote source returned HTTP " + std::to_string(status));
+		throw std::runtime_error(std::string(description) + " returned HTTP " + std::to_string(status));
 	char *effective = nullptr;
 	curl_easy_getinfo(request.get(), CURLINFO_EFFECTIVE_URL, &effective);
-	return {source_url(effective ? effective : address), std::move(transfer.bytes)};
+	return {resolve_url(effective ? effective : address, {}, extension), std::move(transfer.bytes)};
+}
+
+std::string x::source_url(std::string_view reference, std::string_view base)
+{
+	return resolve_url(reference, base, ".x");
+}
+
+x::downloaded_source x::fetch_source(std::string_view url, std::size_t limit)
+{
+	return fetch(url, limit, ".x", "remote source");
+}
+
+std::string x::binary_module_url(std::string_view reference, std::string_view base)
+{
+	return resolve_url(reference, base, ".xmod");
+}
+
+x::downloaded_source x::fetch_binary_module(std::string_view url, std::size_t limit)
+{
+	return fetch(url, limit, ".xmod", "remote binary module");
 }
 
 #else
@@ -135,6 +157,16 @@ std::string x::source_url(std::string_view, std::string_view)
 x::downloaded_source x::fetch_source(std::string_view, std::size_t)
 {
 	throw std::runtime_error("remote source imports require a build with XLANG_ENABLE_HTTP");
+}
+
+std::string x::binary_module_url(std::string_view, std::string_view)
+{
+	throw std::runtime_error("remote binary module imports require a build with XLANG_ENABLE_HTTP");
+}
+
+x::downloaded_source x::fetch_binary_module(std::string_view, std::size_t)
+{
+	throw std::runtime_error("remote binary module imports require a build with XLANG_ENABLE_HTTP");
 }
 
 #endif

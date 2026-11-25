@@ -1,5 +1,5 @@
 add_library(xlang_module STATIC common/bytecode.cpp common/module.cpp common/module_file.cpp common/module_interface.cpp
-	common/library_version.cpp)
+	common/library_version.cpp common/digest.cpp common/embedded_library.cpp)
 target_include_directories(xlang_module PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(xlang_module PUBLIC cxx_std_20)
 target_compile_options(xlang_module PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
@@ -25,7 +25,7 @@ if(BUILD_TESTING)
 		-P ${PROJECT_SOURCE_DIR}/tests/end_to_end.cmake)
 	add_test(NAME xlang.module_linking
 		COMMAND ${CMAKE_COMMAND}
-		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> -DHTTP=${XLANG_ENABLE_HTTP}
+		-DXC=$<TARGET_FILE:xc> -DXB=$<TARGET_FILE:xb> -DX=$<TARGET_FILE:x> -DHTTP=${XLANG_ENABLE_HTTP}
 		-P ${PROJECT_SOURCE_DIR}/tests/module_linking.cmake)
 	add_test(NAME xlang.project_build
 		COMMAND ${CMAKE_COMMAND}

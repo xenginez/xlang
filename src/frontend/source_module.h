@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/module_interface.h"
+#include "common/embedded_library.h"
 
 namespace x
 {
@@ -42,5 +43,6 @@ namespace x
 
 	// Module zero is the root source. Dependencies are resolved relative to the importer.
 	std::vector<source_module> load_source_modules(const std::filesystem::path &root, std::string_view display_name,
-		const module_environment *environment = nullptr, build_fingerprint *fingerprint = nullptr, bool export_templates = false);
+		embedded_libraries &embedded, const module_environment *environment,
+		build_fingerprint *fingerprint, bool export_templates);
 }

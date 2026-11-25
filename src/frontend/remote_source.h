@@ -15,4 +15,6 @@ namespace x
 
 	std::string source_url(std::string_view reference, std::string_view base = {});
 	downloaded_source fetch_source(std::string_view url, std::size_t limit);
+	std::string binary_module_url(std::string_view reference, std::string_view base = {});
+	downloaded_source fetch_binary_module(std::string_view url, std::size_t limit);
 }

@@ -218,6 +218,15 @@ std::shared_ptr<x::ast_node> x::parser::parse_import_node()
 				error("expected string for version in import options");
 			}
 		}
+		else if (key == "hash")
+		{
+			if (import_node->hash)
+				error("duplicate hash in import options");
+			if (match(x::token_t::string))
+				import_node->hash = prev().value();
+			else
+				error("expected string for hash in import options");
+		}
 		else if (key == "platform")
 		{
 			do

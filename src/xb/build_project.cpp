@@ -96,7 +96,10 @@ namespace
 			{
 				try
 				{
-					if (dependency.file.extension() == ".xproj")
+					if (!dependency.url.empty())
+						environment.packages.emplace(name, package_module{
+							.version = dependency.version, .url = dependency.url, .hash = dependency.hash});
+					else if (dependency.file.extension() == ".xproj")
 					{
 						const auto &lib = compile_project(dependency.file, true, dependency.version, depth + 1, check_only);
 						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode, dependency.version});

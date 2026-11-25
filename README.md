@@ -83,7 +83,9 @@ AOT 和 JIT 支持类实例、字段访问、类与接口类型检查和转换�
 
 使用 `import "./helper.x" as helper;` 导入相对路径下的源码，然后用 `helper.funcName()` 调用其中声明为 `public` 的函数。依赖随入口文件一起编译，运行时只需要生成的模块。
 
-启用 `XLANG_ENABLE_HTTP` 的构建可以直接导入 HTTP 或 HTTPS 上的 `.x` 源文件。远程源码中的相对源码路径以下载后的 URL 为基准。编译器将远程源码与应用一起编译，运行时无需重新下载。二进制 `.xmod` 依赖仍通过本地路径或项目包声明导入。
+启用 `XLANG_ENABLE_HTTP` 的构建可以直接导入 HTTP 或 HTTPS 上的 `.x` 源文件。远程源码中的相对导入以下载后的 URL 为基准。编译器将远程源码与应用一起编译，运行时无需重新下载。
+
+远程独立库可用 `import "https://example.com/math.xmod", type=module, version=">=1.2.0,<2.0.0" as math;` 导入。也可在项目依赖中声明 `math = { url = "https://example.com/math.xmod", version = "1.2.3" }`，再用 `type=package` 导入。两种写法都接受可选的 `hash="sha256:<64 位十六进制摘要>"`，校验下载的库文件。编译器把下载的库嵌入生成的模块。当前远程二进制库需要独立发布，要求其模块无需外部模块或原生库。
 
 `xc --library helper.x -o helper.xmod` 可单独编译库模块。库模块包含全局初始化代码，并且无需声明 `main`。
 

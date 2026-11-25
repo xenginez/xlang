@@ -10,6 +10,8 @@ namespace x
 	{
 		std::filesystem::path file;
 		std::string version;
+		std::string url;
+		std::string hash;
 	};
 
 	struct project_config

@@ -11,6 +11,7 @@
 #endif
 
 #include "common/bytecode.h"
+#include "common/digest.h"
 #include "common/library_version.h"
 #include "common/module_file.h"
 #include "build_fingerprint.h"
@@ -99,8 +100,9 @@ namespace
 	class source_loader
 	{
 	public:
-		source_loader(const module_environment *environment, build_fingerprint *fingerprint, bool export_templates)
-			: _environment(environment), _fingerprint(fingerprint), _export_templates(export_templates) {}
+		source_loader(embedded_libraries &embedded, const module_environment *environment,
+			build_fingerprint *fingerprint, bool export_templates)
+			: _embedded(embedded), _environment(environment), _fingerprint(fingerprint), _export_templates(export_templates) {}
 
 		std::vector<source_module> load(const std::filesystem::path &root, std::string_view name)
 		{
@@ -133,6 +135,8 @@ namespace
 				_fingerprint->add("binary import");
 				_fingerprint->add_path(file);
 				_fingerprint->add_path(relative);
+				_fingerprint->add(constraint);
+				_fingerprint->add(project_constraint);
 			}
 			const auto utf8 = relative.generic_u8string();
 			const std::string runtime_path(utf8.begin(), utf8.end());
@@ -172,12 +176,62 @@ namespace
 			return {runtime_path, library.exports, std::move(requirements), library.template_scope};
 		}
 
-		source_module::binary_import load_package(const std::string &name, std::string_view constraint, std::size_t depth)
+		source_module::binary_import load_remote_library(std::string_view reference, std::string_view base, std::size_t depth,
+			std::string_view version, std::string_view package_version, const std::optional<std::string> &hash,
+			std::string_view package_hash = {})
+		{
+			const auto expected = hash ? sha256_constraint(*hash) : std::string{};
+			const auto address = binary_module_url(reference, base);
+			auto known = _remote_libraries.find(address);
+			if (known == _remote_libraries.end())
+			{
+				auto downloaded = fetch_binary_module(address, module::max_file_size - _embedded_size);
+				const auto digest = sha256(downloaded.bytes);
+				if ((!expected.empty() && expected != digest) || (!package_hash.empty() && package_hash != digest))
+					throw std::runtime_error("remote binary module SHA-256 mismatch");
+				if (const auto redirected = _remote_libraries.find(downloaded.url); redirected != _remote_libraries.end())
+				{
+					if (redirected->second.digest != digest)
+						throw std::runtime_error("remote binary module changed during compilation");
+					known = _remote_libraries.emplace(address, redirected->second).first;
+				}
+				else
+				{
+					auto artifact = module::load_from_memory(downloaded.bytes);
+					if (!artifact || artifact->_version != module_version)
+						throw std::runtime_error("invalid or unsupported remote xlang library module");
+					if (!artifact->_import.modules.empty())
+						throw std::runtime_error("remote binary modules with external module dependencies are unsupported");
+					for (const auto &entry : artifact->_custom.entries)
+						if (entry.name == foreign_functions_section_name || entry.name == static_foreign_functions_section_name)
+							throw std::runtime_error("remote binary modules cannot bind native libraries");
+					const auto identity = downloaded.url + "\n" + digest;
+					const auto name = ".xlang-embedded/" + sha256(std::as_bytes(std::span(identity))) + ".xmod";
+					_embedded_size += downloaded.bytes.size();
+					_embedded.emplace(name, std::move(downloaded.bytes));
+					known = _remote_libraries.emplace(address, remote_library{name, digest, std::move(artifact)}).first;
+					_remote_libraries.try_emplace(downloaded.url, known->second);
+				}
+			}
+			const auto &library = known->second;
+			if ((!expected.empty() && expected != library.digest) || (!package_hash.empty() && package_hash != library.digest))
+				throw std::runtime_error("remote binary module SHA-256 mismatch");
+			return load_library(_module_directory / utf8_path(library.name), depth, library.artifact.get(), version, package_version);
+		}
+
+		source_module::binary_import load_package(const import_node &import, std::size_t depth)
 		{
 			if (_environment)
-				if (const auto found = _environment->packages.find(name); found != _environment->packages.end())
-					return load_library(found->second.file, depth, found->second.compiled, constraint, found->second.version);
-			throw std::runtime_error("package '" + name + "' is not a declared project dependency");
+				if (const auto found = _environment->packages.find(import.source); found != _environment->packages.end())
+				{
+					const auto &package = found->second;
+					if (!package.url.empty())
+						return load_remote_library(package.url, {}, depth, import.version, package.version, import.hash, package.hash);
+					if (import.hash)
+						throw std::runtime_error("hash constraints require a remote binary module or URL package");
+					return load_library(package.file, depth, package.compiled, import.version, package.version);
+				}
+			throw std::runtime_error("package '" + import.source + "' is not a declared project dependency");
 		}
 
 		static std::shared_ptr<program_node> parse(std::span<const std::byte> bytes, std::string_view name)
@@ -319,12 +373,17 @@ namespace
 						throw std::runtime_error("duplicate import alias '" + import->alias + "'");
 					if (!import->version.empty() && import->import_type != import_t::module_ && import->import_type != import_t::package_)
 						throw std::runtime_error("version constraints require a binary module or package import");
+					if (import->hash && import->import_type != import_t::module_ && import->import_type != import_t::package_)
+						throw std::runtime_error("hash constraints require a remote binary module or URL package");
 					if (import->import_type == import_t::module_)
 					{
-						if (remote || import->source.find("://") != std::string::npos)
-							throw std::runtime_error("binary module imports require a local path");
-						const auto library = (path.parent_path() / relative_module_path(import->source)).lexically_normal();
-						auto dependency = load_library(library, depth + 1, nullptr, import->version);
+						const auto remote_binary = remote || import->source.find("://") != std::string::npos;
+						if (import->hash && !remote_binary)
+							throw std::runtime_error("hash constraints require a remote binary module or URL package");
+						auto dependency = remote_binary
+							? load_remote_library(import->source, url, depth + 1, import->version, {}, import->hash)
+							: load_library((path.parent_path() / relative_module_path(import->source)).lexically_normal(),
+								depth + 1, nullptr, import->version);
 						if (dependency.template_scope)
 							_sources[index].dependencies.emplace(import->alias, *dependency.template_scope);
 						_sources[index].binary_libraries.emplace(import->alias, std::move(dependency));
@@ -332,7 +391,7 @@ namespace
 					}
 					if (import->import_type == import_t::package_)
 					{
-						auto dependency = load_package(import->source, import->version, depth + 1);
+						auto dependency = load_package(*import, depth + 1);
 						if (dependency.template_scope)
 							_sources[index].dependencies.emplace(import->alias, *dependency.template_scope);
 						_sources[index].binary_libraries.emplace(import->alias, std::move(dependency));
@@ -396,6 +455,15 @@ namespace
 
 		std::map<std::string, std::size_t> _locations;
 		std::set<std::size_t> _visiting;
+		struct remote_library
+		{
+			std::string name;
+			std::string digest;
+			std::shared_ptr<module> artifact;
+		};
+		embedded_libraries &_embedded;
+		std::size_t _embedded_size = 0;
+		std::map<std::string, remote_library> _remote_libraries;
 		const module_environment *_environment;
 		build_fingerprint *_fingerprint;
 		bool _export_templates;
@@ -408,10 +476,10 @@ namespace
 }
 
 std::vector<x::source_module> x::load_source_modules(const std::filesystem::path &root, std::string_view display_name,
-	const module_environment *environment, build_fingerprint *fingerprint, bool export_templates)
+	embedded_libraries &embedded, const module_environment *environment, build_fingerprint *fingerprint, bool export_templates)
 try
 {
-	return source_loader(environment, fingerprint, export_templates).load(root, display_name);
+	return source_loader(embedded, environment, fingerprint, export_templates).load(root, display_name);
 }
 catch (const diagnostics_reported &)
 {

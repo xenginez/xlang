@@ -8,6 +8,7 @@
 #include <tuple>
 
 #include "common/bytecode.h"
+#include "common/embedded_library.h"
 #include "common/library_version.h"
 #include "common/module_file.h"
 #include "common/module_interface.h"
@@ -191,6 +192,7 @@ namespace
 				throw std::runtime_error("library module has no executable entry function");
 			const auto root_key = std::filesystem::weakly_canonical(path);
 			_loaded.try_emplace(root_key);
+			mount_embedded(root, path);
 			module_interface_reader reader(root, _type_pool, path);
 			const auto imports = resolve_imports(root, path, 0, reader);
 			const auto indices = append_module(root, path, imports, reader);
@@ -241,7 +243,8 @@ namespace
 
 		const library &load_library(const fs_path &path, unsigned depth)
 		{
-			const auto key = std::filesystem::canonical(path);
+			const auto embedded = _embedded.find(path.lexically_normal());
+			const auto key = embedded == _embedded.end() ? std::filesystem::canonical(path) : embedded->first;
 			const auto [entry, fresh] = _loaded.try_emplace(key);
 			auto &result = entry->second;
 			if (!fresh)
@@ -253,10 +256,12 @@ namespace
 			if (depth >= 128 || _loaded.size() > 512)
 				throw std::runtime_error("xlang module dependency limit exceeded");
 			std::size_t size;
-			auto input = decode_module(read_file(path), &size);
+			auto input = embedded == _embedded.end() ? decode_module(read_file(path), &size) :
+				decode_module(embedded->second, &size);
 			if (size > 4 * module::max_file_size - _decoded_size)
 				throw std::runtime_error("linked xlang modules exceed 64 MiB");
 			_decoded_size += size;
+			mount_embedded(*input, path);
 			result.version = read_library_version(*input);
 			module_interface_reader reader(*input, _type_pool, path);
 			const auto exports = reader.exports();
@@ -288,6 +293,18 @@ namespace
 				}
 			result.visiting = false;
 			return result;
+		}
+
+		void mount_embedded(const module &input, const fs_path &path)
+		{
+			auto libraries = read_embedded_libraries(input);
+			for (auto &[name, data] : libraries)
+			{
+				const auto location = (path.parent_path() / utf8_path(name)).lexically_normal();
+				const auto [existing, added] = _embedded.try_emplace(location, std::move(data));
+				if (!added && existing->second != data)
+					throw std::runtime_error("conflicting embedded library '" + name + "'");
+			}
 		}
 
 		bindings resolve_imports(const module &input, const fs_path &path, unsigned depth, module_interface_reader &reader)
@@ -568,6 +585,7 @@ namespace
 		module_type_pool _type_pool;
 		std::map<module_type_ref, std::uint32_t> _canonical_types;
 		std::map<fs_path, library> _loaded;
+		std::map<fs_path, std::vector<std::byte>> _embedded;
 		std::map<std::string, std::vector<std::byte>> _metadata;
 		std::vector<std::uint32_t> _initializers;
 	};
