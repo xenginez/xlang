@@ -1252,13 +1252,15 @@ namespace
 			const bool static_method = source.qualifiers & qualified_t::static_;
 			const bool async_function = source.qualifiers & qualified_t::async_;
 			const auto method_modifiers = qualified_t::virtual_ | qualified_t::override_ | qualified_t::final_ |
-				qualified_t::static_ | qualified_t::abstract_;
+				qualified_t::static_ | qualified_t::abstract_ | qualified_t::async_;
 			const auto allowed_modifiers = source.is_constructor ? qualified_t::none_ : (owner ? method_modifiers : qualified_t::async_);
 			if ((static_cast<std::uint32_t>(source.qualifiers) & ~static_cast<std::uint32_t>(allowed_modifiers))
 				|| (overrides && virtual_method) || ((source.qualifiers & qualified_t::final_) && !overrides))
 				fail(source, "this function modifier is not supported");
 			if (static_method && (virtual_method || overrides))
 				fail(source, "static methods cannot be virtual or override an instance method");
+			if (async_function && (virtual_method || overrides || abstract_method))
+				fail(source, "async methods require direct dispatch");
 			auto function = std::make_shared<hir_function>(source.name);
 			function->source_path = _sources[_source_index].program->path();
 			function->set_location(source.line(), source.column());
@@ -1618,6 +1620,7 @@ namespace
 			function->qualified = method.qualifiers();
 			function->is_constructor = method.is_constructor();
 			function->is_static = function->qualified & qualified_t::static_;
+			function->is_async = function->qualified & qualified_t::async_;
 			function->is_abstract = function->qualified & qualified_t::abstract_;
 			function->is_override = function->qualified & qualified_t::override_;
 			function->is_virtual = function->is_abstract || function->is_override || (function->qualified & qualified_t::virtual_);
@@ -1835,7 +1838,7 @@ namespace
 
 		static bool same_signature(const hir_function &lhs, const hir_function &rhs)
 		{
-			return lhs.return_type == rhs.return_type && same_parameters(lhs, rhs);
+			return lhs.is_async == rhs.is_async && lhs.return_type == rhs.return_type && same_parameters(lhs, rhs);
 		}
 
 		void add_method(const ast_node &source, hir_class_decl &owner, std::shared_ptr<hir_function> method)

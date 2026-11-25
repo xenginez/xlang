@@ -907,7 +907,7 @@ namespace
 					arguments.push_back(expression(*arg));
 				if (call.indirect)
 					return _builder.create_indirect_call(callee, arguments);
-				if (receiver && !call.direct_dispatch)
+				if (receiver && !call.direct_dispatch && !call.resolved_function->is_async)
 					return _builder.create_callvirt(receiver, _functions.at(call.resolved_function), arguments)->result;
 				if (receiver)
 					arguments.insert(arguments.begin(), receiver);

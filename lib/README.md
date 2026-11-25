@@ -31,7 +31,7 @@ func main() {
 | `std.sync` | 协作式任务适用的 `Mutex`、`Semaphore`、`CountDownLatch` 和异步等待 |
 | `std.concurrent` | 协作式任务组合、有界 `Channel<T>`，以及按输入顺序返回结果的 `parallelMapOrdered` |
 | `std.net` | 主机名解析、TCP 和 UDP，提供可取消的异步解析、建连与收发 |
-| `std.http` | HTTP/HTTPS 客户端的 `get`、`send`、`getAsync` 和 `sendAsync` |
+| `std.http` | HTTP/HTTPS 客户端、HTTP/1.1 服务端和流式请求体与响应体 |
 | `std.runtime` | 在原 VM 内替换经过校验的兼容模块代码 |
 
 ## 输入、错误和资源
@@ -70,6 +70,14 @@ func async main() {
 - 用 `Request(method, url, headers, body)` 构造请求。头部由 `Header(name, value)` 构成，正文使用 `byte[]`。客户端负责设置消息长度和传输分帧。
 - `Response` 提供 `status`、`headers` 和 `body`。最终响应的头部名称转换为 ASCII 小写，重复字段保持顺序。重定向状态和 HTTP 错误状态作为普通响应返回，调用者可根据状态和 `location` 头部决定下一步。
 - 默认请求超时为 5 秒。用 `Options(timeoutMs, caFile)` 设置超时和可选的 PEM CA 文件。CA 路径为空时使用 libcurl 配置的信任来源。HTTPS 校验证书和主机名。
+
+`http.listen(address, port)` 启动 HTTP/1.1 服务端，端口设为 0 时可用 `Server.port()` 查询实际端口。服务端通过 TCP 运行，客户端的 libcurl 构建选项只影响客户端。
+
+- `await server.accept(timeoutMs)` 接收请求头并设置客户端连接的 I/O 超时。每条连接处理一个请求。处理请求后用 `request.close()` 释放连接，可将其放在 `defer` 中。
+- `await request.read(maximum)` 分段读取请求体，返回空数组时请求体结束。支持 `Content-Length` 和分块编码。请求含 `Expect: 100-continue` 时，首次读取请求体会发送临时响应。
+- `await request.startResponse(status, reason, headers, length)` 开始写响应。传入已知长度或用 `-1` 启用分块编码，再依次调用 `await response.write(bytes)` 和 `await response.finish()`。`finish()` 完成 HTTP 帧并关闭连接。
+
+服务端按 [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html) 解析 HTTP/1.1 请求边界。
 - 请求和响应正文各限 1 MiB，头部各限 64 KiB。传输、超时和校验错误通过字符串异常返回。异步请求支持 `std.async.cancel`。
 
 ## 通道与取消

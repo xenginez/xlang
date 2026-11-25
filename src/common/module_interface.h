@@ -127,7 +127,7 @@ namespace x
 	inline constexpr unsigned method_access_shift = 8;
 	inline constexpr std::uint32_t method_constructor = 1u << 10;
 	inline constexpr auto method_qualifiers = qualified_t::static_ | qualified_t::abstract_ | qualified_t::virtual_ |
-		qualified_t::override_ | qualified_t::final_;
+		qualified_t::override_ | qualified_t::final_ | qualified_t::async_;
 
 	struct module_method_contract
 	{

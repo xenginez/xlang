@@ -1049,3 +1049,115 @@ func async main() -> int32 {
 	expect_command(0 "^$" "^$" "${XC}" process-pipes.x)
 	expect_command(42 "^$" "^$" "${X}" run process-pipes.xmod)
 endif()
+
+file(WRITE "${work}/http-server.x" [=[
+import "./compiled/http.xmod", type=module as http;
+import "std.net" as net;
+import "std.encoding" as encoding;
+import "std.text" as text;
+
+func async service(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	if (request.method() != "POST" || request.target() != "/stream" || request.header("x-tag") != "stream") { return 1; }
+	var value = "";
+	while (true) {
+		var part = await request.read(2);
+		if (len(part) == 0) { break; }
+		value += encoding.decodeUtf8(part);
+	}
+	if (value != "abcdef" || len(await request.read(1)) != 0) { return 2; }
+	var response = await request.startResponse(200, "OK", [http.Header("X-Stream", "yes")], -1);
+	defer { response.close(); }
+	await response.write(encoding.bytes("ab"));
+	await response.write(encoding.bytes("cdef"));
+	await response.finish();
+	return 42;
+}
+
+func async fixed(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	if (request.target() != "/fixed") { return 3; }
+	var value = "";
+	while (true) {
+		var part = await request.read(4);
+		if (len(part) == 0) { break; }
+		value += encoding.decodeUtf8(part);
+	}
+	if (value != "test!") { return 4; }
+	try {
+		await request.startResponse(200, "OK", [http.Header("X-Test", "bad\r\n")], 0);
+		return 5;
+	} catch (error: string) {
+		if (error != "invalid HTTP response header") { return 6; }
+	}
+	var response = await request.startResponse(201, "Created", [], 3);
+	defer { response.close(); }
+	await response.write(encoding.bytes("end"));
+	await response.finish();
+	return 42;
+}
+
+func async readAll(socket: net.TcpSocket) -> string {
+	var result = "";
+	while (true) {
+		var part = await socket.receiveAsync(1024);
+		if (len(part) == 0) { break; }
+		result += encoding.decodeUtf8(part);
+	}
+	return result;
+}
+
+func async readInitial(socket: net.TcpSocket) -> string {
+	var count = 0;
+	var result = "";
+	while (count < 25) {
+		var part = await socket.receiveAsync(25 - count);
+		if (len(part) == 0) { break; }
+		count += len(part);
+		result += encoding.decodeUtf8(part);
+	}
+	return result;
+}
+
+func async main() -> int32 {
+	var server = http.listen("127.0.0.1", 0);
+	defer { server.close(); }
+	var handling = service(server);
+	var socket = await net.connectAsync("127.0.0.1", server.port());
+	defer { socket.close(); }
+	socket.setTimeout(5000);
+	await socket.sendAllAsync(encoding.bytes("POST /stream HTTP/1.1\r\nHost: localhost\r"));
+	await socket.sendAllAsync(encoding.bytes("\nTransfer-Encoding: chunked\r\nX-Tag: stream\r\n\r\n3\r\nab"));
+	await socket.sendAllAsync(encoding.bytes("c\r\n3;id=1\r\ndef\r\n0\r\nX-Trailer: value\r\n\r\n"));
+	var result = await readAll(socket);
+	if (!text.startsWith(result, "HTTP/1.1 200 OK\r\n") ||
+		!text.contains(result, "Transfer-Encoding: chunked\r\n") ||
+		!text.endsWith(result, "\r\nX-Stream: yes\r\n\r\n2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n")) { return 7; }
+	if (await handling != 42) { return 8; }
+
+	var other = await net.connectAsync("127.0.0.1", server.port());
+	defer { other.close(); }
+	other.setTimeout(5000);
+	var processing = fixed(server);
+	await other.sendAllAsync(encoding.bytes("POST /fixed HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"));
+	if (await readInitial(other) != "HTTP/1.1 100 Continue\r\n\r\n") { return 9; }
+	await other.sendAllAsync(encoding.bytes("test!"));
+	var created = await readAll(other);
+	if (created != "HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 3\r\n\r\nend" ||
+		await processing != 42) { return 10; }
+
+	var bad = await net.connectAsync("127.0.0.1", server.port());
+	defer { bad.close(); }
+	bad.setTimeout(5000);
+	var rejected = server.accept(5000);
+	await bad.sendAllAsync(encoding.bytes("POST /bad HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"));
+	if (!text.startsWith(await readAll(bad), "HTTP/1.1 400 Bad Request\r\n")) { return 11; }
+	try { await rejected; return 12; }
+	catch (error: string) { if (error != "invalid HTTP transfer coding") { return 13; } }
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" http-server.x)
+expect_command(42 "^$" "^$" "${X}" run http-server.xmod)
