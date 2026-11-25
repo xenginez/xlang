@@ -65,5 +65,10 @@ int main()
 	const auto text = heap.make_movable_with_tail<text_payload>(live, sample.size(), sample.size(), sample);
 	const auto before = reinterpret_cast<std::uintptr_t>(text->text.data());
 	heap.collect([&](const x::gc_visitor &visit) { visit(text.node()); }, true);
-	return live == sample.size() && text->text == sample && reinterpret_cast<std::uintptr_t>(text->text.data()) != before ? 0 : 5;
+	if (live != sample.size() || text->text != sample || reinterpret_cast<std::uintptr_t>(text->text.data()) == before)
+		return 5;
+	const auto stats = heap.statistics();
+	return stats.minor_collections == 3 && stats.full_collections == 3 && stats.young_nodes == 1 && stats.old_nodes == 0 &&
+		stats.reclaimed_nodes == 3 && stats.relocated_nodes == 6 && stats.relocated_bytes >= sample.size() &&
+		stats.mark_slices == 6 && stats.max_pause_nanoseconds >= stats.last_pause_nanoseconds ? 0 : 6;
 }

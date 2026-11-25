@@ -535,6 +535,16 @@ namespace
 		case standard_type::string_: return read_type(mod, index) == value_type{basetype_t::string_};
 		case standard_type::object_: return read_type(mod, index).is_dynamic();
 		case standard_type::bytes: case standard_type::strings: return standard_array(mod, index, type);
+		case standard_type::gc_statistics:
+		{
+			if (!read_type(mod, index).tuple_index)
+				return false;
+			const auto *tuple = std::get_if<module::type_section::tuple_type>(&mod._type.entries[index].info);
+			return tuple && tuple->element_types.size() == standard_gc_statistic_fields &&
+				std::ranges::all_of(tuple->element_types, [&](auto field) {
+					return read_type(mod, field) == value_type{basetype_t::int64_};
+				});
+		}
 		case standard_type::datagram: case standard_type::http_response: case standard_type::process_capture:
 		{
 			if (!read_type(mod, index).tuple_index)
@@ -3824,6 +3834,21 @@ namespace
 		void call_standard(std::uint32_t id, std::uint32_t type_index)
 		{
 			const auto function = static_cast<standard_function>(id);
+			if (function == standard_function::gc_stats)
+			{
+				const auto stats = _heap.statistics();
+				const std::array<std::uint64_t, standard_gc_statistic_fields> counters{
+					stats.minor_collections, stats.full_collections, stats.young_nodes, stats.old_nodes,
+					stats.reclaimed_nodes, stats.relocated_nodes, stats.relocated_bytes, stats.mark_slices,
+					stats.last_pause_nanoseconds, stats.max_pause_nanoseconds};
+				std::array<value, standard_gc_statistic_fields> fields;
+				std::ranges::transform(counters, fields.begin(), [](auto count) {
+					return wide_integer{basetype_t::int64_,
+						std::min(count, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))};
+				});
+				push(make_tuple(type_index, fields));
+				return;
+			}
 			if (function == standard_function::enter_task_critical || function == standard_function::leave_task_critical)
 			{
 				auto &depth = active_coroutine()->critical_depth;

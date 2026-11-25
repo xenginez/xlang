@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <compare>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <span>
@@ -128,6 +129,20 @@ namespace x
 		Data data;
 	};
 
+	struct gc_statistics
+	{
+		std::uint64_t minor_collections = 0;
+		std::uint64_t full_collections = 0;
+		std::uint64_t young_nodes = 0;
+		std::uint64_t old_nodes = 0;
+		std::uint64_t reclaimed_nodes = 0;
+		std::uint64_t relocated_nodes = 0;
+		std::uint64_t relocated_bytes = 0;
+		std::uint64_t mark_slices = 0;
+		std::uint64_t last_pause_nanoseconds = 0;
+		std::uint64_t max_pause_nanoseconds = 0;
+	};
+
 	class gc_heap
 	{
 	public:
@@ -184,6 +199,13 @@ namespace x
 		}
 		void write_barrier(gc_node &owner, gc_node *child);
 		void collect(const std::function<void(const gc_visitor &)> &roots, bool force_full);
+		gc_statistics statistics() const
+		{
+			auto result = _statistics;
+			result.young_nodes = _young.size();
+			result.old_nodes = _old.size();
+			return result;
+		}
 
 	private:
 		void remember_young_edges(gc_node &owner);
@@ -194,5 +216,6 @@ namespace x
 		std::vector<std::unique_ptr<gc_node>> _old;
 		std::vector<gc_node *> _remembered;
 		unsigned _minor_collections = 0;
+		gc_statistics _statistics;
 	};
 }

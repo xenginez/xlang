@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 
 void x::gc_space::reserve(std::size_t bytes)
 {
@@ -52,6 +53,8 @@ void x::gc_heap::remember_young_edges(gc_node &owner)
 
 void x::gc_heap::collect(const std::function<void(const gc_visitor &)> &roots, bool force_full)
 {
+	const auto started = std::chrono::steady_clock::now();
+	const auto count = _young.size() + _old.size();
 	const bool full = force_full || _minor_collections >= 8;
 	std::vector<gc_node *> pending;
 	const gc_visitor mark = [&](gc_node *node) {
@@ -75,9 +78,11 @@ void x::gc_heap::collect(const std::function<void(const gc_visitor &)> &roots, b
 	std::size_t young_bytes = 0;
 	std::size_t old_bytes = 0;
 	std::size_t promotions = 0;
+	std::size_t relocations = 0;
 	for (const auto &node : _young)
 		if (node->_marked)
 		{
+			relocations += node->relocation_size() != 0;
 			if (node->_survivals == 0)
 				young_bytes += node->relocation_size();
 			else
@@ -89,7 +94,10 @@ void x::gc_heap::collect(const std::function<void(const gc_visitor &)> &roots, b
 	if (full)
 		for (const auto &node : _old)
 			if (node->_marked)
+			{
 				old_bytes += node->relocation_size();
+				relocations += node->relocation_size() != 0;
+			}
 	gc_space compacted_young;
 	gc_space compacted_old;
 	auto &old_target = full ? compacted_old : _old_space;
@@ -143,4 +151,15 @@ void x::gc_heap::collect(const std::function<void(const gc_visitor &)> &roots, b
 
 	for (std::size_t i = full ? 0 : previously_old; i < _old.size(); ++i)
 		remember_young_edges(*_old[i]);
+	if (full)
+		++_statistics.full_collections;
+	else
+		++_statistics.minor_collections;
+	++_statistics.mark_slices;
+	_statistics.reclaimed_nodes += count - _young.size() - _old.size();
+	_statistics.relocated_nodes += relocations;
+	_statistics.relocated_bytes += young_bytes + old_bytes;
+	const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started);
+	_statistics.last_pause_nanoseconds = static_cast<std::uint64_t>(elapsed.count());
+	_statistics.max_pause_nanoseconds = std::max(_statistics.max_pause_nanoseconds, _statistics.last_pause_nanoseconds);
 }

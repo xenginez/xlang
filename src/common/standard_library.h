@@ -8,7 +8,7 @@
 namespace x
 {
 	enum class standard_type { void_, bool_, int32_, int64_, float64_, string_, bytes, strings, datagram, signal, any_task,
-		http_response, worker_function, worker_result, object_, process_capture };
+		http_response, worker_function, worker_result, object_, process_capture, gc_statistics };
 
 	enum class standard_function : std::uint32_t
 	{
@@ -36,10 +36,11 @@ namespace x
 		reload_module,
 		net_resolve_async, tcp_connect_async,
 		fs_read_async, fs_write_async, file_read_async, file_seek_async, file_write_async, file_flush_async, fs_stamp_async,
-		capture_process, tls_connect, tls_read, tls_write, tls_close,
+		capture_process, tls_connect, tls_read, tls_write, tls_close, gc_stats,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
+	inline constexpr std::size_t standard_gc_statistic_fields = 10;
 
 	struct standard_signature
 	{
@@ -52,7 +53,8 @@ namespace x
 		{
 			return asynchronous || result == standard_type::bytes || result == standard_type::strings ||
 				result == standard_type::datagram || result == standard_type::signal ||
-				result == standard_type::http_response || result == standard_type::process_capture;
+				result == standard_type::http_response || result == standard_type::process_capture ||
+				result == standard_type::gc_statistics;
 		}
 
 		std::span<const standard_type> arguments() const
@@ -178,6 +180,7 @@ namespace x
 		{"tlsRead", standard_type::bytes, {standard_type::int32_, standard_type::int32_, standard_type::int32_}, true},
 		{"tlsWrite", standard_type::void_, {standard_type::int32_, standard_type::bytes, standard_type::int32_}, true},
 		{"tlsClose", standard_type::void_, {standard_type::int32_}},
+		{"gcStats", standard_type::gc_statistics, {}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

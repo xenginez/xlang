@@ -2723,6 +2723,8 @@ namespace
 				const auto bytes = array_type_for(source, _module->find_type("byte"));
 				return tuple_type_for(source, {_module->type_int32, bytes, bytes});
 			}
+			case standard_type::gc_statistics:
+				return tuple_type_for(source, std::vector(standard_gc_statistic_fields, _module->type_int64));
 			case standard_type::signal: return task_type_for(_module->type_void);
 			case standard_type::any_task: case standard_type::worker_function: case standard_type::worker_result: break;
 			}
