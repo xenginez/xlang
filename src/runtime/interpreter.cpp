@@ -2237,23 +2237,29 @@ namespace
 				std::this_thread::sleep_until(deadline);
 		}
 
-		void submit_http_task(std::uint32_t type_index, std::span<standard_value> arguments)
+		void submit_http_task(standard_function operation, std::uint32_t type_index, std::span<standard_value> arguments)
 		{
 			if (_http_tasks.size() >= 16)
-				throw std::runtime_error("too many pending HTTP requests");
+				throw std::runtime_error("too many pending HTTP or TLS requests");
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			_pending_tasks.insert(task);
 			try
 			{
-				const auto id = _http.submit({
-					std::get<std::string>(std::move(arguments[0])),
-					std::get<std::string>(std::move(arguments[1])),
-					std::get<std::vector<std::string>>(std::move(arguments[2])),
-					std::get<std::vector<std::byte>>(std::move(arguments[3])),
-					std::get<std::int32_t>(arguments[4]),
-					std::get<std::string>(std::move(arguments[5]))
-				});
+				const auto integer = [&](std::size_t slot) { return std::get<std::int32_t>(arguments[slot]); };
+				const auto text = [&](std::size_t slot) { return std::get<std::string>(std::move(arguments[slot])); };
+				const auto bytes = [&](std::size_t slot) { return std::get<std::vector<std::byte>>(std::move(arguments[slot])); };
+				std::uint64_t id;
+				switch (operation)
+				{
+				case standard_function::tls_connect: id = _http.connect_tls(text(0), integer(1), integer(2), text(3)); break;
+				case standard_function::tls_read: id = _http.read_tls(integer(0), integer(1), integer(2)); break;
+				case standard_function::tls_write: id = _http.write_tls(integer(0), bytes(1), integer(2)); break;
+				default:
+					id = _http.submit({text(0), text(1), std::get<std::vector<std::string>>(std::move(arguments[2])),
+						bytes(3), integer(4), text(5)});
+					break;
+				}
 				_http_tasks.emplace(id, task);
 			}
 			catch (const std::runtime_error &error)
@@ -2271,11 +2277,13 @@ namespace
 			{
 				const auto pending = _http_tasks.find(completed.id);
 				auto *task = pending->second;
-				if (const auto *response = std::get_if<http_response>(&completed.result))
-					finish_task(task, standard_result_value(*response, task_layout(_module, task->type_index).result),
-						task_status::finished);
-				else
-					finish_task(task, standard_string(std::get<std::string>(completed.result)), task_status::failed);
+				std::visit([&](const auto &item) {
+					if constexpr (std::is_same_v<std::decay_t<decltype(item)>, std::string>)
+						finish_task(task, standard_string(item), task_status::failed);
+					else
+						finish_task(task, standard_result_value(item, task_layout(_module, task->type_index).result),
+							task_status::finished);
+				}, completed.result);
 				_http_tasks.erase(pending);
 			}
 		}
@@ -3574,8 +3582,9 @@ namespace
 				const auto args = std::span(arguments).first(signature.size());
 				if (standard_functions[id].asynchronous)
 				{
-					if (function == standard_function::http_request)
-						submit_http_task(type_index, args);
+					if (function == standard_function::http_request ||
+						(function >= standard_function::tls_connect && function <= standard_function::tls_write))
+						submit_http_task(function, type_index, args);
 					else if (function >= standard_function::fs_read_async && function <= standard_function::fs_stamp_async)
 					{
 						std::vector<standard_value> copied(std::make_move_iterator(args.begin()), std::make_move_iterator(args.end()));
@@ -3589,7 +3598,9 @@ namespace
 				}
 				if (function == standard_function::tcp_send || function == standard_function::tcp_shutdown_write)
 					check_socket_write(std::get<std::int32_t>(arguments[0]));
-				if (function == standard_function::reload_module)
+				if (function == standard_function::tls_close)
+					_http.close_tls(std::get<std::int32_t>(arguments[0]));
+				else if (function == standard_function::reload_module)
 					result = reload_module(std::get<std::string>(arguments[0]));
 				else if (_file_io && ((function >= standard_function::file_open_read && function <= standard_function::file_close) ||
 					function == standard_function::fs_read || function == standard_function::fs_write))

@@ -30,7 +30,7 @@ func main() {
 | `std.async` | `sleep`、异步 `readText`、`writeText` 和 `cancel` |
 | `std.sync` | 协作式任务适用的 `Mutex`、`Semaphore`、`CountDownLatch` 和异步等待 |
 | `std.concurrent` | 协作式任务组合、有界 `Channel<T>`，以及按输入顺序返回结果的 `parallelMapOrdered` |
-| `std.net` | 主机名解析、TCP 和 UDP，提供可取消的异步解析、建连与收发 |
+| `std.net` | 主机名解析、TCP、UDP 和 TLS 客户端套接字，提供可取消的异步建连与收发 |
 | `std.http` | HTTP/HTTPS 客户端、HTTP/1.1 流式服务端和 WebSocket 服务端 |
 | `std.runtime` | 在原 VM 内替换经过校验的兼容模块代码 |
 
@@ -51,6 +51,8 @@ func main() {
 - TCP 的 `receive(maximum)` 和 `receiveAsync(maximum)` 可返回少于请求的字节，空数组表示对端结束发送。`receiveExactly` 在提前结束时抛出异常。`acceptAsync`、`sendAllAsync` 和 `receiveAsync` 返回任务。同一个 TCP 套接字可同时读和写，单次只能有一个尚未完成的发送。`shutdownWrite()` 在发送完成后关闭写方向，读方向仍可接收对端响应。
 - `net.bindUdp(address, port)` 创建 UDP 套接字。用 `sendTo(peer: Endpoint, data: byte[])` 或 `await sendToAsync(peer, data)` 发送单个数据报。目的地址为与本地套接字同一地址族的数字地址，单个数据报最多 65,507 字节。`receive()` 和 `await receiveAsync()` 返回 `Datagram`，其中 `data` 是完整数据，`peer` 是发送方。空数据报仍是有效消息。
 - 同步网络调用会占用解释器线程。异步套接字操作等待时，调度器可运行其他任务。套接字默认超时为 5 秒，可用 `setTimeout` 为后续操作设置超时。DNS 查询使用系统解析器的超时。
+
+启用 `XLANG_ENABLE_HTTP` 后，`net.connectTlsAsync(hostname, port, timeoutMs, caFile)` 建立经证书和主机名校验的 TLS 客户端连接。`caFile` 为空时使用后端配置的信任来源。传入 CA 文件时使用 PEM 格式。握手完成后可通过 `sendAllAsync` 和 `receiveAsync` 读写任意字节，单个连接允许同时等待一次读和一次写。取消写入会关闭连接。使用结束后调用 `close()`。
 
 ## HTTP 与 HTTPS
 

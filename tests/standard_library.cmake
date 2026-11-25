@@ -912,12 +912,16 @@ func async main() -> int32 {
 else()
 	file(WRITE "${work}/http-disabled.x" [=[
 import "std.http" as http;
+import "std.net" as net;
 func main() -> int32 {
-	if (http.available()) { return 1; }
+	if (http.available() || net.tlsAvailable()) { return 1; }
 	try { http.get("http://127.0.0.1"); } catch (error: string) {
-		if (error == "HTTP support is disabled in this xlang build") { return 42; }
+		if (error != "HTTP support is disabled in this xlang build") { return 2; }
+		try { net.connectTls("localhost", 443); } catch (error: string) {
+			if (error == "TLS support is disabled in this xlang build") { return 42; }
+		}
 	}
-	return 2;
+	return 3;
 }
 ]=])
 	expect_command(0 "^$" "^$" "${XC}" http-disabled.x)

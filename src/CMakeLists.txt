@@ -37,6 +37,16 @@ if(BUILD_TESTING)
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> "-DLIB=${PROJECT_SOURCE_DIR}/lib"
 		-DHTTP=${XLANG_ENABLE_HTTP} -DJIT=${XLANG_ENABLE_JIT} -DPROCESS_FIXTURE=$<TARGET_FILE:xlang_process_fixture>
 		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
+	if(XLANG_ENABLE_HTTP)
+		find_program(XLANG_TEST_NODE node)
+		find_program(XLANG_TEST_OPENSSL openssl)
+		if(XLANG_TEST_NODE AND XLANG_TEST_OPENSSL)
+			add_test(NAME xlang.tls_socket
+				COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/tls_socket.cjs"
+				$<TARGET_FILE:xc> $<TARGET_FILE:x> "${XLANG_TEST_OPENSSL}")
+			set_tests_properties(xlang.tls_socket PROPERTIES TIMEOUT 25)
+		endif()
+	endif()
 	add_test(NAME xlang.formatter
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXF=$<TARGET_FILE:xf> -DX=$<TARGET_FILE:x>

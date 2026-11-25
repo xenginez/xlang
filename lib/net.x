@@ -133,3 +133,62 @@ public class UdpSocket {
 }
 
 public func bindUdp(address: string, port: int32) -> UdpSocket { return UdpSocket.bind(address, port); }
+
+public class TlsSocket {
+	var handle: int32;
+	var timeoutMs: int32;
+
+	private construct(handle: int32, timeoutMs: int32) {
+		this.handle = handle;
+		this.timeoutMs = timeoutMs;
+	}
+
+	public func static async connect(hostname: string, port: int32, timeoutMs: int32, caFile: string) -> TlsSocket {
+		var pending = host.tlsConnect(hostname, port, timeoutMs, caFile);
+		var transferred = false;
+		defer {
+			if (!transferred && !tasks.cancel(pending)) {
+				try { host.tlsClose(await pending); } catch (error: string) {}
+			}
+		}
+		var socket = TlsSocket(await pending, timeoutMs);
+		transferred = true;
+		return socket;
+	}
+
+	public func setTimeout(milliseconds: int32) {
+		if (milliseconds < 1 || milliseconds > 60000) { throw "TLS timeout must be 1 to 60000 milliseconds"; }
+		this.timeoutMs = milliseconds;
+	}
+	public func receiveAsync(maximum: int32) -> task<byte[]> {
+		return host.tlsRead(this.handle, maximum, this.timeoutMs);
+	}
+	public func sendAllAsync(data: byte[]) -> task<void> {
+		return host.tlsWrite(this.handle, data, this.timeoutMs);
+	}
+	public func receive(maximum: int32) -> byte[] { return await this.receiveAsync(maximum); }
+	public func sendAll(data: byte[]) { await this.sendAllAsync(data); }
+	public func closed() -> bool { return this.handle == 0; }
+	public func close() {
+		host.tlsClose(this.handle);
+		this.handle = 0;
+	}
+}
+
+public func tlsAvailable() -> bool { return host.httpAvailable(); }
+
+public func connectTlsAsync(hostname: string, port: int32, timeoutMs: int32, caFile: string) -> task<TlsSocket> {
+	return TlsSocket.connect(hostname, port, timeoutMs, caFile);
+}
+
+public func connectTlsAsync(hostname: string, port: int32) -> task<TlsSocket> {
+	return connectTlsAsync(hostname, port, 5000, "");
+}
+
+public func connectTls(hostname: string, port: int32, timeoutMs: int32, caFile: string) -> TlsSocket {
+	return await connectTlsAsync(hostname, port, timeoutMs, caFile);
+}
+
+public func connectTls(hostname: string, port: int32) -> TlsSocket {
+	return await connectTlsAsync(hostname, port);
+}
