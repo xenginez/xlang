@@ -1161,3 +1161,110 @@ func async main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" http-server.x)
 expect_command(42 "^$" "^$" "${X}" run http-server.xmod)
+
+file(WRITE "${work}/websocket.x" [=[
+import "./compiled/http.xmod", type=module as http;
+import "std.net" as net;
+import "std.encoding" as encoding;
+import "std.text" as text;
+
+func async exact(socket: net.TcpSocket, size: int32) -> byte[] {
+	var result = new byte[](size);
+	var offset = 0;
+	while (offset < size) {
+		var part = await socket.receiveAsync(size - offset);
+		if (len(part) == 0) { throw "unexpected WebSocket EOF"; }
+		foreach (unit, index : part) { result[offset + index] = unit; }
+		offset += len(part);
+	}
+	return result;
+}
+
+func async opening(socket: net.TcpSocket) -> string {
+	var head = "";
+	while (!text.endsWith(head, "\r\n\r\n")) { head += encoding.decodeUtf8(await exact(socket, 1)); }
+	return head;
+}
+
+func async serve(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	try { await request.upgradeWebSocket("absent"); return 1; }
+	catch (error: string) { if (error != "WebSocket subprotocol was not requested") { return 2; } }
+	var ws = await request.upgradeWebSocket("test");
+	defer { ws.abort(); }
+	request.close();
+	if (ws.subprotocol() != "test") { return 3; }
+	var message = await ws.receive();
+	if (message.opcode != 1 || encoding.decodeUtf8(message.data) != "hello") { return 4; }
+	await ws.sendText("welcome");
+	var binary = new byte[](130);
+	binary[0] = 255;
+	binary[129] = 42;
+	await ws.sendBinary(binary);
+	await ws.close(1000, "done");
+	var closed = await ws.receive();
+	if (closed.opcode != 8 || len(closed.data) != 2 || closed.data[0] != 3 || closed.data[1] != 232) { return 5; }
+	return 42;
+}
+
+func async rejectUnmasked(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	var ws = await request.upgradeWebSocket("");
+	defer { ws.abort(); }
+	try { await ws.receive(); return 6; }
+	catch (error: string) { return error == "invalid WebSocket frame" ? 42 : 7; }
+}
+
+func async main() -> int32 {
+	var server = http.listen("127.0.0.1", 0);
+	defer { server.close(); }
+	var service = serve(server);
+	var socket = await net.connectAsync("127.0.0.1", server.port());
+	defer { socket.close(); }
+	socket.setTimeout(5000);
+	var request = "GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: test, other\r\n\r\n";
+	var head = encoding.bytes(request);
+	var payload: byte[] = [
+		1, 130, 1, 2, 3, 4, 105, 103,
+		137, 129, 1, 2, 3, 4, 113,
+		128, 131, 1, 2, 3, 4, 109, 110, 108
+	];
+	var pipeline = new byte[](len(head) + len(payload));
+	foreach (unit, index : head) { pipeline[index] = unit; }
+	foreach (unit, index : payload) { pipeline[len(head) + index] = unit; }
+	await socket.sendAllAsync(pipeline);
+	var switched = await opening(socket);
+	if (switched != "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+		"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: test\r\n\r\n") { return 8; }
+	var pong = await exact(socket, 3);
+	if (pong[0] != 138 || pong[1] != 1 || pong[2] != 112) { return 9; }
+	var prefix = await exact(socket, 2);
+	if (prefix[0] != 129 || prefix[1] != 7 || encoding.decodeUtf8(await exact(socket, 7)) != "welcome") { return 10; }
+	var extended = await exact(socket, 4);
+	if (extended[0] != 130 || extended[1] != 126 || extended[2] != 0 || extended[3] != 130) { return 11; }
+	var binary = await exact(socket, 130);
+	if (binary[0] != 255 || binary[129] != 42) { return 12; }
+	var closed = await exact(socket, 4);
+	if (closed[0] != 136 || closed[1] != 6 || closed[2] != 3 || closed[3] != 232 ||
+		encoding.decodeUtf8(await exact(socket, 4)) != "done") { return 13; }
+	await socket.sendAllAsync([136, 130, 1, 2, 3, 4, 2, 234]);
+	if (await service != 42) { return 14; }
+
+	var rejecting = rejectUnmasked(server);
+	var invalid = await net.connectAsync("127.0.0.1", server.port());
+	defer { invalid.close(); }
+	invalid.setTimeout(5000);
+	await invalid.sendAllAsync(head);
+	if (!text.startsWith(await opening(invalid), "HTTP/1.1 101 ")) { return 15; }
+	await invalid.sendAllAsync([129, 1, 65]);
+	var protocolError = await exact(invalid, 4);
+	if (protocolError[0] != 136 || protocolError[1] != 2 || protocolError[2] != 3 || protocolError[3] != 234 ||
+		await rejecting != 42) { return 16; }
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" websocket.x)
+expect_command(42 "^$" "^$" "${X}" run websocket.xmod)

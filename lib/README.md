@@ -31,7 +31,7 @@ func main() {
 | `std.sync` | 协作式任务适用的 `Mutex`、`Semaphore`、`CountDownLatch` 和异步等待 |
 | `std.concurrent` | 协作式任务组合、有界 `Channel<T>`，以及按输入顺序返回结果的 `parallelMapOrdered` |
 | `std.net` | 主机名解析、TCP 和 UDP，提供可取消的异步解析、建连与收发 |
-| `std.http` | HTTP/HTTPS 客户端、HTTP/1.1 服务端和流式请求体与响应体 |
+| `std.http` | HTTP/HTTPS 客户端、HTTP/1.1 流式服务端和 WebSocket 服务端 |
 | `std.runtime` | 在原 VM 内替换经过校验的兼容模块代码 |
 
 ## 输入、错误和资源
@@ -78,6 +78,14 @@ func async main() {
 - `await request.startResponse(status, reason, headers, length)` 开始写响应。传入已知长度或用 `-1` 启用分块编码，再依次调用 `await response.write(bytes)` 和 `await response.finish()`。`finish()` 完成 HTTP 帧并关闭连接。
 
 服务端按 [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html) 解析 HTTP/1.1 请求边界。
+
+在 HTTP 处理器中调用 `await request.upgradeWebSocket(subprotocol)` 可升级到 WebSocket。用空字符串省略子协议，用 `request.header("Origin")` 读取来源并应用服务的来源策略。升级后由返回的 WebSocket 管理连接。
+
+- `await socket.receive()` 返回合并后的完整消息，`opcode` 为 1 时是 UTF-8 文本，为 2 时是二进制，为 8 时是对端关闭消息。接收过程中自动应答 ping。
+- `await socket.sendText(text)` 和 `await socket.sendBinary(bytes)` 发送消息。消息最大 1 MiB。
+- `await socket.close(code, reason)` 发送关闭帧，然后可用 `receive()` 等待对端应答。`socket.abort()` 可立即释放连接，适合放在 `defer` 中。
+
+握手与帧格式遵循 [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)。
 - 请求和响应正文各限 1 MiB，头部各限 64 KiB。传输、超时和校验错误通过字符串异常返回。异步请求支持 `std.async.cancel`。
 
 ## 通道与取消
