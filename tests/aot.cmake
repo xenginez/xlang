@@ -73,10 +73,10 @@ func readSecond() -> int32 { return second; }
 func main() -> int32 { return first; }
 ]=])
 file(WRITE "${work}/unsupported.x" [=[
-class Box {
-	public func value() -> int32 { return 42; }
+func main() -> int32 {
+	if (typeof(42) == "int32") { return 42; }
+	return 0;
 }
-func main() -> int32 { return (new Box()).value(); }
 ]=])
 file(WRITE "${work}/arrays.x" [=[
 var shared = [0, 0];
@@ -170,6 +170,39 @@ func main() -> int32 {
 	return result.entry.data[1][0];
 }
 ]=])
+file(WRITE "${work}/objects.x" [=[
+interface Reader { func read() -> int32; }
+class Base : Reader {
+	public var text: string;
+	public var next: Base;
+	public var number: int32;
+	public var const increment: int32 = 2;
+	construct(number: int32) { this.number = number; }
+	public func virtual read() -> int32 { return this.number; }
+}
+class Derived : Base {
+	construct(number: int32) { super(number); }
+	public func override read() -> int32 { return base.read() + this.increment; }
+}
+class Other : Base { construct(number: int32) { super(number); } }
+func throughBase(value: Base) -> int32 { return value.read(); }
+func throughInterface(value: Reader) -> int32 { return value.read(); }
+func main() -> int32 {
+	var plain = new Base(2);
+	var special: Base = new Derived(40);
+	var values = new Base[](3);
+	if (values[2] != null || special.next != null || special.text != "") { return 2; }
+	values[0] = special;
+	values[1] = plain;
+	if (throughBase(values[1]) != 2 || throughBase(values[0]) != 42) { return 3; }
+	if (!(special is Derived) || special as Other != null || cast<Derived>(special) != special) { return 4; }
+	var dynamicReader: Reader = special;
+	special.next = plain;
+	plain.next = special;
+	if (special.next.next != special || values[0] == values[1]) { return 5; }
+	return throughInterface(dynamicReader);
+}
+]=])
 file(WRITE "${work}/tuples.x" [=[
 struct Point { x: int32; label: string; offset: float64; }
 var origin = Point(40, "起" + "点", -0.0);
@@ -228,10 +261,11 @@ run(0 "^$" "${XC}" --aot arrays.x)
 run(0 "^$" "${XC}" --aot array-failure.x)
 run(0 "^$" "${XC}" --aot closures.x)
 run(0 "^$" "${XC}" --aot aggregates.x)
+run(0 "^$" "${XC}" --aot objects.x)
 run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
 run(0 "^$" "${XC}" --aot uninitialized.x)
-run(1 "unsupported native function signature" "${XC}" --aot unsupported.x)
+run(1 "unsupported native bytecode" "${XC}" --aot unsupported.x)
 if(EXISTS "${work}/unsupported.${object_ext}")
 	message(FATAL_ERROR "An unsupported program produced a native object")
 endif()
@@ -239,7 +273,7 @@ endif()
 set(link_project [=[
 cmake_minimum_required(VERSION 3.14)
 project(xlang_native_fixture C)
-foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures tuples failure uninitialized)
+foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures objects tuples failure uninitialized)
 	set_source_files_properties("${name}.@object_ext@" PROPERTIES EXTERNAL_OBJECT TRUE)
 	add_executable(${name} "${name}.@object_ext@")
 	set_target_properties(${name} PROPERTIES LINKER_LANGUAGE C)
@@ -265,6 +299,7 @@ file(READ "${work}/linked/arrays-${CONFIG}.txt" arrays)
 file(READ "${work}/linked/array-failure-${CONFIG}.txt" array_failure)
 file(READ "${work}/linked/aggregates-${CONFIG}.txt" aggregates)
 file(READ "${work}/linked/closures-${CONFIG}.txt" closures)
+file(READ "${work}/linked/objects-${CONFIG}.txt" objects)
 file(READ "${work}/linked/tuples-${CONFIG}.txt" tuples)
 file(READ "${work}/linked/failure-${CONFIG}.txt" failure)
 file(READ "${work}/linked/uninitialized-${CONFIG}.txt" uninitialized)
@@ -278,6 +313,7 @@ run(42 "^$" "${arrays}")
 run(1 "^$" "${array_failure}")
 run(42 "^$" "${aggregates}")
 run(42 "^$" "${closures}")
+run(42 "^$" "${objects}")
 run(42 "^$" "${tuples}")
 run(1 "^$" "${failure}")
 run(1 "^$" "${uninitialized}")

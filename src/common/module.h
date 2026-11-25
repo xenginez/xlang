@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 #include <variant>
@@ -298,4 +299,10 @@ namespace x
 		static int read_f64(const std::vector<std::byte> &bytes, int offset, double &value);
 		static int read_str(const std::vector<std::byte> &bytes, int offset, std::string &value);
 	};
+
+	const module::type_section::class_type &class_type(const module &mod, std::uint32_t index);
+	const module::type_section::interface_type &interface_type(const module &mod, std::uint32_t index);
+	bool class_is_a(const module &mod, std::uint32_t actual, std::uint32_t expected);
+	std::span<const std::uint32_t> class_table(const module &mod, std::uint32_t index);
+	std::span<const std::uint32_t> virtual_table(const module &mod, std::uint32_t index);
 }

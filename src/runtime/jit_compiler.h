@@ -43,6 +43,13 @@ namespace x
 		comparison_limit,
 		closure_limit,
 		indirect_target,
+		object_limit,
+		null_object,
+		null_receiver,
+		uninitialized_field,
+		const_field,
+		object_cast,
+		method_target,
 		integer_overflow_base = 0x100
 	};
 
@@ -65,6 +72,7 @@ namespace x
 	inline constexpr std::uint64_t jit_array_type_base = 0x10000;
 	inline constexpr std::uint64_t jit_tuple_type_base = 0x10000000;
 	inline constexpr std::uint64_t jit_closure_type_base = 0x20000000;
+	inline constexpr std::uint64_t jit_object_type_base = 0x30000000;
 
 	struct jit_aggregate_view
 	{
@@ -91,6 +99,7 @@ namespace x
 		std::uint64_t array_slots = 0;
 		std::uint64_t tuple_slots = 0;
 		std::uint64_t closure_slots = 0;
+		std::uint64_t object_slots = 0;
 		jit_allocation *allocations = nullptr;
 		jit_allocation *pending_releases = nullptr;
 

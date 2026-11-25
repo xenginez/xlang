@@ -1,10 +1,67 @@
 #include "bytecode.h"
 
+#include <algorithm>
 #include <bit>
 #include <format>
 #include <stdexcept>
 
 #include "module.h"
+
+const x::module::type_section::class_type &x::class_type(const module &mod, std::uint32_t index)
+{
+	if (index < mod._type.entries.size())
+		if (const auto *type = std::get_if<module::type_section::class_type>(&mod._type.entries[index].info))
+			return *type;
+	throw std::runtime_error("invalid class type index");
+}
+
+const x::module::type_section::interface_type &x::interface_type(const module &mod, std::uint32_t index)
+{
+	if (index < mod._type.entries.size())
+		if (const auto *type = std::get_if<module::type_section::interface_type>(&mod._type.entries[index].info))
+			return *type;
+	throw std::runtime_error("invalid interface type index");
+}
+
+bool x::class_is_a(const module &mod, std::uint32_t actual, std::uint32_t expected)
+{
+	for (std::uint32_t depth = 0; actual != no_module_index; ++depth)
+	{
+		if (depth >= max_inheritance_depth)
+			throw std::runtime_error("invalid class inheritance chain");
+		if (actual == expected)
+			return true;
+		const auto &layout = class_type(mod, actual);
+		if (std::ranges::find(layout.interface_indices, expected) != layout.interface_indices.end())
+			return true;
+		actual = layout.base_index;
+	}
+	return false;
+}
+
+std::span<const std::uint32_t> x::class_table(const module &mod, std::uint32_t index)
+{
+	const auto table_index = class_type(mod, index).vtable;
+	if (table_index == no_module_index)
+		return {};
+	if (table_index >= mod._vtable.entries.size() || mod._vtable.entries[table_index].type_index != index)
+		throw std::runtime_error("invalid class virtual table");
+	return mod._vtable.entries[table_index].function_indices;
+}
+
+std::span<const std::uint32_t> x::virtual_table(const module &mod, std::uint32_t index)
+{
+	const auto table = class_table(mod, index);
+	auto size = table.size();
+	for (const auto contract : class_type(mod, index).interface_indices)
+	{
+		const auto methods = interface_type(mod, contract).function_indices.size();
+		if (methods > size)
+			throw std::runtime_error("invalid interface dispatch table");
+		size -= methods;
+	}
+	return table.first(size);
+}
 
 namespace
 {

@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,6 +62,16 @@ namespace
 		return static_cast<basetype_t>(jit_closure_type_base + index);
 	}
 
+	constexpr basetype_t native_object_type(std::uint32_t index)
+	{
+		return static_cast<basetype_t>(jit_object_type_base + index);
+	}
+
+	constexpr bool is_native_object(basetype_t type)
+	{
+		return static_cast<std::uint32_t>(type) >= jit_object_type_base;
+	}
+
 	struct stack_effect
 	{
 		int pop;
@@ -110,6 +121,7 @@ namespace
 		switch (inst.opcode)
 		{
 		case op::ldc_i32_: case op::ldc_true_: case op::ldc_false_: case op::ldloc_: case op::ldarg_: case op::ldc_str_:
+		case op::ldc_null_: case op::newobj_:
 			return stack_effect{0, 1};
 		case op::ldc_floating_:
 			return supported_float(inst.operand) ? std::optional(stack_effect{0, 1}) : std::nullopt;
@@ -133,6 +145,10 @@ namespace
 		case op::newtuple_: return stack_effect{static_cast<int>(inst.extra), 1};
 		case op::newclosure_: return stack_effect{static_cast<int>(inst.literal), 1};
 		case op::call_indirect_: return stack_effect{static_cast<int>(inst.extra) + 1, static_cast<int>(inst.literal)};
+		case op::callvirt_: case op::callinterface_:
+			return stack_effect{static_cast<int>(inst.extra), static_cast<int>(inst.literal)};
+		case op::ldfield_: case op::cast_: case op::isinst_: case op::trycast_: return stack_effect{1, 1};
+		case op::stfield_: return stack_effect{2, 0};
 		case op::ldtuple_: return stack_effect{1, 1};
 		case op::ldelem_: return stack_effect{2, 1};
 		case op::stelem_: return stack_effect{3, 0};
@@ -241,9 +257,19 @@ namespace
 	{
 		const auto i64 = LLVMInt64TypeInContext(context);
 		const auto pointer = LLVMPointerTypeInContext(context, 0);
-		LLVMTypeRef fields[] = {i64, i64, i64, i64, pointer, pointer};
-		return LLVMStructTypeInContext(context, fields, 6, false);
+		LLVMTypeRef fields[] = {i64, i64, i64, i64, i64, pointer, pointer};
+		return LLVMStructTypeInContext(context, fields, 7, false);
 	}
+
+	using native_methods = std::map<std::pair<op, std::uint32_t>, std::vector<std::pair<std::uint32_t, std::uint32_t>>>;
+
+	struct native_field
+	{
+		basetype_t owner;
+		basetype_t type;
+		std::uint32_t offset;
+		bool is_mutable;
+	};
 
 	struct native_support
 	{
@@ -266,6 +292,11 @@ namespace
 		std::vector<std::vector<basetype_t>> tuple_fields;
 		std::map<std::uint32_t, std::vector<std::uint32_t>> closure_targets;
 		std::uint32_t max_indirect_parameters = 0;
+		LLVMValueRef class_matches = nullptr;
+		LLVMValueRef empty_string = nullptr;
+		std::map<std::uint32_t, std::vector<basetype_t>> object_fields;
+		std::map<std::uint32_t, native_field> fields;
+		native_methods methods;
 	};
 
 	class ir_function
@@ -435,7 +466,32 @@ namespace
 
 		void require_tag(LLVMValueRef slot, basetype_t type, jit_status status) const
 		{
-			guard(compare(LLVMIntEQ, type_tag(slot), tag(type)), status);
+			guard(is_native_object(type) ? matches_type(type_tag(slot), tag(type)) :
+				compare(LLVMIntEQ, type_tag(slot), tag(type)), status);
+		}
+
+		LLVMValueRef matches_type(LLVMValueRef actual, LLVMValueRef expected) const
+		{
+			if (!_support.class_matches)
+				return compare(LLVMIntEQ, actual, expected);
+			LLVMValueRef args[] = {actual, expected};
+			return LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.class_matches), _support.class_matches, args, 2, "");
+		}
+
+		LLVMValueRef object_field(LLVMValueRef slot, const native_field &field, LLVMValueRef &object) const
+		{
+			require_tag(slot, field.owner, jit_status::operand_type);
+			guard(compare(LLVMIntNE, payload(slot), constant(_i64, 0)), jit_status::null_object);
+			const auto pointer = LLVMPointerTypeInContext(_context, 0);
+			object = LLVMBuildIntToPtr(builder(), payload(slot), pointer, "");
+			guard(compare(LLVMIntULT, constant(_i64, field.offset), aggregate_field(object, 0, _i64)), jit_status::operand_type);
+			return address(aggregate_field(object, 1, pointer), field.offset);
+		}
+
+		void mark_modified(LLVMValueRef reference) const
+		{
+			LLVMBuildStore(builder(), constant(_i64, 1),
+				LLVMBuildStructGEP2(builder(), _support.aggregate_descriptor, reference, 4, ""));
 		}
 
 		LLVMValueRef pack(LLVMValueRef number, LLVMValueRef type) const
@@ -804,6 +860,7 @@ namespace
 			switch (operation)
 			{
 			case op::ldc_i32_: store(top, pack(constant(_i32, arg), basetype_t::int32_)); break;
+			case op::ldc_null_: store(top, pack(constant(_i64, 0), basetype_t::object_)); break;
 			case op::ldc_true_: case op::ldc_false_:
 				store(top, pack(constant(_i64, operation == op::ldc_true_), basetype_t::bool_));
 				break;
@@ -872,6 +929,65 @@ namespace
 				store(first, pack(result, native_closure_type(extra)));
 				break;
 			}
+			case op::newobj_:
+			{
+				const auto &fields = _support.object_fields.at(arg);
+				LLVMValueRef args[] = {constant(_i64, fields.size()), tag(basetype_t::void_), memory_usage(), constant(_i64, 4)};
+				const auto result = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.make_aggregate), _support.make_aggregate, args, 4, "");
+				guard(compare(LLVMIntNE, result, constant(_i64, 0)), jit_status::object_limit);
+				const auto pointer = LLVMPointerTypeInContext(_context, 0);
+				const auto object = LLVMBuildIntToPtr(builder(), result, pointer, "");
+				const auto data = aggregate_field(object, 1, pointer);
+				for (std::uint32_t i = 0; i < fields.size(); ++i)
+				{
+					const auto type = fields[i];
+					const auto bits = type == basetype_t::string_ ? LLVMConstPtrToInt(_support.empty_string, _i64) : constant(_i64, 0);
+					LLVMBuildStore(builder(), pack(bits, type), address(data, i));
+				}
+				store(top, pack(result, native_object_type(arg)));
+				break;
+			}
+			case op::ldfield_: case op::stfield_:
+			{
+				const auto &field = _support.fields.at(arg);
+				const auto receiver = operation == op::ldfield_ ? top - 1 : top - 2;
+				LLVMValueRef object;
+				const auto location = object_field(load(receiver), field, object);
+				if (operation == op::ldfield_)
+				{
+					const auto field_value = LLVMBuildLoad2(builder(), _slot_type, location, "");
+					guard(compare(LLVMIntNE, type_tag(field_value), tag(basetype_t::void_)), jit_status::uninitialized_field);
+					store(receiver, field_value);
+				}
+				else
+				{
+					const auto field_value = load(top - 1);
+					require_tag(field_value, field.type, jit_status::value_type);
+					if (!field.is_mutable)
+					{
+						const auto previous = LLVMBuildLoad2(builder(), _slot_type, location, "");
+						guard(compare(LLVMIntEQ, type_tag(previous), tag(basetype_t::void_)), jit_status::const_field);
+					}
+					assign(location, field_value);
+					mark_modified(object);
+				}
+				break;
+			}
+			case op::cast_: case op::isinst_: case op::trycast_:
+			{
+				const auto source = load(top - 1);
+				const auto type = type_tag(source);
+				const auto matches = matches_type(type, tag(native_object_type(arg)));
+				const auto applies = LLVMBuildAnd(builder(), matches, compare(LLVMIntNE, payload(source), constant(_i64, 0)), "");
+				if (operation == op::cast_)
+					guard(matches, jit_status::object_cast);
+				else if (operation == op::isinst_)
+					store(top - 1, pack(applies, basetype_t::bool_));
+				else
+					store(top - 1, pack(LLVMBuildSelect(builder(), applies, payload(source), constant(_i64, 0), ""),
+						LLVMBuildSelect(builder(), applies, type, tag(basetype_t::object_), "")));
+				break;
+			}
 			case op::ldtuple_:
 			{
 				const auto item = load(top - 1);
@@ -899,10 +1015,9 @@ namespace
 			{
 				const auto reference = array(load(top - 3));
 				const auto value = load(top - 1);
-				guard(compare(LLVMIntEQ, type_tag(value), aggregate_field(reference, 3, _i64)), jit_status::value_type);
+				guard(matches_type(type_tag(value), aggregate_field(reference, 3, _i64)), jit_status::value_type);
 				assign(array_element(reference, load(top - 2)), value);
-				LLVMBuildStore(builder(), constant(_i64, 1),
-					LLVMBuildStructGEP2(builder(), _support.aggregate_descriptor, reference, 4, ""));
+				mark_modified(reference);
 				break;
 			}
 			case op::convert_integer_: case op::convert_floating_:
@@ -969,6 +1084,29 @@ namespace
 				const auto &target = _calls[arg];
 				const auto base = address(_slots, top - static_cast<std::uint32_t>(target.parameters));
 				invoke(target.function, base, base);
+				break;
+			}
+			case op::callvirt_: case op::callinterface_:
+			{
+				const auto first = top - extra;
+				const auto receiver = load(first);
+				guard(compare(LLVMIntNE, payload(receiver), constant(_i64, 0)), jit_status::null_receiver);
+				const auto unavailable = block("call.method.unavailable");
+				const auto complete = block("call.method.complete");
+				const auto &choices = _support.methods.at({operation, arg});
+				const auto base = address(_slots, first);
+				const auto dispatch = LLVMBuildSwitch(builder(), type_tag(receiver), unavailable, static_cast<unsigned>(choices.size()));
+				for (const auto &[actual, target] : choices)
+				{
+					const auto target_block = block("call.method.target");
+					LLVMAddCase(dispatch, tag(native_object_type(actual)), target_block);
+					at(target_block);
+					invoke(_calls[target].function, base, base);
+					LLVMBuildBr(builder(), complete);
+				}
+				at(unavailable);
+				finish(constant(_i32, static_cast<std::uint32_t>(jit_status::method_target)));
+				at(complete);
 				break;
 			}
 			case op::call_indirect_:
@@ -1160,6 +1298,12 @@ namespace
 			}
 
 			const auto &info = _source._type.entries[index].info;
+			if (std::holds_alternative<module::type_section::class_type>(info) ||
+				std::holds_alternative<module::type_section::interface_type>(info))
+			{
+				result.type = native_object_type(index);
+				return result;
+			}
 			if (const auto *callable = std::get_if<module::type_section::function_type>(&info))
 			{
 				if (callable->results.size() <= 1 && callable->params.size() <= 1024)
@@ -1204,9 +1348,30 @@ namespace
 			throw std::runtime_error("unsupported native function signature");
 		}
 
+		native_field field(std::uint32_t index)
+		{
+			const auto &member = _source._member.entries.at(index);
+			if (_field_owners.empty())
+			{
+				_field_owners.resize(_source._member.entries.size(), no_module_index);
+				for (std::uint32_t type = 0; type < _source._type.entries.size(); ++type)
+					if (const auto *object = std::get_if<module::type_section::class_type>(&_source._type.entries[type].info))
+					{
+						const auto inherited = object->base_index == no_module_index ? 0
+							: class_type(_source, object->base_index).member_indices.size();
+						for (std::size_t i = inherited; i < object->member_indices.size(); ++i)
+							_field_owners.at(object->member_indices[i]) = type;
+					}
+			}
+			if (_field_owners[index] == no_module_index || member.is_thread)
+				throw std::runtime_error("unsupported native field layout");
+			return {native_object_type(_field_owners[index]), signature_type(member.type_index), member.offset, member.is_mutable};
+		}
+
 	private:
 		const module &_source;
 		std::vector<layout> _layouts;
+		std::vector<std::uint32_t> _field_owners;
 	};
 
 	std::optional<basetype_t> native_global_type(native_types &types, const module::global_section::entry &entry)
@@ -1216,10 +1381,16 @@ namespace
 		return types.get(entry.type_index).type;
 	}
 
+	const module::type_section::function_type &function_type(const module &source, std::uint32_t index)
+	{
+		const auto &entry = source._function.entries.at(index);
+		return std::get<module::type_section::function_type>(source._type.entries.at(entry.type_index).info);
+	}
+
 	bytecode_function read_bytecode_function(const module &source, native_types &types, std::uint32_t index)
 	{
 		const auto &entry = source._function.entries.at(index);
-		const auto &signature = std::get<module::type_section::function_type>(source._type.entries.at(entry.type_index).info);
+		const auto &signature = function_type(source, index);
 		if (signature.results.size() > 1 || signature.params.size() > 1024)
 			throw std::runtime_error("unsupported native function signature");
 		bytecode_function function;
@@ -1258,8 +1429,7 @@ namespace
 				types.signature_type(type_index);
 				if (instruction.op == op::newclosure_)
 				{
-					const auto target_index = source._function.entries.at(instruction.operand).type_index;
-					const auto &target = std::get<module::type_section::function_type>(source._type.entries.at(target_index).info);
+					const auto &target = function_type(source, instruction.operand);
 					if (target.results != exposed.results || target.params.size() < exposed.params.size() ||
 						!std::equal(exposed.params.rbegin(), exposed.params.rend(), target.params.rbegin()))
 						throw std::runtime_error("closure target does not match the function signature");
@@ -1271,15 +1441,94 @@ namespace
 					literal = exposed.results.size();
 				}
 			}
+			else if (instruction.op == op::newobj_)
+			{
+				const auto &object = class_type(source, instruction.operand);
+				if (object.member_indices.size() > 1024)
+					throw std::runtime_error("unsupported native field layout");
+				for (const auto member : object.member_indices)
+					types.field(member);
+			}
+			else if (instruction.op == op::ldfield_ || instruction.op == op::stfield_)
+				types.field(instruction.operand);
+			else if (instruction.op == op::cast_ || instruction.op == op::isinst_ || instruction.op == op::trycast_)
+			{
+				if (!is_native_object(types.signature_type(instruction.operand)))
+					throw std::runtime_error("unsupported native cast type");
+			}
+			else if (instruction.op == op::callvirt_ || instruction.op == op::callinterface_)
+			{
+				const auto &method = function_type(source, instruction.operand);
+				if (method.params.empty() || method.params.size() > 1024 || method.results.size() > 1 ||
+					!is_native_object(types.signature_type(method.params.front())))
+					throw std::runtime_error("unsupported native instance method signature");
+				extra = static_cast<std::uint32_t>(method.params.size());
+				literal = method.results.size();
+			}
 			function.instructions.push_back({offset, instruction.op, instruction.operand, extra, literal});
 		}
 		return function;
 	}
 
-	std::vector<std::optional<bytecode_function>> read_call_graph(const module &source, native_types &types, std::uint32_t entry)
+	std::optional<std::uint32_t> method_target(const module &source, op operation, std::uint32_t method, std::uint32_t actual)
+	{
+		const auto &declared = function_type(source, method);
+		const auto owner = declared.params.front();
+		if (!class_is_a(source, actual, owner))
+			return std::nullopt;
+		std::uint32_t target = method;
+		if (operation == op::callvirt_)
+		{
+			const auto slots = virtual_table(source, owner);
+			const auto slot = std::ranges::find(slots, method);
+			if (slot != slots.end())
+			{
+				const auto implementations = virtual_table(source, actual);
+				const auto offset = static_cast<std::size_t>(slot - slots.begin());
+				if (offset >= implementations.size())
+					throw std::runtime_error("invalid native virtual method slot");
+				target = implementations[offset];
+			}
+		}
+		else
+		{
+			const auto &slots = interface_type(source, owner).function_indices;
+			const auto slot = std::ranges::find(slots, method);
+			if (slot == slots.end())
+				throw std::runtime_error("invalid native interface method slot");
+			const auto implementations = class_table(source, actual);
+			auto offset = virtual_table(source, actual).size();
+			for (const auto contract : class_type(source, actual).interface_indices)
+			{
+				if (contract == owner)
+					break;
+				offset += interface_type(source, contract).function_indices.size();
+			}
+			offset += static_cast<std::size_t>(slot - slots.begin());
+			if (offset >= implementations.size())
+				throw std::runtime_error("invalid native interface dispatch table");
+			target = implementations[offset];
+		}
+		const auto &implementation = function_type(source, target);
+		if (declared.results != implementation.results || declared.params.size() != implementation.params.size() ||
+			!std::equal(declared.params.begin() + 1, declared.params.end(), implementation.params.begin() + 1))
+			throw std::runtime_error("invalid native method implementation signature");
+		return target;
+	}
+
+	std::vector<std::optional<bytecode_function>> read_call_graph(const module &source, native_types &types,
+		std::uint32_t entry, native_methods &methods)
 	{
 		std::vector<std::optional<bytecode_function>> functions(source._function.entries.size());
 		std::vector<std::uint32_t> pending{entry};
+		std::set<std::uint32_t> objects;
+		const auto add_target = [&](auto &site, std::uint32_t actual) {
+			if (const auto target = method_target(source, site.first.first, site.first.second, actual))
+			{
+				site.second.emplace_back(actual, *target);
+				pending.push_back(*target);
+			}
+		};
 		for (std::size_t i = 0; i < pending.size(); ++i)
 		{
 			const auto index = pending[i];
@@ -1289,6 +1538,18 @@ namespace
 			for (const auto &instruction : functions[index]->instructions)
 				if (instruction.opcode == op::call_ || instruction.opcode == op::newclosure_)
 					pending.push_back(instruction.operand);
+				else if (instruction.opcode == op::newobj_ && objects.insert(instruction.operand).second)
+				{
+					for (auto &site : methods)
+						add_target(site, instruction.operand);
+				}
+				else if (instruction.opcode == op::callvirt_ || instruction.opcode == op::callinterface_)
+				{
+					const auto [site, inserted] = methods.try_emplace({instruction.opcode, instruction.operand});
+					if (inserted)
+						for (const auto actual : objects)
+							add_target(*site, actual);
+				}
 		}
 		return functions;
 	}
@@ -1348,10 +1609,10 @@ namespace
 			return LLVMBuildStructGEP2(builder, allocation_type, allocation, index, "");
 		};
 		const auto head = [&](LLVMValueRef memory) {
-			return LLVMBuildStructGEP2(builder, memory_type, memory, 4, "");
+			return LLVMBuildStructGEP2(builder, memory_type, memory, 5, "");
 		};
 		const auto pending_head = [&](LLVMValueRef memory) {
-			return LLVMBuildStructGEP2(builder, memory_type, memory, 5, "");
+			return LLVMBuildStructGEP2(builder, memory_type, memory, 6, "");
 		};
 		const auto offset_allocation = [&](LLVMValueRef allocation, std::int64_t distance) {
 			auto offset = LLVMConstInt(size_type, static_cast<std::uint64_t>(distance), true);
@@ -1447,6 +1708,7 @@ namespace
 		const auto is_aggregate = cmp(LLVMIntUGE, value_type, c64(jit_array_type_base));
 		const auto is_tuple = cmp(LLVMIntUGE, value_type, c64(jit_tuple_type_base));
 		const auto is_closure = cmp(LLVMIntUGE, value_type, c64(jit_closure_type_base));
+		const auto is_object = cmp(LLVMIntUGE, value_type, c64(jit_object_type_base));
 		LLVMBuildCondBr(builder, LLVMBuildOr(builder, is_string, is_aggregate, ""), reference, done);
 		at(reference);
 		const auto object = LLVMBuildIntToPtr(builder, LLVMBuildExtractValue(builder, value, 0, ""), pointer, "");
@@ -1460,6 +1722,7 @@ namespace
 		at(release);
 		auto counter = LLVMBuildSelect(builder, is_tuple, c64(2), LLVMBuildZExt(builder, is_aggregate, i64, ""), "");
 		counter = LLVMBuildSelect(builder, is_closure, c64(3), counter, "");
+		counter = LLVMBuildSelect(builder, is_object, c64(4), counter, "");
 		const auto usage = LLVMBuildInBoundsGEP2(builder, i64, used, &counter, 1, "");
 		const auto size = load(i64, field(object, 0));
 		const auto empty_aggregate = LLVMBuildAnd(builder, is_aggregate, cmp(LLVMIntEQ, size, c64(0)), "");
@@ -1598,6 +1861,7 @@ namespace
 		LLVMSetInitializer(empty_string, LLVMConstNamedStruct(text_descriptor, fields, 4));
 		LLVMSetLinkage(empty_string, LLVMPrivateLinkage);
 		LLVMSetGlobalConstant(empty_string, true);
+		support.empty_string = empty_string;
 		LLVMTypeRef params[] = {i64, i64, pointer, i64};
 		const auto make = LLVMAddFunction(module, "xlang_native_aggregate_new", LLVMFunctionType(i64, params, 4, false));
 		LLVMSetLinkage(make, LLVMInternalLinkage);
@@ -1622,7 +1886,7 @@ namespace
 		const auto usage = LLVMBuildInBoundsGEP2(builder, i64, LLVMGetParam(make, 2), &counter_index, 1, "");
 		const auto empty = cmp(LLVMIntEQ, count, c64(0));
 		const auto baseline = LLVMBuildSelect(builder, empty, c64(1), count, "");
-		const auto cost = LLVMBuildSelect(builder, cmp(LLVMIntEQ, counter_index, c64(3)),
+		const auto cost = LLVMBuildSelect(builder, cmp(LLVMIntUGE, counter_index, c64(3)),
 			LLVMBuildAdd(builder, count, c64(1), ""), baseline, "");
 		const auto live = LLVMBuildAdd(builder, LLVMBuildLoad2(builder, i64, usage, ""), cost, "");
 		LLVMBuildCondBr(builder, cmp(LLVMIntULE, live, c64(native_aggregate_slot_limit)), allocate, failed);
@@ -1648,8 +1912,10 @@ namespace
 		LLVMBuildStore(builder, live, usage);
 		const auto is_string = cmp(LLVMIntEQ, type, c64(static_cast<std::uint64_t>(basetype_t::string_)));
 		const auto bits = LLVMBuildSelect(builder, is_string, LLVMConstPtrToInt(empty_string, i64), c64(0), "");
-		const auto initial_type = LLVMBuildSelect(builder, cmp(LLVMIntUGE, type, c64(jit_array_type_base)),
+		const auto aggregate_type = LLVMBuildSelect(builder, cmp(LLVMIntUGE, type, c64(jit_array_type_base)),
 			c64(static_cast<std::uint64_t>(basetype_t::void_)), type, "");
+		const auto initial_type = LLVMBuildSelect(builder, cmp(LLVMIntUGE, type, c64(jit_object_type_base)),
+			c64(static_cast<std::uint64_t>(basetype_t::object_)), aggregate_type, "");
 		const auto initial = LLVMBuildInsertValue(builder, LLVMBuildInsertValue(builder, LLVMConstNull(slot), bits, 0, ""), initial_type, 1, "");
 		LLVMBuildCondBr(builder, empty, done, loop);
 		at(loop);
@@ -1857,8 +2123,68 @@ namespace
 		return output;
 	}
 
+	LLVMValueRef declare_class_matching(LLVMContextRef context, LLVMModuleRef module, const x::module &source)
+	{
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto boolean = LLVMInt1TypeInContext(context);
+		LLVMTypeRef params[] = {i64, i64};
+		const auto matches = LLVMAddFunction(module, "xlang_native_class_matches", LLVMFunctionType(boolean, params, 2, false));
+		LLVMSetLinkage(matches, LLVMInternalLinkage);
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> owner(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		const auto builder = owner.get();
+		const auto block = [&](const char *name) { return LLVMAppendBasicBlockInContext(context, matches, name); };
+		const auto number = [&](std::uint64_t value) { return LLVMConstInt(i64, value, false); };
+		const auto entry = block("entry");
+		const auto test_expected = block("check.expected");
+		const auto test_null = block("check.null");
+		const auto dispatch = block("class");
+		const auto accepted = block("accepted");
+		const auto rejected = block("rejected");
+		const auto actual = LLVMGetParam(matches, 0);
+		const auto expected = LLVMGetParam(matches, 1);
+		LLVMPositionBuilderAtEnd(builder, entry);
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, actual, expected, ""), accepted, test_expected);
+		LLVMPositionBuilderAtEnd(builder, test_expected);
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntUGE, expected, number(jit_object_type_base), ""), test_null, rejected);
+		LLVMPositionBuilderAtEnd(builder, test_null);
+		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, actual, number(static_cast<std::uint64_t>(basetype_t::object_)), ""),
+			accepted, dispatch);
+		LLVMPositionBuilderAtEnd(builder, accepted);
+		LLVMBuildRet(builder, LLVMConstInt(boolean, 1, false));
+		LLVMPositionBuilderAtEnd(builder, rejected);
+		LLVMBuildRet(builder, LLVMConstNull(boolean));
+		LLVMPositionBuilderAtEnd(builder, dispatch);
+		const auto classes = LLVMBuildSwitch(builder, actual, rejected, 0);
+		for (std::uint32_t index = 0; index < source._type.entries.size(); ++index)
+			if (std::holds_alternative<x::module::type_section::class_type>(source._type.entries[index].info))
+			{
+				std::set<std::uint32_t> parents;
+				auto ancestor = index;
+				for (std::uint32_t depth = 0; ancestor != no_module_index; ++depth)
+				{
+					if (depth >= max_inheritance_depth)
+						throw std::runtime_error("invalid class inheritance chain");
+					const auto &layout = class_type(source, ancestor);
+					parents.insert(layout.interface_indices.begin(), layout.interface_indices.end());
+					ancestor = layout.base_index;
+					if (ancestor != no_module_index)
+						parents.insert(ancestor);
+				}
+				if (parents.empty())
+					continue;
+				const auto check = block("assignable");
+				LLVMAddCase(classes, number(jit_object_type_base + index), check);
+				LLVMPositionBuilderAtEnd(builder, check);
+				const auto selected = LLVMBuildSwitch(builder, expected, rejected, static_cast<unsigned>(parents.size()));
+				for (const auto parent : parents)
+					LLVMAddCase(selected, number(jit_object_type_base + parent), accepted);
+			}
+		return matches;
+	}
+
 	native_support declare_native_support(LLVMContextRef context, LLVMModuleRef module, const x::module &source,
-		native_types &types, const std::vector<std::optional<bytecode_function>> &functions, bool jit)
+		native_types &types, const std::vector<std::optional<bytecode_function>> &functions, native_methods methods, bool jit)
 	{
 		const auto i8 = LLVMInt8TypeInContext(context);
 		const auto i64 = LLVMInt64TypeInContext(context);
@@ -1871,6 +2197,7 @@ namespace
 		const auto equals = LLVMAddFunction(module, "xlang_native_string_equal", type);
 		LLVMSetLinkage(equals, LLVMInternalLinkage);
 		native_support strings{type, equals, std::vector<LLVMValueRef>(source._string.strings.size())};
+		strings.methods = std::move(methods);
 		LLVMTypeRef aggregate_fields[] = {i64, pointer, i64, i64, i64, pointer};
 		strings.aggregate_descriptor = LLVMStructTypeInContext(context, aggregate_fields, 6, false);
 		bool uses_concat = false;
@@ -1880,6 +2207,8 @@ namespace
 		bool uses_tuples = false;
 		bool constructs_tuples = false;
 		bool constructs_closures = false;
+		bool constructs_objects = false;
+		bool writes_objects = false;
 		for (const auto &function : functions)
 			if (function)
 			{
@@ -1910,6 +2239,27 @@ namespace
 						const auto count = functions[instruction.operand]->parameters.size();
 						strings.max_indirect_parameters = std::max(strings.max_indirect_parameters,
 							static_cast<std::uint32_t>(count));
+					}
+					else if (instruction.opcode == op::newobj_)
+					{
+						constructs_objects = true;
+						auto &fields = strings.object_fields[instruction.operand];
+						if (fields.empty())
+							for (const auto index : class_type(source, instruction.operand).member_indices)
+							{
+								const auto field = types.field(index);
+								const auto field_type = !field.is_mutable ? basetype_t::void_ : is_native_object(field.type)
+									? basetype_t::object_ : static_cast<std::uint64_t>(field.type) < jit_array_type_base
+									? field.type : basetype_t::void_;
+								fields.push_back(field_type);
+							}
+					}
+					else if (instruction.opcode == op::ldfield_ || instruction.opcode == op::stfield_)
+					{
+						writes_objects |= instruction.opcode == op::stfield_;
+						const auto field = types.field(instruction.operand);
+						uses_tuples |= instruction.opcode == op::ldfield_ && is_native_tuple(field.type);
+						strings.fields.try_emplace(instruction.operand, field);
 					}
 					else if ((instruction.opcode == op::ldglobal_ || instruction.opcode == op::stglobal_) &&
 						instruction.operand < source._global.entries.size())
@@ -1976,12 +2326,17 @@ namespace
 		LLVMBuildRet(builder, LLVMConstInt(boolean, 1, false));
 		LLVMPositionBuilderAtEnd(builder, different);
 		LLVMBuildRet(builder, LLVMConstInt(boolean, 0, false));
-		if (uses_concat || uses_arrays || writes_arrays || constructs_tuples || constructs_closures)
+		if (uses_concat || uses_arrays || writes_arrays || constructs_tuples || constructs_closures || constructs_objects || writes_objects)
 			declare_reference_storage(context, module, descriptor, strings, jit);
-		if (uses_arrays || constructs_tuples || constructs_closures)
+		if (uses_arrays || constructs_tuples || constructs_closures || constructs_objects)
 			declare_aggregate_storage(context, module, descriptor, strings);
 		if (uses_tuples)
 			declare_tuple_comparison(context, module, strings);
+		if (std::ranges::any_of(source._type.entries, [](const auto &entry) {
+			return std::holds_alternative<x::module::type_section::class_type>(entry.info) ||
+				std::holds_alternative<x::module::type_section::interface_type>(entry.info);
+		}))
+			strings.class_matches = declare_class_matching(context, module, source);
 		if (uses_output)
 			strings.print = declare_output(context, module, descriptor, jit);
 		return strings;
@@ -2066,7 +2421,8 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 
 	const auto names = module_function_names(source);
 	native_types types(source);
-	const auto functions = read_call_graph(source, types, *entry);
+	native_methods methods;
+	const auto functions = read_call_graph(source, types, *entry, methods);
 	const auto &entry_signature = *functions[*entry];
 	if (!entry_signature.parameters.empty() ||
 		(entry_signature.result != basetype_t::int32_ && entry_signature.result != basetype_t::void_))
@@ -2120,7 +2476,7 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 	}
 
 	const auto calls = declare_call_graph(context.get(), module.get(), functions);
-	const auto strings = declare_native_support(context.get(), module.get(), source, types, functions, false);
+	const auto strings = declare_native_support(context.get(), module.get(), source, types, functions, std::move(methods), false);
 	if (const auto unsupported = emit_call_graph(context.get(), functions, calls, strings, globals))
 		throw std::runtime_error("unsupported native bytecode in function '" + std::string(names[*unsupported]) + "'");
 	define_main(context.get(), module.get(), calls[*entry], strings);
@@ -2194,10 +2550,11 @@ x::jit_compiler::jit_compiler() : _state(std::make_unique<state>())
 x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 {
 	native_types types(source);
+	native_methods methods;
 	std::vector<std::optional<bytecode_function>> functions;
 	try
 	{
-		functions = read_call_graph(source, types, id);
+		functions = read_call_graph(source, types, id, methods);
 	}
 	catch (const std::runtime_error &)
 	{
@@ -2232,7 +2589,7 @@ x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 					slot = {nullptr, *type, entry.is_mutable, static_cast<std::uint32_t>(compiled.globals.size())};
 					compiled.globals.push_back(index);
 				}
-	const auto strings = declare_native_support(_state->context, module.get(), source, types, functions, true);
+	const auto strings = declare_native_support(_state->context, module.get(), source, types, functions, std::move(methods), true);
 	if (emit_call_graph(_state->context, functions, calls, strings, globals))
 		return {};
 

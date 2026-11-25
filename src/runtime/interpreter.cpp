@@ -547,60 +547,6 @@ namespace
 		return type->element;
 	}
 
-	const module::type_section::class_type &class_type(const module &mod, std::uint32_t index)
-	{
-		if (index < mod._type.entries.size())
-			if (const auto *type = std::get_if<module::type_section::class_type>(&mod._type.entries[index].info))
-				return *type;
-		invalid("invalid class type index");
-	}
-
-	const module::type_section::interface_type &interface_type(const module &mod, std::uint32_t index)
-	{
-		if (index < mod._type.entries.size())
-			if (const auto *type = std::get_if<module::type_section::interface_type>(&mod._type.entries[index].info))
-				return *type;
-		invalid("invalid interface type index");
-	}
-
-	bool class_is_a(const module &mod, std::uint32_t actual, std::uint32_t expected)
-	{
-		while (actual != no_module_index)
-		{
-			if (actual == expected)
-				return true;
-			const auto &layout = class_type(mod, actual);
-			if (std::find(layout.interface_indices.begin(), layout.interface_indices.end(), expected) != layout.interface_indices.end())
-				return true;
-			actual = layout.base_index;
-		}
-		return false;
-	}
-
-	std::span<const std::uint32_t> class_table(const module &mod, std::uint32_t index)
-	{
-		const auto table_index = class_type(mod, index).vtable;
-		if (table_index == no_module_index)
-			return {};
-		if (table_index >= mod._vtable.entries.size() || mod._vtable.entries[table_index].type_index != index)
-			invalid("invalid class virtual table");
-		return mod._vtable.entries[table_index].function_indices;
-	}
-
-	std::span<const std::uint32_t> virtual_table(const module &mod, std::uint32_t index)
-	{
-		const auto table = class_table(mod, index);
-		auto size = table.size();
-		for (auto contract : class_type(mod, index).interface_indices)
-		{
-			const auto methods = interface_type(mod, contract).function_indices.size();
-			if (methods > size)
-				invalid("invalid interface dispatch table");
-			size -= methods;
-		}
-		return table.first(size);
-	}
-
 	function read_function(const module &mod, const module::function_section::entry &entry, std::size_t remaining_parameters)
 	{
 		if (entry.type_index >= mod._type.entries.size() || entry.code_index >= mod._code.entries.size())
@@ -2922,6 +2868,7 @@ namespace
 			std::map<array_ref, jit_aggregate_input> arrays;
 			std::map<tuple_ref, jit_aggregate_input> tuples;
 			std::map<closure_ref, jit_aggregate_input> closures;
+			std::map<object_ref, jit_aggregate_input> objects;
 			std::vector<jit_aggregate_input *> pending;
 		};
 
@@ -2982,7 +2929,8 @@ namespace
 				const auto &element = (*array)->element_type;
 				const auto tag = element.array_index ? jit_array_type_base + *element.array_index :
 					element.tuple_index ? jit_tuple_type_base + *element.tuple_index :
-					element.function_index ? jit_closure_type_base + *element.function_index : static_cast<std::uint64_t>(element.base);
+					element.function_index ? jit_closure_type_base + *element.function_index :
+					element.object_index ? jit_object_type_base + *element.object_index : static_cast<std::uint64_t>(element.base);
 				return aggregate(*array, inputs.arrays, (*array)->elements.view(), jit_array_type_base, tag);
 			}
 			if (const auto *tuple = std::get_if<tuple_ref>(&input))
@@ -2990,6 +2938,9 @@ namespace
 					static_cast<std::uint64_t>(basetype_t::void_));
 			if (const auto *closure = std::get_if<closure_ref>(&input))
 				return aggregate(*closure, inputs.closures, (*closure)->captures.view(), jit_closure_type_base, (*closure)->target_index);
+			if (const auto *object = std::get_if<object_ref>(&input))
+				return *object ? aggregate(*object, inputs.objects, (*object)->fields.view(), jit_object_type_base, 0)
+					: jit_value{0, static_cast<std::uint64_t>(basetype_t::object_)};
 			if (const auto *boolean = std::get_if<bool>(&input))
 				return {*boolean, static_cast<std::uint64_t>(basetype_t::bool_)};
 			throw unsupported_jit_input{};
@@ -3012,6 +2963,8 @@ namespace
 			const auto type = static_cast<basetype_t>(input.type);
 			if (type == basetype_t::void_)
 				return {};
+			if (type == basetype_t::object_)
+				return static_cast<object_ref>(nullptr);
 			if (type == basetype_t::int32_)
 				return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(input.bits));
 			if (type == basetype_t::bool_)
@@ -3044,10 +2997,13 @@ namespace
 			if (input.type >= jit_array_type_base)
 			{
 				const auto *view = reinterpret_cast<const jit_aggregate_view *>(address);
-				const bool closure = input.type >= jit_closure_type_base;
-				const bool tuple = !closure && input.type >= jit_tuple_type_base;
+				const bool object = input.type >= jit_object_type_base;
+				const bool closure = !object && input.type >= jit_closure_type_base;
+				const bool tuple = !object && !closure && input.type >= jit_tuple_type_base;
 				if (view->origin)
 				{
+					if (object)
+						return *static_cast<const object_ref *>(view->origin);
 					if (closure)
 						return *static_cast<const closure_ref *>(view->origin);
 					if (tuple)
@@ -3060,7 +3016,9 @@ namespace
 				const auto slots = std::max(std::size_t{1}, count);
 				const auto bytes = managed_slots::bytes_for(count);
 				value result;
-				if (closure)
+				if (object)
+					result = allocate_object(static_cast<std::uint32_t>(input.type - jit_object_type_base), copied.roots);
+				else if (closure)
 				{
 					prepare_allocation(count + 1, _closure_slots, max_values, "closure allocation limit exceeded", copied.roots);
 					result = _heap.make_movable_with_tail<closure_storage>(_closure_slots, count + 1, bytes,
@@ -3101,6 +3059,8 @@ namespace
 					fill(*array, &array_storage::elements);
 				else if (const auto *tuple = std::get_if<tuple_ref>(&destination))
 					fill(*tuple, &tuple_storage::elements);
+				else if (const auto *object = std::get_if<object_ref>(&destination))
+					fill(*object, &object_storage::fields);
 				else
 					fill(std::get<closure_ref>(destination), &closure_storage::captures);
 			}
@@ -3132,7 +3092,7 @@ namespace
 			{
 				return false;
 			}
-			jit_memory_usage memory{_string_bytes, _array_slots, _tuple_slots, _closure_slots};
+			jit_memory_usage memory{_string_bytes, _array_slots, _tuple_slots, _closure_slots, _object_slots};
 			std::string output;
 			const auto remaining = std::min<std::size_t>(native_frame_limit, max_frames - _active->frames.size());
 			const auto depth = native_frame_limit - static_cast<std::uint32_t>(remaining);
@@ -3149,7 +3109,8 @@ namespace
 			};
 			if (!native_required && (status == jit_status::stack_limit || status == jit_status::string_limit ||
 				status == jit_status::output_limit || status == jit_status::array_limit || status == jit_status::tuple_limit ||
-				status == jit_status::comparison_limit || status == jit_status::closure_limit || status == jit_status::indirect_target))
+				status == jit_status::comparison_limit || status == jit_status::closure_limit || status == jit_status::indirect_target ||
+				status == jit_status::object_limit || status == jit_status::method_target))
 				return false;
 			if (status != jit_status::success)
 				write_output();
@@ -3182,6 +3143,13 @@ namespace
 			case jit_status::comparison_limit: invalid("native aggregate comparison limit exceeded");
 			case jit_status::closure_limit: invalid("closure allocation limit exceeded");
 			case jit_status::indirect_target: invalid("indirect call target is outside the native call graph");
+			case jit_status::object_limit: invalid("object allocation limit exceeded");
+			case jit_status::null_object: invalid("field access requires a non-null object");
+			case jit_status::null_receiver: invalid("method call requires a non-null object");
+			case jit_status::uninitialized_field: invalid("read of uninitialized field");
+			case jit_status::const_field: invalid("cannot overwrite a const field");
+			case jit_status::object_cast: invalid("object does not match the requested cast type");
+			case jit_status::method_target: invalid("instance method target is outside the native call graph");
 			default:
 			{
 				const auto code = static_cast<std::uint32_t>(status);
@@ -3196,6 +3164,7 @@ namespace
 			decoded.reserve(outputs.globals.size());
 			jit_decoded_references copied;
 			std::map<array_ref, std::vector<value>> mutations;
+			std::map<object_ref, std::vector<value>> field_mutations;
 			std::optional<value> result;
 			try
 			{
@@ -3203,14 +3172,18 @@ namespace
 					decoded.push_back(decode_jit_value(item, copied));
 				if (target.result.base != basetype_t::void_)
 					result = decode_jit_value(outputs.result, copied);
-				for (const auto &[array, snapshot] : inputs.arrays)
-					if (snapshot.view.modified)
-					{
-						auto &elements = mutations[array];
-						elements.reserve(snapshot.elements.size());
-						for (const auto item : snapshot.elements)
-							elements.push_back(decode_jit_value(item, copied));
-					}
+				const auto stage = [&](const auto &snapshots, auto &writes) {
+					for (const auto &[reference, snapshot] : snapshots)
+						if (snapshot.view.modified)
+						{
+							auto &fields = writes[reference];
+							fields.reserve(snapshot.elements.size());
+							for (const auto item : snapshot.elements)
+								fields.push_back(decode_jit_value(item, copied));
+						}
+				};
+				stage(inputs.arrays, mutations);
+				stage(inputs.objects, field_mutations);
 				finish_jit_outputs(copied);
 			}
 			catch (const allocation_limit_error &)
@@ -3221,9 +3194,13 @@ namespace
 				throw;
 			}
 			write_output();
-			for (auto &[array, elements] : mutations)
-				for (std::size_t i = 0; i < elements.size(); ++i)
-					write_managed(*array.node(), array->elements[i], std::move(elements[i]));
+			const auto commit = [&](auto &writes, auto member) {
+				for (auto &[reference, fields] : writes)
+					for (std::size_t i = 0; i < fields.size(); ++i)
+						write_managed(*reference.node(), (reference.operator->()->*member)[i], std::move(fields[i]));
+			};
+			commit(mutations, &array_storage::elements);
+			commit(field_mutations, &object_storage::fields);
 			for (std::size_t i = 0; i < decoded.size(); ++i)
 				_globals[compiled->globals[i]] = decoded[i];
 			_active->stack.resize(base);

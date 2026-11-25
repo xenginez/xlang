@@ -68,10 +68,10 @@ expect_command(42 "" "^$" "${X}" run --jit depth.xmod)
 expect_command(1 "" "native call stack limit exceeded" "${X}" run --jit-only depth.xmod)
 
 file(WRITE "${work}/fallback.x" [=[
-class Box {
-	public func value() -> int32 { return 42; }
+func main() -> int32 {
+	if (typeof(42) == "int32") { return 42; }
+	return 0;
 }
-func main() -> int32 { return (new Box()).value(); }
 ]=])
 expect_command(0 "" "^$" "${XC}" fallback.x)
 expect_command(42 "" "^$" "${X}" run --jit fallback.xmod)
@@ -96,9 +96,6 @@ expect_command(42 "" "^$" "${X}" run arrays.xmod)
 expect_command(42 "" "^$" "${X}" run --jit-only arrays.xmod)
 
 file(WRITE "${work}/array-boundary.x" [=[
-class Interpreted {
-	public func value() -> int32 { return 1; }
-}
 var shared = [40, 0];
 var messages = ["已有" + "字符串", ""];
 func update(first: int32[], second: int32[]) -> int32[] {
@@ -137,7 +134,7 @@ func buildMany() -> string[] {
 	return result;
 }
 func main() -> int32 {
-	if ((new Interpreted()).value() != 1) { return 1; }
+	if (typeof(1) != "int32") { return 1; }
 	var original = shared;
 	if (update(original, original) != original || original[0] != 42) { return 2; }
 	var fresh = create();
@@ -180,9 +177,6 @@ expect_command(42 "" "^$" "${X}" run --jit-only tuples.xmod)
 
 file(WRITE "${work}/tuple-boundary.x" [=[
 struct Record { name: string; count: int32; }
-class Interpreted {
-	public func value() -> int32 { return 1; }
-}
 var record = Record("旧" + "值", 40);
 func same(left: Record, right: Record) -> bool { return left == right; }
 func advance(input: Record) -> Record {
@@ -192,7 +186,7 @@ func advance(input: Record) -> Record {
 	return record;
 }
 func main() -> int32 {
-	if ((new Interpreted()).value() != 1) { return 2; }
+	if (typeof(1) != "int32") { return 2; }
 	var old = record;
 	var newRecord = advance(old);
 	if (old.name != "旧值" || !same(newRecord, record) || newRecord.name != "旧值更新") { return 0; }
@@ -205,9 +199,6 @@ expect_command(42 "" "^$" "${X}" run --jit tuple-boundary.xmod)
 file(WRITE "${work}/aggregate-boundary.x" [=[
 struct Leaf { label: string; values: int32[]; }
 struct Report { first: Leaf; second: Leaf; matrix: int32[][]; }
-class Interpreted {
-	public func value() -> int32 { return 1; }
-}
 var row = [39];
 var published = [row, row];
 var reports = [Report(Leaf("start", row), Leaf("start", row), published)];
@@ -230,7 +221,7 @@ func replace(input: int32[][]) {
 }
 func vacant() -> int32[][] { return new int32[][](1); }
 func main() -> int32 {
-	if ((new Interpreted()).value() != 1 || !equalAt(reports)) { return 2; }
+	if (typeof(1) != "int32" || !equalAt(reports)) { return 2; }
 	var old = reports[0];
 	var updated = update(published, published);
 	if (row[0] != 40 || old.first.label != "start" || old.first.values != row) { return 3; }
@@ -300,12 +291,55 @@ file(WRITE "${work}/closures.x" "${closures}")
 expect_command(0 "" "^$" "${XC}" closures.x)
 expect_command(42 "" "^$" "${X}" run closures.xmod)
 expect_command(42 "" "^$" "${X}" run --jit-only closures.xmod)
-set(boundary_check "if ((new Interpreted()).value() != 1) { return 4; }")
+set(boundary_check "if (typeof(1) != \"int32\") { return 4; }")
 string(CONFIGURE "${closure_fixture}" closures @ONLY)
-file(WRITE "${work}/closure-boundary.x" "class Interpreted { public func value() -> int32 { return 1; } }\n${closures}")
+file(WRITE "${work}/closure-boundary.x" "${closures}")
 expect_command(0 "" "^$" "${XC}" closure-boundary.x)
 expect_command(42 "" "^$" "${X}" run --jit closure-boundary.xmod)
 expect_command(1 "" "entry function is not supported by LLVM JIT" "${X}" run --jit-only closure-boundary.xmod)
+
+set(object_fixture [=[
+interface View { func score() -> int32; }
+class Node : View {
+	public var value: int32;
+	public var label: string;
+	public var next: Node;
+	construct(value: int32) { this.value = value; }
+	public func virtual score() -> int32 { return this.value; }
+}
+class Bonus : Node {
+	construct(value: int32) { super(value); }
+	public func override score() -> int32 { return base.score() + 1; }
+}
+func update(node: Node, alias: Node) -> Node {
+	if (node != alias) { return null; }
+	var child = new Bonus(41);
+	node.next = child;
+	node.label = "up" + "dated";
+	child.next = node;
+	return node;
+}
+func score(view: View) -> int32 { return view.score(); }
+func main() -> int32 {
+	@boundary_check@
+	var original = new Node(1);
+	var result = update(original, original);
+	if (result != original || result.next.next != original || original.label != "updated") { return 3; }
+	var child: View = result.next;
+	return score(child);
+}
+]=])
+set(boundary_check "")
+string(CONFIGURE "${object_fixture}" objects @ONLY)
+file(WRITE "${work}/objects.x" "${objects}")
+expect_command(0 "" "^$" "${XC}" objects.x)
+expect_command(42 "" "^$" "${X}" run objects.xmod)
+expect_command(42 "" "^$" "${X}" run --jit-only objects.xmod)
+set(boundary_check "if (typeof(1) != \"int32\") { return 4; }")
+string(CONFIGURE "${object_fixture}" objects @ONLY)
+file(WRITE "${work}/object-boundary.x" "${objects}")
+expect_command(0 "" "^$" "${XC}" object-boundary.x)
+expect_command(42 "" "^$" "${X}" run --jit object-boundary.xmod)
 
 file(WRITE "${work}/strings.x" [=[
 import "std.io" as io;
@@ -409,9 +443,6 @@ expect_command(1 "" "read of uninitialized global variable" "${X}" run --jit-onl
 
 file(WRITE "${work}/mixed.x" [=[
 import "std.io" as io;
-class Interpreted {
-	public func value() -> int32 { return 1; }
-}
 var count = 0;
 func bump() { count += 1; }
 func keep(value: string) -> string { return value; }
@@ -419,7 +450,7 @@ func doubleIf(n: int32, enabled: bool) -> int32 { if (enabled) { return n * 2; }
 func matches(a: bool, b: bool) -> bool { return a == b; }
 func main() -> int32 {
 	var words = ["mixed ", "mode"];
-	if ((new Interpreted()).value() != 1) { return 0; }
+	if (typeof(1) != "int32") { return 0; }
 	io.println(keep(words[0] + words[1]));
 	bump();
 	return count - 1 + doubleIf(14, matches(true, true)) + doubleIf(14, matches(true, false));
