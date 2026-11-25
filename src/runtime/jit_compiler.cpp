@@ -1795,7 +1795,8 @@ namespace
 
 	std::optional<basetype_t> native_global_type(native_types &types, const module::global_section::entry &entry)
 	{
-		if (entry.is_thread || entry.data_index != no_module_index)
+		// Each native invocation uses its VM's slots, shared by its cooperative tasks.
+		if (entry.data_index != no_module_index)
 			return std::nullopt;
 		return types.get(entry.type_index).type;
 	}
