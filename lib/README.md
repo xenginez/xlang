@@ -151,3 +151,5 @@ ctest --test-dir build -C Debug -R xlang.standard_library --output-on-failure
 ## 子进程管道
 
 `std.processing.capture(executable, arguments, standardInput)` 通过标准输入管道发送字节，并分别读取标准输出和标准错误。进程退出后返回 `ProcessResult`，其中包含退出码和两个字节数组。`captureAsync` 在独立 worker 中执行同一操作。每条输出流最多捕获 1 MiB。
+
+`std.processing.spawn(executable, arguments)` 启动子进程并立即返回 `ChildProcess`。用 `await child.writeInput(bytes)` 写入标准输入，完成后用 `child.closeInput()` 发送 EOF。通过 `await child.readOutput(maximum)` 和 `await child.readError(maximum)` 分段读取标准输出和标准错误，收到空数组表示对应管道结束。三个方向可同时等待，每个方向允许一个未完成操作。`await child.wait()` 返回退出码，`child.terminate()` 请求停止尚未退出的进程。使用 `child.close()` 释放管道，并回收仍在运行的子进程。

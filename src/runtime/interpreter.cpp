@@ -1159,13 +1159,16 @@ namespace
 					wake_timers();
 					complete_file_tasks();
 					complete_socket_tasks();
+					complete_polled_tasks(_process_tasks, [this](const process_operation &operation) {
+						return _standard_library.poll_process(*operation);
+					});
 					complete_http_tasks();
 					complete_parallel_tasks();
 					complete_shared_tasks();
 					if (_ready_tasks.empty())
 					{
 						if (_timers.empty() && _file_tasks.empty() && _socket_tasks.empty() && _http_tasks.empty() &&
-							_parallel_tasks.empty() && _shared_tasks.empty())
+							_parallel_tasks.empty() && _shared_tasks.empty() && _process_tasks.empty())
 							return finish_run();
 						wait_for_pending_work();
 						continue;
@@ -2248,6 +2251,7 @@ namespace
 
 			const auto timer = std::ranges::find_if(_timers, [task](const auto &entry) { return entry.second == task; });
 			const auto socket = std::ranges::find_if(_socket_tasks, [task](const auto &entry) { return entry.first == task; });
+			const auto process = std::ranges::find_if(_process_tasks, [task](const auto &entry) { return entry.first == task; });
 			const auto file = std::ranges::find_if(_file_tasks, [task](const auto &entry) { return entry.second == task; });
 			const auto web = std::ranges::find_if(_http_tasks, [task](const auto &entry) { return entry.second == task; });
 			const auto parallel = std::ranges::find_if(_parallel_tasks, [task](const auto &entry) { return entry.second == task; });
@@ -2259,6 +2263,8 @@ namespace
 				_standard_library.cancel_socket(socket->second);
 				_socket_tasks.erase(socket);
 			}
+			else if (process != _process_tasks.end())
+				_process_tasks.erase(process);
 			else if (file != _file_tasks.end() && _file_io->discard_pending(file->first))
 				_file_tasks.erase(file);
 			else if (web != _http_tasks.end())
@@ -2382,14 +2388,29 @@ namespace
 		{
 			if (_socket_tasks.size() >= 32)
 				throw std::runtime_error("too many pending async socket operations");
+			submit_polled_task(_socket_tasks, type_index, [&] {
+				if (function == standard_function::tcp_send_async)
+					check_socket_write(std::get<std::int32_t>(arguments[0]));
+				return _standard_library.start_socket(function, arguments);
+			});
+		}
+
+		void submit_process_task(standard_function function, std::uint32_t type_index, std::span<standard_value> arguments)
+		{
+			if (_process_tasks.size() >= 64)
+				throw std::runtime_error("too many pending async process operations");
+			submit_polled_task(_process_tasks, type_index, [&] { return _standard_library.start_process(function, arguments); });
+		}
+
+		template<typename Tasks, typename Start>
+		void submit_polled_task(Tasks &tasks, std::uint32_t type_index, Start start)
+		{
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			_pending_tasks.insert(task);
 			try
 			{
-				if (function == standard_function::tcp_send_async)
-					check_socket_write(std::get<std::int32_t>(arguments[0]));
-				_socket_tasks.emplace_back(task, _standard_library.start_socket(function, arguments));
+				tasks.emplace_back(task, start());
 			}
 			catch (const std::runtime_error &error)
 			{
@@ -2400,18 +2421,26 @@ namespace
 
 		void complete_socket_tasks()
 		{
-			for (auto pending = _socket_tasks.begin(); pending != _socket_tasks.end();)
+			complete_polled_tasks(_socket_tasks, [this](socket_operation &operation) {
+				return _standard_library.poll_socket(operation);
+			});
+		}
+
+		template<typename Tasks, typename Poll>
+		void complete_polled_tasks(Tasks &tasks, Poll poll)
+		{
+			for (auto pending = tasks.begin(); pending != tasks.end();)
 			{
 				auto &[task, operation] = *pending;
-				std::optional<socket_result> result;
+				decltype(poll(operation)) result;
 				try
 				{
-					result = _standard_library.poll_socket(operation);
+					result = poll(operation);
 				}
 				catch (const std::runtime_error &error)
 				{
 					finish_task(task, standard_string(error.what()), task_status::failed);
-					pending = _socket_tasks.erase(pending);
+					pending = tasks.erase(pending);
 					continue;
 				}
 				if (!result)
@@ -2424,7 +2453,7 @@ namespace
 					return standard_result_value(item, result_type);
 				}, *result);
 				finish_task(task, payload, task_status::finished);
-				pending = _socket_tasks.erase(pending);
+				pending = tasks.erase(pending);
 			}
 		}
 
@@ -2446,7 +2475,7 @@ namespace
 			const bool parallel = !_parallel_tasks.empty();
 			const bool shared = !_shared_tasks.empty();
 			auto deadline = _timers.empty() ? clock::time_point::max() : _timers.begin()->first;
-			if (_worker_stop.stop_possible() ||
+			if (_worker_stop.stop_possible() || !_process_tasks.empty() ||
 				static_cast<int>(files) + static_cast<int>(sockets) + static_cast<int>(http) +
 					static_cast<int>(parallel) + static_cast<int>(shared) > 1)
 				deadline = std::min(deadline, clock::now() + std::chrono::milliseconds(2));
@@ -3958,6 +3987,8 @@ namespace
 					if (function == standard_function::http_request ||
 						(function >= standard_function::tls_connect && function <= standard_function::tls_write))
 						submit_http_task(function, type_index, args);
+					else if (function >= standard_function::process_write && function <= standard_function::process_wait)
+						submit_process_task(function, type_index, args);
 					else if (function >= standard_function::fs_read_async && function <= standard_function::fs_stamp_async)
 					{
 						std::vector<standard_value> copied(std::make_move_iterator(args.begin()), std::make_move_iterator(args.end()));
@@ -4255,6 +4286,7 @@ namespace
 		std::unique_ptr<async_file_io> _file_io;
 		std::map<std::uint64_t, task_ref> _file_tasks;
 		std::deque<std::pair<task_ref, socket_operation>> _socket_tasks;
+		std::deque<std::pair<task_ref, process_operation>> _process_tasks;
 		http_client _http;
 		std::map<std::uint64_t, task_ref> _http_tasks;
 		std::stop_token _worker_stop;

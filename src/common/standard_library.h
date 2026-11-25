@@ -40,6 +40,8 @@ namespace x
 		tls_server_available, tls_listen, tls_accept, tls_server_read, tls_server_write, tls_server_open,
 		time_zone_available, time_zone_offset, time_zone_resolve,
 		fs_watch_available, fs_watch_open, fs_watch_poll, fs_watch_close,
+		process_spawn, process_write, process_stdout, process_stderr, process_wait, process_close_input,
+		process_terminate, process_close,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -199,6 +201,14 @@ namespace x
 		{"fsWatchOpen", standard_type::int32_, {standard_type::string_}},
 		{"fsWatchPoll", standard_type::strings, {standard_type::int32_}},
 		{"fsWatchClose", standard_type::void_, {standard_type::int32_}},
+		{"processSpawn", standard_type::int32_, {standard_type::string_, standard_type::strings}},
+		{"processWrite", standard_type::void_, {standard_type::int32_, standard_type::bytes}, true},
+		{"processStdout", standard_type::bytes, {standard_type::int32_, standard_type::int32_}, true},
+		{"processStderr", standard_type::bytes, {standard_type::int32_, standard_type::int32_}, true},
+		{"processWait", standard_type::int32_, {standard_type::int32_}, true},
+		{"processCloseInput", standard_type::void_, {standard_type::int32_}},
+		{"processTerminate", standard_type::bool_, {standard_type::int32_}},
+		{"processClose", standard_type::void_, {standard_type::int32_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

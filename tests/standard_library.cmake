@@ -1257,6 +1257,82 @@ func async main() -> int32 {
 	file(WRITE "${work}/process-pipes.x" "${process_test}")
 	expect_command(0 "^$" "^$" "${XC}" process-pipes.x)
 	expect_command(42 "^$" "^$" "${X}" run process-pipes.xmod)
+	set(process_stream [=[
+import "std.processing" as processing;
+import "std.async" as tasks;
+
+func async output(child: processing.ChildProcess) -> bool {
+	var total = 0;
+	var marked = 0;
+	while (true) {
+		var block = await child.readOutput(65536);
+		if (len(block) == 0) { break; }
+		var offset = total % 131072;
+		var marker = (131073 - offset) % 131072;
+		if (marker < len(block)) {
+			if (block[marker] != 255) { return false; }
+			marked++;
+		}
+		total += len(block);
+	}
+	return total == 1179648 && marked == 9;
+}
+
+func async errors(child: processing.ChildProcess) -> bool {
+	var total = 0;
+	while (true) {
+		var block = await child.readError(8192);
+		if (len(block) == 0) { break; }
+		if (block[0] != 165 || block[len(block) - 1] != 165) { return false; }
+		total += len(block);
+	}
+	return total == 131072;
+}
+
+func async main() -> int32 {
+	var arguments = ["spaced \"argument\"\\"];
+	var child = processing.spawn("@executable@", arguments);
+	defer { child.close(); }
+	var cancelled = child.readOutput(7);
+	await tasks.sleep(10);
+	try { await child.readOutput(7); return 1; }
+	catch (error: string) { if (error != "another operation is pending on the process pipe") { return 2; } }
+	if (!tasks.cancel(cancelled)) { return 3; }
+	try { await cancelled; return 4; }
+	catch (error: string) { if (error != "task cancelled") { return 5; } }
+	var stdout = output(child);
+	var stderr = errors(child);
+	var exiting = child.wait();
+	var data = new byte[](131072);
+	data[1] = 255;
+	var writing = child.writeInput(data);
+	try { child.closeInput(); return 6; }
+	catch (error: string) { if (error != "process input write is pending") { return 7; } }
+	await writing;
+	foreach (part : 0..8) { await child.writeInput(data); }
+	child.closeInput();
+	if (!(await stdout) || !(await stderr) || (await exiting) != 7) { return 8; }
+	if (await child.wait() != 7 || child.terminate()) { return 9; }
+	try { await child.writeInput([42]); return 10; }
+	catch (error: string) { if (error != "process input pipe is closed") { return 11; } }
+	child.close();
+	if (!child.closed()) { return 12; }
+	var stopped = processing.spawn("@executable@", arguments);
+	defer { stopped.close(); }
+	if (!stopped.terminate() || await stopped.wait() == 7) { return 13; }
+	var closing = processing.spawn("@executable@", arguments);
+	var pending = closing.readOutput(13);
+	await tasks.sleep(5);
+	closing.close();
+	try { await pending; return 14; }
+	catch (error: string) { if (error != "child process is closed or invalid") { return 15; } }
+	return 42;
+}
+]=])
+	string(CONFIGURE "${process_stream}" process_test @ONLY)
+	file(WRITE "${work}/process-stream.x" "${process_test}")
+	expect_command(0 "^$" "^$" "${XC}" process-stream.x)
+	expect_command(42 "^$" "^$" "${X}" run process-stream.xmod)
 endif()
 
 file(WRITE "${work}/http-server.x" [=[

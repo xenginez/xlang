@@ -3,6 +3,8 @@
 #include <array>
 #include <bit>
 #include <exception>
+#include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <system_error>
@@ -14,7 +16,9 @@
 #include "common/module_file.h"
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <windows.h>
+#include <bcrypt.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -158,6 +162,32 @@ namespace
 		return ends;
 	}
 
+	std::pair<pipe_end, pipe_end> make_async_pipe(bool parent_reads)
+	{
+		std::array<unsigned char, 16> entropy;
+		if (BCryptGenRandom(nullptr, entropy.data(), static_cast<ULONG>(entropy.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+			throw std::runtime_error("cannot generate process pipe name");
+		constexpr std::wstring_view hex = L"0123456789abcdef";
+		std::wstring name = L"\\\\.\\pipe\\xlang-";
+		for (const auto byte : entropy)
+		{
+			name += hex[byte >> 4];
+			name += hex[byte & 15];
+		}
+		const auto parent = CreateNamedPipeW(name.c_str(), (parent_reads ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND) |
+			FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+			1, 65536, 65536, 0, nullptr);
+		if (parent == INVALID_HANDLE_VALUE) pipe_error("cannot create asynchronous process pipe");
+		pipe_end parent_end(parent);
+		SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+		const auto child = CreateFileW(name.c_str(), parent_reads ? GENERIC_WRITE : GENERIC_READ, 0, &inherit,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (child == INVALID_HANDLE_VALUE) pipe_error("cannot connect asynchronous process pipe");
+		pipe_end child_end(child);
+		if (parent_reads) return {std::move(parent_end), std::move(child_end)};
+		return {std::move(child_end), std::move(parent_end)};
+	}
+
 	process_handle start_piped_process(const std::filesystem::path &path, std::span<const std::string> arguments,
 		const std::array<pipe_end *, 3> &children, const std::array<pipe_end *, 3> &)
 	{
@@ -198,6 +228,14 @@ namespace
 		if (WaitForSingleObject(child.get(), INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.get(), &status))
 			pipe_error("cannot wait for process");
 		return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(status));
+	}
+
+	std::optional<std::int32_t> try_wait_for_process(const process_handle &child)
+	{
+		const auto ready = WaitForSingleObject(child.get(), 0);
+		if (ready == WAIT_TIMEOUT) return std::nullopt;
+		if (ready != WAIT_OBJECT_0) pipe_error("cannot wait for process");
+		return wait_for_process(child);
 	}
 
 	std::size_t read_pipe(const pipe_end &pipe, std::span<std::byte> buffer)
@@ -279,6 +317,16 @@ namespace
 		return {inherit_only_as_standard(reader), inherit_only_as_standard(writer)};
 	}
 
+	std::pair<pipe_end, pipe_end> make_async_pipe(bool parent_reads)
+	{
+		auto ends = make_pipe(parent_reads);
+		const auto descriptor = (parent_reads ? ends.first : ends.second).get();
+		const auto flags = fcntl(descriptor, F_GETFL);
+		if (flags < 0 || fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) < 0)
+			pipe_error("cannot configure asynchronous process pipe");
+		return ends;
+	}
+
 	process_handle start_piped_process(const std::filesystem::path &path, std::span<const std::string> arguments,
 		const std::array<pipe_end *, 3> &children, const std::array<pipe_end *, 3> &parents)
 	{
@@ -310,6 +358,16 @@ namespace
 		while (waitpid(child, &status, 0) == -1)
 			if (errno != EINTR)
 				pipe_error("cannot wait for process");
+		return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+	}
+
+	std::optional<std::int32_t> try_wait_for_process(process_handle child)
+	{
+		int status;
+		pid_t result;
+		do { result = waitpid(child, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+		if (result < 0) pipe_error("cannot wait for process");
+		if (result == 0) return std::nullopt;
 		return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 	}
 
@@ -424,4 +482,240 @@ x::process_capture x::capture_process(const std::string &file, std::span<const s
 		if (failure)
 			std::rethrow_exception(failure);
 	return result;
+}
+
+namespace
+{
+	constexpr std::size_t max_pipe_transfer = 1024 * 1024;
+
+	struct child_entry
+	{
+		// The pipe array follows the order of the first three process_action values.
+		std::array<pipe_end, 3> pipes;
+		std::array<std::weak_ptr<x::process_request>, 3> active;
+		process_handle process{};
+		std::optional<std::int32_t> status;
+		bool started = false;
+		bool closed = false;
+		bool input_closed = false;
+
+		child_entry(pipe_end input, pipe_end output, pipe_end error)
+			: pipes{std::move(input), std::move(output), std::move(error)} {}
+
+		~child_entry()
+		{
+			if (!started || status) return;
+			try { shutdown(); } catch (const std::exception &) {}
+		}
+
+		std::optional<std::int32_t> check_exit()
+		{
+			if (!status) status = try_wait_for_process(process);
+			return status;
+		}
+
+		void shutdown()
+		{
+			if (check_exit()) return;
+			terminate_process(process);
+			status = wait_for_process(process);
+		}
+	};
+}
+
+struct x::process_request
+{
+	std::shared_ptr<child_entry> child;
+	process_action action;
+	std::vector<std::byte> bytes;
+	std::size_t offset = 0;
+
+	process_request(std::shared_ptr<child_entry> entry, process_action action, std::vector<std::byte> data)
+		: child(std::move(entry)), action(action), bytes(std::move(data)) {}
+
+#ifdef _WIN32
+	HANDLE pipe() const { return child->pipes[static_cast<std::size_t>(action)].get(); }
+	~process_request()
+	{
+		if (!pending) return;
+		CancelIoEx(pipe(), &operation);
+		DWORD ignored;
+		GetOverlappedResult(pipe(), &operation, &ignored, TRUE);
+	}
+
+	pipe_end event;
+	OVERLAPPED operation{};
+	bool pending = false;
+#else
+	int pipe() const { return child->pipes[static_cast<std::size_t>(action)].get(); }
+#endif
+
+	std::optional<std::size_t> transfer();
+};
+
+std::optional<std::size_t> x::process_request::transfer()
+{
+	const bool write = action == process_action::write;
+	const auto buffer = std::span(bytes).subspan(offset);
+#ifdef _WIN32
+	DWORD count = 0;
+	if (pending)
+	{
+		if (GetOverlappedResult(pipe(), &operation, &count, FALSE))
+		{
+			pending = false;
+			return count;
+		}
+		if (GetLastError() == ERROR_IO_INCOMPLETE) return std::nullopt;
+		pending = false;
+	}
+	else
+	{
+		if (!event)
+		{
+			event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+			if (!event) pipe_error("cannot create process pipe event");
+		}
+		ResetEvent(event.get());
+		operation = {};
+		operation.hEvent = event.get();
+		const auto length = static_cast<DWORD>(buffer.size());
+		const auto ready = write ? WriteFile(pipe(), buffer.data(), length, &count, &operation) :
+			ReadFile(pipe(), buffer.data(), length, &count, &operation);
+		if (ready) return count;
+		if (GetLastError() == ERROR_IO_PENDING)
+		{
+			pending = true;
+			return std::nullopt;
+		}
+	}
+	const auto error = GetLastError();
+	if (!write && (error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF || error == ERROR_NO_DATA)) return 0;
+	pipe_error(write ? "cannot write process input" : "cannot read process pipe", error);
+#else
+	ssize_t count;
+	if (write)
+	{
+		const block_pipe_signal guard;
+		do { count = ::write(pipe(), buffer.data(), buffer.size()); } while (count < 0 && errno == EINTR);
+		if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK) pipe_error("cannot write process input");
+	}
+	else
+	{
+		do { count = ::read(pipe(), buffer.data(), buffer.size()); } while (count < 0 && errno == EINTR);
+		if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK) pipe_error("cannot read process pipe");
+	}
+	if (count < 0) return std::nullopt;
+	return static_cast<std::size_t>(count);
+#endif
+}
+
+struct x::child_processes::state
+{
+	std::map<std::int32_t, std::shared_ptr<child_entry>> children;
+	std::int64_t next = 1;
+
+	std::shared_ptr<child_entry> get(std::int32_t handle) const
+	{
+		const auto found = children.find(handle);
+		if (found == children.end()) throw std::runtime_error("child process is closed or invalid");
+		return found->second;
+	}
+};
+
+x::child_processes::child_processes() = default;
+x::child_processes::~child_processes() = default;
+
+std::int32_t x::child_processes::spawn(const std::string &file, std::span<const std::string> arguments)
+{
+	const auto path = executable_path(file, arguments);
+	if (!_state) _state = std::make_unique<state>();
+	if (_state->children.size() >= 16 || _state->next > std::numeric_limits<std::int32_t>::max())
+		throw std::runtime_error("child process limit exceeded");
+	auto [stdin_child, stdin_parent] = make_async_pipe(false);
+	auto [stdout_parent, stdout_child] = make_async_pipe(true);
+	auto [stderr_parent, stderr_child] = make_async_pipe(true);
+	auto child = std::make_shared<child_entry>(std::move(stdin_parent), std::move(stdout_parent), std::move(stderr_parent));
+	child->process = start_piped_process(path, arguments, {&stdin_child, &stdout_child, &stderr_child},
+		{&child->pipes[0], &child->pipes[1], &child->pipes[2]});
+	child->started = true;
+	const auto handle = static_cast<std::int32_t>(_state->next);
+	_state->children.emplace(handle, std::move(child));
+	++_state->next;
+	return handle;
+}
+
+x::process_operation x::child_processes::start(process_action action, std::int32_t handle, std::int32_t count,
+	std::vector<std::byte> data)
+{
+	if (!_state) throw std::runtime_error("child process is closed or invalid");
+	const auto child = _state->get(handle);
+	if (action == process_action::wait) return std::make_shared<process_request>(child, action, std::move(data));
+	auto &active = child->active[static_cast<std::size_t>(action)];
+	if (!active.expired()) throw std::runtime_error("another operation is pending on the process pipe");
+	if (action == process_action::write)
+	{
+		if (child->input_closed) throw std::runtime_error("process input pipe is closed");
+		if (data.size() > max_pipe_transfer) throw std::runtime_error("process pipe write exceeds byte array size limit");
+	}
+	else
+	{
+		if (count < 1 || static_cast<std::size_t>(count) > max_pipe_transfer)
+			throw std::runtime_error("process pipe read size must be 1 to 1048576 bytes");
+		data.resize(static_cast<std::size_t>(count));
+	}
+	auto request = std::make_shared<process_request>(child, action, std::move(data));
+	active = request;
+	return request;
+}
+
+std::optional<x::process_result> x::child_processes::poll(process_request &request)
+{
+	if (request.child->closed) throw std::runtime_error("child process is closed or invalid");
+	if (request.action == process_action::wait)
+	{
+		if (auto status = request.child->check_exit()) return *status;
+		return std::nullopt;
+	}
+	const bool writing = request.action == process_action::write;
+	if (writing && request.offset == request.bytes.size()) return std::monostate{};
+	const auto length = request.transfer();
+	if (!length) return std::nullopt;
+	if (!writing)
+	{
+		request.bytes.resize(*length);
+		return std::move(request.bytes);
+	}
+	if (*length == 0) throw std::runtime_error("process input pipe made no progress");
+	request.offset += *length;
+	if (request.offset == request.bytes.size()) return std::monostate{};
+	return std::nullopt;
+}
+
+void x::child_processes::close_input(std::int32_t handle)
+{
+	if (!_state) throw std::runtime_error("child process is closed or invalid");
+	const auto child = _state->get(handle);
+	if (!child->active[0].expired()) throw std::runtime_error("process input write is pending");
+	child->pipes[0].reset();
+	child->input_closed = true;
+}
+
+bool x::child_processes::terminate(std::int32_t handle)
+{
+	if (!_state) throw std::runtime_error("child process is closed or invalid");
+	const auto child = _state->get(handle);
+	if (child->check_exit()) return false;
+	terminate_process(child->process);
+	return true;
+}
+
+void x::child_processes::close(std::int32_t handle)
+{
+	if (!_state) return;
+	const auto entry = _state->children.extract(handle);
+	if (entry.empty()) return;
+	const auto &child = entry.mapped();
+	child->closed = true;
+	child->shutdown();
 }

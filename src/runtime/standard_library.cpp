@@ -322,6 +322,10 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::cpu_count: return static_cast<std::int32_t>(std::max(1u, std::thread::hardware_concurrency()));
 	case fn::process_id: return current_process_id();
 	case fn::run_process: return run_process(text(0), std::get<std::vector<std::string>>(arguments[1]));
+	case fn::process_spawn: return _processes.spawn(text(0), std::get<std::vector<std::string>>(arguments[1]));
+	case fn::process_close_input: _processes.close_input(integer(0)); return {};
+	case fn::process_terminate: return _processes.terminate(integer(0));
+	case fn::process_close: _processes.close(integer(0)); return {};
 	case fn::capture_process: return capture_process(text(0), std::get<std::vector<std::string>>(arguments[1]),
 		std::get<std::vector<std::byte>>(arguments[2]));
 	case fn::tcp_listen: return _network.listen(text(0), integer(1));
@@ -376,6 +380,7 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::tcp_accept_async: case fn::tcp_send_async: case fn::tcp_receive_async: case fn::udp_receive_async:
 	case fn::udp_send_async: case fn::net_resolve_async: case fn::tcp_connect_async:
 	case fn::tls_accept: case fn::tls_server_read: case fn::tls_server_write:
+	case fn::process_write: case fn::process_stdout: case fn::process_stderr: case fn::process_wait:
 	case fn::http_request: case fn::run_parallel:
 	case fn::parallel_channel_create: case fn::parallel_channel_send: case fn::parallel_channel_receive:
 	case fn::parallel_channel_close: case fn::parallel_atomic_create: case fn::parallel_atomic_load:
@@ -384,6 +389,25 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 		break;
 	}
 	throw std::logic_error("unknown standard library function");
+}
+
+x::process_operation x::standard_library::start_process(standard_function function, std::span<standard_value> arguments)
+{
+	using fn = standard_function;
+	const auto handle = std::get<std::int32_t>(arguments[0]);
+	switch (function)
+	{
+	case fn::process_write:
+		return _processes.start(process_action::write, handle, 0, std::get<std::vector<std::byte>>(std::move(arguments[1])));
+	case fn::process_stdout:
+		return _processes.start(process_action::output, handle, std::get<std::int32_t>(arguments[1]));
+	case fn::process_stderr:
+		return _processes.start(process_action::error, handle, std::get<std::int32_t>(arguments[1]));
+	case fn::process_wait:
+		return _processes.start(process_action::wait, handle);
+	default:
+		throw std::logic_error("unknown child process operation");
+	}
 }
 
 x::socket_operation x::standard_library::start_socket(standard_function function, std::span<standard_value> arguments)

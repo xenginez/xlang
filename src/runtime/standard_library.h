@@ -23,6 +23,8 @@ namespace x
 		explicit standard_library(std::ostream &output) : _output(output) {}
 		standard_value invoke(standard_function function, std::span<standard_value> arguments);
 		socket_operation start_socket(standard_function function, std::span<standard_value> arguments);
+		process_operation start_process(standard_function function, std::span<standard_value> arguments);
+		std::optional<process_result> poll_process(process_request &request) { return _processes.poll(request); }
 		std::optional<socket_result> poll_socket(socket_operation &operation) { return _network.poll(operation); }
 		void cancel_socket(const socket_operation &operation) { _network.cancel(operation); }
 		void wait_sockets(std::span<const socket_operation *const> operations, std::chrono::steady_clock::time_point deadline)
@@ -35,5 +37,6 @@ namespace x
 		file_streams _files;
 		socket_network _network;
 		directory_watches _watches;
+		child_processes _processes;
 	};
 }
