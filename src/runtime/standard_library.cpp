@@ -349,6 +349,18 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	}
 	case fn::http_available: return http_client::available();
 	case fn::random_bytes: return secure_random(integer(0));
+	case fn::slice_bytes:
+	{
+		auto bytes = std::move(std::get<std::vector<std::byte>>(arguments[0]));
+		const auto first = integer(1);
+		const auto last = integer(2);
+		if (first < 0 || last < first || static_cast<std::size_t>(last) > bytes.size())
+			throw std::runtime_error("invalid byte slice bounds");
+		if (first != 0)
+			bytes.erase(bytes.begin(), bytes.begin() + first);
+		bytes.resize(static_cast<std::size_t>(last - first));
+		return bytes;
+	}
 	case fn::create_signal: case fn::notify_signal: case fn::cancel_task:
 	case fn::tcp_accept_async: case fn::tcp_send_async: case fn::tcp_receive_async: case fn::udp_receive_async:
 	case fn::udp_send_async: case fn::net_resolve_async: case fn::tcp_connect_async:

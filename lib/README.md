@@ -72,6 +72,9 @@ func async main() {
 - 用 `Request(method, url, headers, body)` 构造请求。头部由 `Header(name, value)` 构成，正文使用 `byte[]`。客户端负责设置消息长度和传输分帧。
 - `Response` 提供 `status`、`headers` 和 `body`。最终响应的头部名称转换为 ASCII 小写，重复字段保持顺序。重定向状态和 HTTP 错误状态作为普通响应返回，调用者可根据状态和 `location` 头部决定下一步。
 - 默认请求超时为 5 秒。用 `Options(timeoutMs, caFile)` 设置超时和可选的 PEM CA 文件。CA 路径为空时使用 libcurl 配置的信任来源。HTTPS 校验证书和主机名。
+- `send` 和 `get` 等缓冲接口的请求和响应正文各限 1 MiB，头部各限 64 KiB。传输、超时和校验错误通过字符串异常返回。异步请求支持 `std.async.cancel`。
+
+`await http.openStream(method, url, headers, length, options)` 打开流式 HTTP 或 HTTPS 请求。省略 `options` 时使用默认超时和信任来源。用 `length` 声明正文长度，传入 `-1` 使用分块编码，再逐段调用 `await request.write(bytes)`。调用 `await request.finish()` 完成上传并得到响应流，响应的 `status()` 和 `headers()` 可立即读取。用 `await response.read(maximum)` 按块下载，读到正文末尾时返回空数组。各块受字节数组上限约束，整个流可以超过 1 MiB。提前结束时调用当前流的 `close()`。
 
 `http.listen(address, port)` 启动 HTTP/1.1 服务端，端口设为 0 时可用 `Server.port()` 查询实际端口。服务端通过 TCP 运行，客户端的 libcurl 构建选项只影响客户端。
 
@@ -90,7 +93,6 @@ func async main() {
 - `await socket.close(code, reason)` 发送关闭帧，然后可用 `receive()` 等待对端应答。`socket.abort()` 可立即释放连接，适合放在 `defer` 中。
 
 握手与帧格式遵循 [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)。
-- 请求和响应正文各限 1 MiB，头部各限 64 KiB。传输、超时和校验错误通过字符串异常返回。异步请求支持 `std.async.cancel`。
 
 ## 通道与取消
 

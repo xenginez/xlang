@@ -1451,3 +1451,6 @@ func async main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" websocket.x)
 expect_command(42 "^$" "^$" "${X}" run websocket.xmod)
+
+expect_command(0 "^$" "^$" "${XC}" "${CMAKE_CURRENT_LIST_DIR}/http_stream.x" -o http_stream.xmod)
+expect_command(42 "^$" "^$" "${X}" run http_stream.xmod)

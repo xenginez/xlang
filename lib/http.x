@@ -147,7 +147,6 @@ class SocketReader {
 		defer { tasks.cancel(receiving); }
 		this.data = await receiving;
 		this.offset = 0;
-		if (len(this.data) == 0) { throw "incomplete HTTP message"; }
 	}
 
 	public func async line() -> string {
@@ -155,6 +154,7 @@ class SocketReader {
 		var size = 0;
 		while (true) {
 			if (this.offset == len(this.data)) { await this.refill(); }
+			if (len(this.data) == 0) { throw "incomplete HTTP message"; }
 			var unit = this.data[this.offset];
 			this.offset++;
 			if (unit == 10) {
@@ -170,56 +170,41 @@ class SocketReader {
 		throw "invalid HTTP line";
 	}
 
-	public func async bytes(maximum: int32) -> byte[] {
+	public func async bytes(maximum: int32, eofAllowed: bool) -> byte[] {
 		if (this.offset == len(this.data)) { await this.refill(); }
+		if (!eofAllowed && len(this.data) == 0) { throw "incomplete HTTP message"; }
 		var available = len(this.data) - this.offset;
-		var result = new byte[](maximum < available ? maximum : available);
-		foreach (index : 0..len(result)) { result[index] = this.data[this.offset + index]; }
+		var count = maximum < available ? maximum : available;
+		if (this.offset == 0 && count == available) {
+			var result = this.data;
+			this.data = [];
+			return result;
+		}
+		var result = host.sliceBytes(this.data, this.offset, this.offset + count);
 		this.offset += len(result);
 		return result;
 	}
+
+	public func bytes(maximum: int32) -> task<byte[]> { return this.bytes(maximum, false); }
 }
 
-public class ServerRequest {
-	var socket: net.TcpSocket;
+class BodyReader {
 	var input: SocketReader;
-	var requestMethod: string;
-	var requestTarget: string;
-	var requestHeaders: Header[];
 	var remaining: int64;
 	var chunked: bool;
+	var untilEof: bool;
 	var chunkEnded: bool;
 	var bodyEnded: bool;
-	var reading: bool;
-	var responded: bool;
-	var upgraded: bool;
-	var continuePending: bool;
 
-	construct(socket: net.TcpSocket, input: SocketReader, method: string, target: string,
-		headers: Header[], remaining: int64, chunked: bool, continuePending: bool) {
-		this.socket = socket;
+	construct(input: SocketReader, length: int64) {
 		this.input = input;
-		this.requestMethod = method;
-		this.requestTarget = target;
-		this.requestHeaders = headers;
-		this.remaining = remaining;
-		this.chunked = chunked;
-		this.continuePending = continuePending;
+		this.chunked = length == -1;
+		this.untilEof = length == -2;
+		this.remaining = length < 0 ? 0 : length;
 	}
 
-	public func method() -> string { return this.requestMethod; }
-	public func target() -> string { return this.requestTarget; }
-	public func headers() -> Header[] {
-		var result = new Header[](len(this.requestHeaders));
-		foreach (field, index : this.requestHeaders) { result[index] = field; }
-		return result;
-	}
-	public func header(name: string) -> string {
-		var key = asciiLower(name);
-		foreach (field : this.requestHeaders) {
-			if (asciiLower(field.name) == key) { return field.value; }
-		}
-		return "";
+	public func finished() -> bool {
+		return this.bodyEnded || (!this.chunked && !this.untilEof && this.remaining == 0);
 	}
 
 	func async nextChunk() {
@@ -248,6 +233,62 @@ public class ServerRequest {
 	}
 
 	public func async read(maximum: int32) -> byte[] {
+		if (this.finished()) { return []; }
+		if (this.untilEof) {
+			var part = await this.input.bytes(maximum, true);
+			this.bodyEnded = len(part) == 0;
+			return part;
+		}
+		if (this.chunked && this.remaining == 0) { await this.nextChunk(); }
+		if (this.bodyEnded) { return []; }
+		var count = this.remaining < cast<int64>(maximum) ? cast<int32>(this.remaining) : maximum;
+		var part = await this.input.bytes(count);
+		this.remaining -= cast<int64>(len(part));
+		return part;
+	}
+}
+
+public class ServerRequest {
+	var socket: net.TcpSocket;
+	var input: SocketReader;
+	var requestMethod: string;
+	var requestTarget: string;
+	var requestHeaders: Header[];
+	var body: BodyReader;
+	var chunked: bool;
+	var reading: bool;
+	var responded: bool;
+	var upgraded: bool;
+	var continuePending: bool;
+
+	construct(socket: net.TcpSocket, input: SocketReader, method: string, target: string,
+		headers: Header[], remaining: int64, chunked: bool, continuePending: bool) {
+		this.socket = socket;
+		this.input = input;
+		this.requestMethod = method;
+		this.requestTarget = target;
+		this.requestHeaders = headers;
+		this.body = BodyReader(input, chunked ? -1 : remaining);
+		this.chunked = chunked;
+		this.continuePending = continuePending;
+	}
+
+	public func method() -> string { return this.requestMethod; }
+	public func target() -> string { return this.requestTarget; }
+	public func headers() -> Header[] {
+		var result = new Header[](len(this.requestHeaders));
+		foreach (field, index : this.requestHeaders) { result[index] = field; }
+		return result;
+	}
+	public func header(name: string) -> string {
+		var key = asciiLower(name);
+		foreach (field : this.requestHeaders) {
+			if (asciiLower(field.name) == key) { return field.value; }
+		}
+		return "";
+	}
+
+	public func async read(maximum: int32) -> byte[] {
 		if (maximum <= 0 || maximum > 1048576) { throw "invalid HTTP read size"; }
 		if (this.reading || this.responded) { throw "HTTP request cannot be read in its current state"; }
 		this.reading = true;
@@ -260,13 +301,7 @@ public class ServerRequest {
 			this.continuePending = false;
 			await sendBytes(this.socket, host.toBytes("HTTP/1.1 100 Continue\r\n\r\n"));
 		}
-		if (!this.bodyEnded && this.chunked && this.remaining == 0) { await this.nextChunk(); }
-		var result: byte[] = [];
-		if (this.remaining > 0) {
-			var count = this.remaining < cast<int64>(maximum) ? cast<int32>(this.remaining) : maximum;
-			result = await this.input.bytes(count);
-			this.remaining -= cast<int64>(len(result));
-		}
+		var result = await this.body.read(maximum);
 		success = true;
 		return result;
 	}
@@ -301,7 +336,7 @@ public class ServerRequest {
 
 	public func async upgradeWebSocket(subprotocol: string) -> WebSocket {
 		if (this.responded || this.reading || this.requestMethod != "GET" ||
-			this.chunked || this.remaining != 0) { throw "invalid WebSocket upgrade request"; }
+			this.chunked || !this.body.finished()) { throw "invalid WebSocket upgrade request"; }
 		var key = "";
 		var version = "";
 		var requested = subprotocol == "";
@@ -356,6 +391,12 @@ func hexSize(size: int32) -> string {
 	return result;
 }
 
+func async writeBody(socket: net.ByteStream, data: byte[], chunked: bool) {
+	if (chunked) { await sendBytes(socket, host.toBytes(hexSize(len(data)) + "\r\n")); }
+	await sendBytes(socket, data);
+	if (chunked) { await sendBytes(socket, host.toBytes("\r\n")); }
+}
+
 public class ServerResponse {
 	var socket: net.TcpSocket;
 	var remaining: int64;
@@ -376,10 +417,8 @@ public class ServerResponse {
 			this.busy = false;
 			if (!success) { this.close(); }
 		}
-		if (chunked) { await sendBytes(this.socket, host.toBytes(hexSize(count) + "\r\n")); }
-		await sendBytes(this.socket, data);
-		if (chunked) { await sendBytes(this.socket, host.toBytes("\r\n")); }
-		else { this.remaining -= cast<int64>(count); }
+		await writeBody(this.socket, data, chunked);
+		if (!chunked) { this.remaining -= cast<int64>(count); }
 		success = true;
 	}
 
@@ -791,9 +830,7 @@ struct ConnectionTarget {
 }
 
 func byteText(data: byte[], first: int32, last: int32) -> string {
-	var result = new byte[](last - first);
-	foreach (index : 0..len(result)) { result[index] = data[first + index]; }
-	return host.fromBytes(result);
+	return host.fromBytes(host.sliceBytes(data, first, last));
 }
 
 func parseTarget(url: string) -> ConnectionTarget {
@@ -969,3 +1006,154 @@ public func connectWebSocket(url: string, protocol: string) -> task<WebSocket> {
 }
 
 public func connectWebSocket(url: string) -> task<WebSocket> { return connectWebSocket(url, ""); }
+
+func responseLength(head: ResponseHead, requestMethod: string) -> int64 {
+	if (requestMethod == "HEAD" || head.status == 204 || head.status == 304) { return 0; }
+	var framing: int64 = -2;
+	foreach (field : head.headers) {
+		var name = asciiLower(field.name);
+		if (name == "content-length") {
+			if (framing != -2) { throw "ambiguous HTTP response body framing"; }
+			framing = parseLength(field.value, 10);
+		} else if (name == "transfer-encoding") {
+			if (framing != -2 || head.version != "HTTP/1.1" || asciiLower(field.value) != "chunked") {
+				throw "invalid HTTP response transfer coding";
+			}
+			framing = -1;
+		}
+	}
+	return framing;
+}
+
+public class ClientResponseStream {
+	var socket: net.ByteStream;
+	var response: ResponseHead;
+	var body: BodyReader;
+	var reading: bool;
+
+	construct(socket: net.ByteStream, response: ResponseHead, body: BodyReader) {
+		this.socket = socket;
+		this.response = response;
+		this.body = body;
+		if (body.finished()) { socket.close(); }
+	}
+
+	public func status() -> int32 { return this.response.status; }
+	public func headers() -> Header[] {
+		var result = new Header[](len(this.response.headers));
+		foreach (field, index : this.response.headers) { result[index] = Header(asciiLower(field.name), field.value); }
+		return result;
+	}
+
+	public func async read(maximum: int32) -> byte[] {
+		if (maximum <= 0 || maximum > 1048576) { throw "invalid HTTP read size"; }
+		if (this.reading) { throw "another HTTP response read is pending"; }
+		if (this.body.finished()) { return []; }
+		if (this.socket.closed()) { throw "HTTP response stream is closed"; }
+		this.reading = true;
+		var success = false;
+		defer {
+			this.reading = false;
+			if (!success || this.body.finished()) { this.socket.close(); }
+		}
+		var result = await this.body.read(maximum);
+		success = true;
+		return result;
+	}
+
+	public func close() { this.socket.close(); }
+}
+
+public class ClientRequestStream {
+	var socket: net.ByteStream;
+	var requestMethod: string;
+	var remaining: int64;
+	var busy: bool;
+	var released: bool;
+
+	construct(socket: net.ByteStream, method: string, length: int64) {
+		this.socket = socket;
+		this.requestMethod = method;
+		this.remaining = length;
+	}
+
+	public func async write(data: byte[]) {
+		if (this.busy || this.released || this.socket.closed()) { throw "HTTP request stream is unavailable"; }
+		var count = len(data);
+		if (count == 0) { return; }
+		var chunked = this.remaining < 0;
+		if (!chunked && cast<int64>(count) > this.remaining) { throw "HTTP request body exceeds its declared length"; }
+		this.busy = true;
+		var success = false;
+		defer {
+			this.busy = false;
+			if (!success) { this.close(); }
+		}
+		await writeBody(this.socket, data, chunked);
+		if (!chunked) { this.remaining -= cast<int64>(count); }
+		success = true;
+	}
+
+	public func async finish() -> ClientResponseStream {
+		if (this.busy || this.released || this.socket.closed()) { throw "HTTP request stream is unavailable"; }
+		this.busy = true;
+		defer {
+			this.busy = false;
+			if (!this.released) { this.close(); }
+		}
+		if (this.remaining > 0) { throw "HTTP request body is shorter than its declared length"; }
+		if (this.remaining < 0) { await sendBytes(this.socket, host.toBytes("0\r\n\r\n")); }
+
+		var input = SocketReader(this.socket);
+		var head = await readResponseHead(input);
+		var interim = 0;
+		while (head.status < 200) {
+			if (head.status == 101) { throw "unexpected HTTP protocol upgrade"; }
+			interim++;
+			if (interim > 16) { throw "too many informational HTTP responses"; }
+			head = await readResponseHead(input);
+		}
+		var reader = BodyReader(input, responseLength(head, this.requestMethod));
+		var result = ClientResponseStream(this.socket, head, reader);
+		this.released = true;
+		return result;
+	}
+
+	public func close() { if (!this.released) { this.socket.close(); } }
+}
+
+public func async openStream(method: string, url: string, headers: Header[], length: int64, options: Options) -> ClientRequestStream {
+	if (!isToken(method) || method == "CONNECT" || length < -1 || len(headers) > 128) {
+		throw "invalid HTTP request metadata";
+	}
+	var target = parseTarget(url);
+	if (target.scheme != "http" && target.scheme != "https") { throw "HTTP URL must use http or https"; }
+	var head = method + " " + target.resource + " HTTP/1.1\r\nHost: " + target.authority + "\r\nConnection: close\r\n";
+	if (length < 0) { head += "Transfer-Encoding: chunked\r\n"; }
+	else { head += $"Content-Length: {length}\r\n"; }
+	foreach (field : headers) {
+		var name = asciiLower(field.name);
+		if (!isToken(field.name) || !validField(field.value) || name == "host" || name == "connection" ||
+			name == "content-length" || name == "transfer-encoding" || name == "expect" || name == "upgrade") {
+			throw "invalid streaming HTTP request header";
+		}
+		head += field.name + ": " + field.value + "\r\n";
+		if (len(host.toBytes(head)) > 32768) { throw "HTTP request headers are too large"; }
+	}
+	var pending = connectTransport(target, options);
+	var released = false;
+	defer {
+		if (!released && !tasks.cancel(pending)) {
+			try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+		}
+	}
+	var socket = await pending;
+	await sendBytes(socket, host.toBytes(head + "\r\n"));
+	var result = ClientRequestStream(socket, method, length);
+	released = true;
+	return result;
+}
+
+public func openStream(method: string, url: string, headers: Header[], length: int64) -> task<ClientRequestStream> {
+	return openStream(method, url, headers, length, Options(5000, ""));
+}
