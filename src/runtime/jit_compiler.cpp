@@ -3,6 +3,8 @@
 #include <stdexcept>
 
 #if defined(XLANG_ENABLE_JIT) || defined(XLANG_ENABLE_AOT)
+#include "native_tasks.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -151,6 +153,10 @@ namespace
 		case op::newtuple_: return stack_effect{static_cast<int>(inst.extra), 1};
 		case op::newclosure_: return stack_effect{static_cast<int>(inst.literal), 1};
 		case op::call_indirect_: return stack_effect{static_cast<int>(inst.extra) + 1, static_cast<int>(inst.literal)};
+		case op::spawn_task_: return stack_effect{static_cast<int>(inst.literal), 1};
+		case op::await_typed_task_: return stack_effect{1, static_cast<int>(inst.literal)};
+		case op::sleep_task_: return stack_effect{1, 1};
+		case op::yield_task_: return stack_effect{0, 0};
 		case op::callvirt_: case op::callinterface_:
 			return stack_effect{static_cast<int>(inst.extra), static_cast<int>(inst.literal)};
 		case op::ldfield_: case op::cast_: case op::isinst_: case op::trycast_: return stack_effect{1, 1};
@@ -273,7 +279,8 @@ namespace
 			if (before.depth < pop)
 				return {};
 			if (before.handler >= 0 && (inst.opcode == op::throw_ || inst.opcode == op::call_ ||
-				inst.opcode == op::call_indirect_ || inst.opcode == op::callvirt_ || inst.opcode == op::callinterface_) &&
+				inst.opcode == op::call_indirect_ || inst.opcode == op::callvirt_ || inst.opcode == op::callinterface_ ||
+				inst.opcode == op::await_typed_task_) &&
 				before.depth - pop < layout.states[before.handler].depth)
 				return {};
 			switch (inst.opcode)
@@ -348,8 +355,8 @@ namespace
 	{
 		const auto i64 = LLVMInt64TypeInContext(context);
 		const auto pointer = LLVMPointerTypeInContext(context, 0);
-		LLVMTypeRef fields[] = {i64, i64, i64, i64, i64, pointer, pointer};
-		return LLVMStructTypeInContext(context, fields, 7, false);
+		LLVMTypeRef fields[] = {i64, i64, i64, i64, i64, pointer, pointer, pointer};
+		return LLVMStructTypeInContext(context, fields, 8, false);
 	}
 
 	using native_methods = std::map<std::pair<op, std::uint32_t>, std::vector<std::pair<std::uint32_t, std::uint32_t>>>;
@@ -390,6 +397,12 @@ namespace
 		native_methods methods;
 		bool throws = false;
 		std::map<std::uint32_t, std::span<const std::int32_t>> enum_values;
+		LLVMValueRef run_tasks = nullptr;
+		LLVMValueRef copy_task_slot = nullptr;
+		LLVMValueRef spawn_task = nullptr;
+		LLVMValueRef sleep_task = nullptr;
+		LLVMValueRef await_task = nullptr;
+		LLVMValueRef yield_task = nullptr;
 	};
 
 	class ir_function
@@ -1147,7 +1160,8 @@ namespace
 			case op::conv_i32_:
 			{
 				const auto source = load(top - 1);
-				guard(compare(LLVMIntUGE, type_tag(source), constant(_i64, jit_enum_type_base)), jit_status::operand_type);
+				guard(LLVMBuildAnd(builder(), compare(LLVMIntUGE, type_tag(source), constant(_i64, jit_enum_type_base)),
+					compare(LLVMIntULT, type_tag(source), constant(_i64, jit_task_type_base)), ""), jit_status::operand_type);
 				store(top - 1, pack(payload(source), basetype_t::int32_));
 				break;
 			}
@@ -1321,6 +1335,47 @@ namespace
 				store(top - 1, pack(matched, basetype_t::bool_));
 				break;
 			}
+			case op::spawn_task_:
+			{
+				const auto count = static_cast<std::uint32_t>(literal);
+				const auto first = top - count;
+				for (std::uint32_t i = 0; i < count; ++i)
+					require_tag(load(first + i), _calls[arg].parameter_types[i], jit_status::value_type);
+				const auto base = address(_slots, first);
+				LLVMValueRef args[] = {memory_usage(), _calls[arg].function, base, constant(_i32, count),
+					constant(_i32, jit_task_type_base + extra), base};
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.spawn_task),
+					_support.spawn_task, args, 6, "");
+				guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+				break;
+			}
+			case op::sleep_task_:
+			{
+				const auto duration = number(load(top - 1), basetype_t::int32_);
+				LLVMValueRef args[] = {memory_usage(), duration, constant(_i32, jit_task_type_base + arg), address(_slots, top - 1)};
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.sleep_task),
+					_support.sleep_task, args, 4, "");
+				guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+				break;
+			}
+			case op::yield_task_:
+			{
+				auto memory = memory_usage();
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.yield_task),
+					_support.yield_task, &memory, 1, "");
+				guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+				break;
+			}
+			case op::await_typed_task_:
+			{
+				require_tag(load(top - 1), static_cast<basetype_t>(jit_task_type_base + arg), jit_status::task_type);
+				const auto base = address(_slots, top - 1);
+				LLVMValueRef args[] = {memory_usage(), base, _call_result};
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.await_task),
+					_support.await_task, args, 3, "");
+				finish_invocation(index, top, status, base, literal != 0);
+				break;
+			}
 			case op::throw_:
 				route_exception(index, top, load(top - 1));
 				return;
@@ -1419,6 +1474,12 @@ namespace
 			LLVMValueRef args[] = {arguments, _call_result ? _call_result : result, depth, _remaining_slots,
 				LLVMGetParam(_function, 4), memory_usage(), LLVMGetParam(_function, 6)};
 			const auto status = LLVMBuildCall2(builder(), native_abi(_context), target, args, 7, "");
+			finish_invocation(index, top, status, result, returns_value);
+		}
+
+		void finish_invocation(std::size_t index, std::uint32_t top, LLVMValueRef status,
+			LLVMValueRef result, bool returns_value) const
+		{
 			if (_call_result)
 			{
 				const auto thrown = block("call.thrown");
@@ -1525,6 +1586,11 @@ namespace
 			}
 
 			const auto &info = _source._type.entries[index].info;
+			if (std::holds_alternative<module::type_section::task_type>(info))
+			{
+				result.type = static_cast<basetype_t>(jit_task_type_base + index);
+				return result;
+			}
 			if (std::holds_alternative<module::type_section::enum_type>(info))
 			{
 				result.type = native_enum_type(index);
@@ -1708,6 +1774,26 @@ namespace
 				extra = static_cast<std::uint32_t>(base && source._string.strings.at(base->name) == "object"
 					? basetype_t::object_ : types.signature_type(instruction.operand));
 			}
+			else if (instruction.op == op::spawn_task_ || instruction.op == op::await_typed_task_ || instruction.op == op::sleep_task_)
+			{
+				const auto index = instruction.op == op::spawn_task_ ? extra : instruction.operand;
+				const auto &task = std::get<module::type_section::task_type>(source._type.entries.at(index).info);
+				if (task.result != no_module_index)
+					types.signature_type(task.result);
+				if (instruction.op == op::spawn_task_)
+				{
+					const auto &target = function_type(source, instruction.operand);
+					const bool exotic = task.result == no_module_index ? !target.results.empty()
+						: target.results.size() != 1 || target.results.front() != task.result;
+					if (exotic || target.params.size() > 1024)
+						throw std::runtime_error("unsupported native task signature");
+					literal = target.params.size();
+				}
+				else if (instruction.op == op::await_typed_task_)
+					literal = task.result != no_module_index;
+				else if (task.result != no_module_index)
+					throw std::runtime_error("unsupported native timer signature");
+			}
 			function.instructions.push_back({offset, instruction.op, instruction.operand, extra, literal});
 		}
 		return function;
@@ -1779,7 +1865,7 @@ namespace
 				continue;
 			functions[index] = read_bytecode_function(source, types, index);
 			for (const auto &instruction : functions[index]->instructions)
-				if (instruction.opcode == op::call_ || instruction.opcode == op::newclosure_)
+				if (instruction.opcode == op::call_ || instruction.opcode == op::newclosure_ || instruction.opcode == op::spawn_task_)
 					pending.push_back(instruction.operand);
 				else if (instruction.opcode == op::newobj_ && objects.insert(instruction.operand).second)
 				{
@@ -2432,6 +2518,43 @@ namespace
 		return matches;
 	}
 
+	void declare_task_support(LLVMContextRef context, LLVMModuleRef module, native_support &support)
+	{
+		const auto i32 = LLVMInt32TypeInContext(context);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		const auto function = [&](const char *name, LLVMTypeRef result, std::initializer_list<LLVMTypeRef> arguments) {
+			auto types = std::vector<LLVMTypeRef>(arguments);
+			return LLVMAddFunction(module, name, LLVMFunctionType(result, types.data(), static_cast<unsigned>(types.size()), false));
+		};
+		support.run_tasks = function("xlang_native_run_tasks", i32,
+			{pointer, pointer, pointer, pointer, i32, i32, pointer, pointer, pointer});
+		support.spawn_task = function("xlang_native_spawn_task", i32, {pointer, pointer, pointer, i32, i32, pointer});
+		support.sleep_task = function("xlang_native_sleep_task", i32, {pointer, i32, i32, pointer});
+		support.await_task = function("xlang_native_await_task", i32, {pointer, pointer, pointer});
+		support.yield_task = function("xlang_native_yield_task", i32, {pointer});
+		const auto copy = function("xlang_native_copy_task_slot", LLVMVoidTypeInContext(context), {pointer, pointer, pointer});
+		support.copy_task_slot = copy;
+		LLVMSetLinkage(copy, LLVMInternalLinkage);
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> owner(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		const auto builder = owner.get();
+		LLVMPositionBuilderAtEnd(builder, LLVMAppendBasicBlockInContext(context, copy, "entry"));
+		LLVMValueRef args[] = {LLVMGetParam(copy, 0), LLVMBuildLoad2(builder, slot_type(context), LLVMGetParam(copy, 1), ""),
+			LLVMGetParam(copy, 2)};
+		LLVMBuildCall2(builder, LLVMGlobalGetValueType(support.assign), support.assign, args, 3, "");
+		LLVMBuildRetVoid(builder);
+	}
+
+	LLVMValueRef run_native_entry(LLVMContextRef context, LLVMBuilderRef builder, LLVMValueRef entry,
+		const native_support &support, std::span<LLVMValueRef, 7> arguments)
+	{
+		if (!support.run_tasks)
+			return LLVMBuildCall2(builder, native_abi(context), entry, arguments.data(), 7, "");
+		LLVMValueRef task_arguments[9] = {entry, support.copy_task_slot};
+		std::ranges::copy(arguments, task_arguments + 2);
+		return LLVMBuildCall2(builder, LLVMGlobalGetValueType(support.run_tasks), support.run_tasks, task_arguments, 9, "");
+	}
+
 	native_support declare_native_support(LLVMContextRef context, LLVMModuleRef module, const x::module &source,
 		native_types &types, const std::vector<std::optional<bytecode_function>> &functions, native_methods methods, bool jit)
 	{
@@ -2458,12 +2581,16 @@ namespace
 		bool constructs_closures = false;
 		bool constructs_objects = false;
 		bool writes_objects = false;
+		bool uses_tasks = false;
 		for (const auto &function : functions)
 			if (function)
 			{
 				uses_tuples |= is_native_tuple(function->result) || std::ranges::any_of(function->parameters, is_native_tuple);
 				for (const auto &instruction : function->instructions)
-					if (instruction.opcode == op::throw_)
+					if (instruction.opcode == op::spawn_task_ || instruction.opcode == op::await_typed_task_ ||
+						instruction.opcode == op::sleep_task_ || instruction.opcode == op::yield_task_)
+						uses_tasks = true;
+					else if (instruction.opcode == op::throw_)
 						strings.throws = true;
 					else if (instruction.opcode == op::ldelem_ || instruction.opcode == op::ldtuple_)
 						uses_tuples = true;
@@ -2583,7 +2710,9 @@ namespace
 		LLVMBuildRet(builder, LLVMConstInt(boolean, 1, false));
 		LLVMPositionBuilderAtEnd(builder, different);
 		LLVMBuildRet(builder, LLVMConstInt(boolean, 0, false));
-		if (uses_concat || uses_arrays || writes_arrays || constructs_tuples || constructs_closures || constructs_objects || writes_objects)
+		strings.throws |= uses_tasks;
+		if (uses_concat || uses_arrays || writes_arrays || constructs_tuples || constructs_closures || constructs_objects ||
+			writes_objects || uses_tasks)
 			declare_reference_storage(context, module, descriptor, strings, jit);
 		if (uses_arrays || constructs_tuples || constructs_closures || constructs_objects)
 			declare_aggregate_storage(context, module, descriptor, strings);
@@ -2596,6 +2725,8 @@ namespace
 			strings.class_matches = declare_class_matching(context, module, source);
 		if (uses_output)
 			strings.print = declare_output(context, module, descriptor, jit);
+		if (uses_tasks)
+			declare_task_support(context, module, strings);
 		return strings;
 	}
 
@@ -2660,7 +2791,7 @@ namespace
 		}
 		LLVMValueRef arguments[] = {LLVMConstNull(pointer), result, LLVMConstInt(i32, 0, false),
 			LLVMConstInt(i32, native_slot_limit, false), LLVMConstNull(pointer), used, LLVMConstNull(pointer)};
-		const auto status = LLVMBuildCall2(builder.get(), native_abi(context), entry.function, arguments, 7, "");
+		const auto status = run_native_entry(context, builder.get(), entry.function, strings, arguments);
 		if (strings.release_arena)
 			LLVMBuildCall2(builder.get(), LLVMGlobalGetValueType(strings.release_arena), strings.release_arena, &used, 1, "");
 		const auto succeeded = LLVMBuildICmp(builder.get(), LLVMIntEQ, status, LLVMConstInt(i32, 0, false), "");
@@ -2693,13 +2824,6 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 		LLVMModuleCreateWithNameInContext("xlang_aot", context.get()), LLVMDisposeModule);
 	const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> triple(LLVMGetDefaultTargetTriple(), LLVMDisposeMessage);
 	LLVMSetTarget(module.get(), triple.get());
-	if (std::string_view(triple.get()).find("windows-msvc") != std::string_view::npos)
-	{
-		constexpr std::string_view option = "/DEFAULTLIB:libcmt";
-		auto library = LLVMMDStringInContext2(context.get(), option.data(), option.size());
-		const auto directives = LLVMMDNodeInContext2(context.get(), &library, 1);
-		LLVMAddNamedMetadataOperand(module.get(), "llvm.linker.options", LLVMMetadataAsValue(context.get(), directives));
-	}
 
 	LLVMTargetRef target;
 	char *error = nullptr;
@@ -2734,6 +2858,13 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 
 	const auto calls = declare_call_graph(context.get(), module.get(), functions);
 	const auto strings = declare_native_support(context.get(), module.get(), source, types, functions, std::move(methods), false);
+	if (!strings.run_tasks && std::string_view(triple.get()).find("windows-msvc") != std::string_view::npos)
+	{
+		constexpr std::string_view option = "/DEFAULTLIB:libcmt";
+		auto library = LLVMMDStringInContext2(context.get(), option.data(), option.size());
+		const auto directives = LLVMMDNodeInContext2(context.get(), &library, 1);
+		LLVMAddNamedMetadataOperand(module.get(), "llvm.linker.options", LLVMMetadataAsValue(context.get(), directives));
+	}
 	if (const auto unsupported = emit_call_graph(context.get(), functions, calls, strings, globals))
 		throw std::runtime_error("unsupported native bytecode in function '" + std::string(names[*unsupported]) + "'");
 	define_main(context.get(), module.get(), calls[*entry], strings);
@@ -2774,6 +2905,7 @@ struct x::jit_compiler::state
 	LLVMContextRef context = LLVMContextCreate();
 	LLVMExecutionEngineRef engine = nullptr;
 	bool memory_symbols_mapped = false;
+	bool task_symbols_mapped = false;
 	bool output_symbols_mapped = false;
 
 	~state()
@@ -2849,6 +2981,21 @@ x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 	const auto strings = declare_native_support(_state->context, module.get(), source, types, functions, std::move(methods), true);
 	if (emit_call_graph(_state->context, functions, calls, strings, globals))
 		return {};
+	if (strings.run_tasks)
+	{
+		compiled.schedules_tasks = true;
+		const auto entry = calls[id].function;
+		const auto task_entry = "xlang_task_entry_" + std::to_string(id);
+		LLVMSetValueName2(entry, task_entry.data(), task_entry.size());
+		LLVMSetLinkage(entry, LLVMInternalLinkage);
+		const auto wrapper = LLVMAddFunction(module.get(), name.c_str(), native_abi(_state->context));
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> builder(
+			LLVMCreateBuilderInContext(_state->context), LLVMDisposeBuilder);
+		LLVMPositionBuilderAtEnd(builder.get(), LLVMAppendBasicBlockInContext(_state->context, wrapper, "entry"));
+		LLVMValueRef arguments[7];
+		LLVMGetParams(wrapper, arguments);
+		LLVMBuildRet(builder.get(), run_native_entry(_state->context, builder.get(), entry, strings, arguments));
+	}
 
 	char *error = nullptr;
 	const auto invalid = LLVMVerifyModule(module.get(), LLVMReturnStatusAction, &error);
@@ -2875,6 +3022,15 @@ x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 	{
 		LLVMAddGlobalMapping(_state->engine, strings.print, reinterpret_cast<void *>(&append_native_output));
 		_state->output_symbols_mapped = true;
+	}
+	if (strings.run_tasks && !_state->task_symbols_mapped)
+	{
+		LLVMAddGlobalMapping(_state->engine, strings.run_tasks, reinterpret_cast<void *>(&xlang_native_run_tasks));
+		LLVMAddGlobalMapping(_state->engine, strings.spawn_task, reinterpret_cast<void *>(&xlang_native_spawn_task));
+		LLVMAddGlobalMapping(_state->engine, strings.sleep_task, reinterpret_cast<void *>(&xlang_native_sleep_task));
+		LLVMAddGlobalMapping(_state->engine, strings.await_task, reinterpret_cast<void *>(&xlang_native_await_task));
+		LLVMAddGlobalMapping(_state->engine, strings.yield_task, reinterpret_cast<void *>(&xlang_native_yield_task));
+		_state->task_symbols_mapped = true;
 	}
 	const auto address = LLVMGetFunctionAddress(_state->engine, name.c_str());
 	if (address == 0)

@@ -43,7 +43,7 @@ endif()
 run(42 "done\n" "${XD}" trace app.xmod)
 foreach(pattern IN ITEMS
 	"task=0 depth=[0-9]+ fn=#[0-9]+ main [0-9]+  spawn_task [0-9]+, [0-9]+"
-	"task=0 depth=[0-9]+ fn=#[0-9]+ main [0-9]+  await_task"
+	"task=0 depth=[0-9]+ fn=#[0-9]+ main [0-9]+  await_typed_task"
 	"task=1 depth=1 fn=#[0-9]+ worker [0-9]+  yield_task"
 	"task=1 depth=[2-9][0-9]* fn=#[0-9]+ answer [0-9]+  ldc_i32 42")
 	if(NOT error MATCHES "${pattern}")

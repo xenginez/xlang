@@ -382,6 +382,59 @@ file(WRITE "${work}/exception-boundary.x" "${exceptions}")
 expect_command(0 "" "^$" "${XC}" exception-boundary.x)
 expect_command(42 "throw\nfinally\n" "^$" "${X}" run --jit exception-boundary.xmod)
 
+file(WRITE "${work}/coroutines.x" [=[
+import "std.async" as tasks;
+var sequence = "";
+func async first() -> int32 {
+	defer { sequence += "defer"; }
+	sequence += "first ";
+	yield;
+	throw "task failed";
+}
+func async second() -> int32 {
+	sequence += "second ";
+	await tasks.sleep(1);
+	sequence += " timer";
+	return 42;
+}
+func async main() -> int32 {
+	var a = first();
+	var b = second();
+	try {
+		await a;
+		return 1;
+	} catch (error: string) {
+		if (error != "task failed") { return 2; }
+	}
+	var result = await b;
+	if (sequence != "first second defer timer" || await b != result) { return 3; }
+	return result;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" coroutines.x)
+expect_command(42 "" "^$" "${X}" run coroutines.xmod)
+expect_command(42 "" "^$" "${X}" run --jit-only coroutines.xmod)
+
+file(WRITE "${work}/unobserved-task.x" [=[
+func async fail() { throw "background"; }
+func main() { fail(); }
+]=])
+expect_command(0 "" "^$" "${XC}" unobserved-task.x)
+expect_command(1 "" "uncaught task exception: background" "${X}" run --jit-only unobserved-task.xmod)
+
+file(WRITE "${work}/task-deadlock.x" [=[
+var operations = new task<void>[](2);
+func async first() { await operations[1]; }
+func async second() { await operations[0]; }
+func main() {
+	operations[0] = first();
+	operations[1] = second();
+	await operations[0];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" task-deadlock.x)
+expect_command(1 "" "task deadlock" "${X}" run --jit-only task-deadlock.xmod)
+
 file(WRITE "${work}/strings.x" [=[
 import "std.io" as io;
 var selection = "";

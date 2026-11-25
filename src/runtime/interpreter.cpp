@@ -614,6 +614,9 @@ namespace
 					invalid("invalid task function");
 				task_result(mod, extra);
 				break;
+			case opcode::await_typed_task_:
+				task_layout(mod, arg);
+				break;
 			case opcode::new_generator_:
 				if (arg >= mod._function.entries.size())
 					invalid("invalid generator function");
@@ -1288,6 +1291,7 @@ namespace
 					submit_file_task(arg, op == opcode::write_text_task_);
 					break;
 				case opcode::await_task_: await_task(); break;
+				case opcode::await_typed_task_: await_task(arg); break;
 				case opcode::yield_task_:
 					if (_active->generator)
 						invalid("a generator cannot suspend as a task");
@@ -2625,13 +2629,15 @@ namespace
 				push(*task.result);
 		}
 
-		void await_task()
+		void await_task(std::uint32_t expected = no_module_index)
 		{
 			if (_active->generator)
 				invalid("a generator cannot await a task");
 			if (check_task_cancellation())
 				return;
 			auto *task = pop_as<task_ref>();
+			if (expected != no_module_index && task->type_index != expected)
+				invalid("await task does not match its declared type");
 			if (task == _active)
 				invalid("task cannot await itself");
 			task->observed = true;
@@ -2981,6 +2987,8 @@ namespace
 
 		value decode_jit_value(jit_value input, jit_decoded_references &copied)
 		{
+			if (input.type >= jit_task_type_base)
+				throw unsupported_jit_input{};
 			if (input.type >= jit_enum_type_base)
 				return enum_value{static_cast<std::uint32_t>(input.type - jit_enum_type_base),
 					std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(input.bits))};
@@ -3080,6 +3088,8 @@ namespace
 				compiled = _jit->compile(current_module(), index);
 			if (!compiled->invoke)
 				return false;
+			if (compiled->schedules_tasks && (_active != _root || !_active->frames.empty() || _pending_tasks.size() != 1))
+				return false;
 
 			std::vector<jit_value> arguments;
 			arguments.reserve(target.parameters.size());
@@ -3116,14 +3126,15 @@ namespace
 			if (!native_required && (status == jit_status::stack_limit || status == jit_status::string_limit ||
 				status == jit_status::output_limit || status == jit_status::array_limit || status == jit_status::tuple_limit ||
 				status == jit_status::comparison_limit || status == jit_status::closure_limit || status == jit_status::indirect_target ||
-				status == jit_status::object_limit || status == jit_status::method_target))
+				status == jit_status::object_limit || status == jit_status::method_target || status == jit_status::task_limit))
 				return false;
-			const bool thrown = status == jit_status::language_exception;
+			const bool unobserved = status == jit_status::unobserved_task_exception;
+			const bool thrown = status == jit_status::language_exception || unobserved;
 			if (status != jit_status::success && !thrown)
 				write_output();
 			switch (status)
 			{
-			case jit_status::success: case jit_status::language_exception: break;
+			case jit_status::success: case jit_status::language_exception: case jit_status::unobserved_task_exception: break;
 			case jit_status::uninitialized_local: invalid("read of uninitialized local slot");
 			case jit_status::uninitialized_global: invalid("read of uninitialized global variable");
 			case jit_status::const_global: invalid("cannot update a const global variable");
@@ -3159,6 +3170,11 @@ namespace
 			case jit_status::method_target: invalid("instance method target is outside the native call graph");
 			case jit_status::cleanup_continuation: invalid("invalid cleanup return");
 			case jit_status::enum_member: invalid("integer does not correspond to a member of the enum");
+			case jit_status::task_limit: invalid("native task allocation limit exceeded");
+			case jit_status::task_deadlock: invalid("task deadlock: no task can make progress");
+			case jit_status::task_type: invalid("await task does not match its declared type");
+			case jit_status::self_await: invalid("task cannot await itself");
+			case jit_status::negative_sleep: invalid("sleep duration cannot be negative");
 			default:
 			{
 				const auto code = static_cast<std::uint32_t>(status);
@@ -3177,8 +3193,9 @@ namespace
 			std::optional<value> result;
 			try
 			{
-				for (const auto item : outputs.globals)
-					decoded.push_back(decode_jit_value(item, copied));
+				if (!compiled->schedules_tasks)
+					for (const auto item : outputs.globals)
+						decoded.push_back(decode_jit_value(item, copied));
 				if (thrown || target.result.base != basetype_t::void_)
 					result = decode_jit_value(outputs.result, copied);
 				const auto stage = [&](const auto &snapshots, auto &writes) {
@@ -3191,9 +3208,18 @@ namespace
 								fields.push_back(decode_jit_value(item, copied));
 						}
 				};
-				stage(inputs.arrays, mutations);
-				stage(inputs.objects, field_mutations);
+				if (!compiled->schedules_tasks)
+				{
+					stage(inputs.arrays, mutations);
+					stage(inputs.objects, field_mutations);
+				}
 				finish_jit_outputs(copied);
+			}
+			catch (const unsupported_jit_input &)
+			{
+				if (!native_required)
+					return false;
+				invalid("native task value cannot leave its scheduler");
 			}
 			catch (const allocation_limit_error &)
 			{
@@ -3213,7 +3239,9 @@ namespace
 			for (std::size_t i = 0; i < decoded.size(); ++i)
 				_globals[compiled->globals[i]] = decoded[i];
 			_active->stack.resize(base);
-			if (thrown)
+			if (unobserved)
+				report_uncaught("uncaught task exception", *result);
+			else if (thrown)
 				throw_exception(std::move(*result));
 			else if (_active->frames.empty())
 				complete_task(std::move(result), task_status::finished);

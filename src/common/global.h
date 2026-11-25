@@ -504,6 +504,7 @@ namespace x
 		close_generator_,
 		yield_generator_,
 		call_std_,
+		await_typed_task_,
 	};
 
 	enum class cast_mode

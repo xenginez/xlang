@@ -234,6 +234,32 @@ func main() -> int32 {
 	return number + 2;
 }
 ]=])
+file(WRITE "${work}/coroutines.x" [=[
+import "std.async" as tasks;
+var sequence = 0;
+func async first() -> int32 {
+	sequence = sequence * 10 + 1;
+	yield;
+	sequence = sequence * 10 + 3;
+	return 20;
+}
+func async second(data: int32[]) -> int32 {
+	sequence = sequence * 10 + 2;
+	data[0] += 2;
+	await tasks.sleep(1);
+	sequence = sequence * 10 + 4;
+	return data[0];
+}
+func async main() -> int32 {
+	var data = [20];
+	var one = first();
+	var two = second(data);
+	var firstValue = await one;
+	var secondValue = await two;
+	if (sequence != 1234 || data[0] != 22 || await one != firstValue) { return 1; }
+	return firstValue + secondValue;
+}
+]=])
 file(WRITE "${work}/tuples.x" [=[
 struct Point { x: int32; label: string; offset: float64; }
 var origin = Point(40, "起" + "点", -0.0);
@@ -294,6 +320,7 @@ run(0 "^$" "${XC}" --aot closures.x)
 run(0 "^$" "${XC}" --aot aggregates.x)
 run(0 "^$" "${XC}" --aot objects.x)
 run(0 "^$" "${XC}" --aot exceptions.x)
+run(0 "^$" "${XC}" --aot coroutines.x)
 run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
 run(0 "^$" "${XC}" --aot uninitialized.x)
@@ -304,13 +331,16 @@ endif()
 
 set(link_project [=[
 cmake_minimum_required(VERSION 3.14)
-project(xlang_native_fixture C)
-foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures objects exceptions tuples failure uninitialized)
+project(xlang_native_fixture C CXX)
+find_package(Threads REQUIRED)
+foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures objects exceptions coroutines tuples failure uninitialized)
 	set_source_files_properties("${name}.@object_ext@" PROPERTIES EXTERNAL_OBJECT TRUE)
 	add_executable(${name} "${name}.@object_ext@")
 	set_target_properties(${name} PROPERTIES LINKER_LANGUAGE C)
 	file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/${name}-$<CONFIG>.txt" CONTENT "$<TARGET_FILE:${name}>")
 endforeach()
+set_target_properties(coroutines PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(coroutines PRIVATE "@NATIVE_TASKS@" Threads::Threads)
 ]=])
 string(CONFIGURE "${link_project}" link_project @ONLY)
 file(WRITE "${work}/CMakeLists.txt" "${link_project}")
@@ -333,6 +363,7 @@ file(READ "${work}/linked/aggregates-${CONFIG}.txt" aggregates)
 file(READ "${work}/linked/closures-${CONFIG}.txt" closures)
 file(READ "${work}/linked/objects-${CONFIG}.txt" objects)
 file(READ "${work}/linked/exceptions-${CONFIG}.txt" exceptions)
+file(READ "${work}/linked/coroutines-${CONFIG}.txt" coroutines)
 file(READ "${work}/linked/tuples-${CONFIG}.txt" tuples)
 file(READ "${work}/linked/failure-${CONFIG}.txt" failure)
 file(READ "${work}/linked/uninitialized-${CONFIG}.txt" uninitialized)
@@ -348,6 +379,7 @@ run(42 "^$" "${aggregates}")
 run(42 "^$" "${closures}")
 run(42 "^$" "${objects}")
 run(42 "^$" "${exceptions}")
+run(42 "^$" "${coroutines}")
 run(42 "^$" "${tuples}")
 run(1 "^$" "${failure}")
 run(1 "^$" "${uninitialized}")

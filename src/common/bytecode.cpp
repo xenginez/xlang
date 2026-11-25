@@ -106,6 +106,7 @@ namespace
 		OPCODE(typeof, none)
 		OPCODE(stringify, none)
 		OPCODE(await_task, none)
+		OPCODE(await_typed_task, word)
 		OPCODE(yield_task, none)
 		OPCODE(next_generator, none)
 		OPCODE(generator_current, none)

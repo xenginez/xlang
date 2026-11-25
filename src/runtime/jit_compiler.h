@@ -53,6 +53,12 @@ namespace x
 		language_exception,
 		cleanup_continuation,
 		enum_member,
+		task_limit,
+		task_deadlock,
+		task_type,
+		self_await,
+		negative_sleep,
+		unobserved_task_exception,
 		integer_overflow_base = 0x100
 	};
 
@@ -77,6 +83,7 @@ namespace x
 	inline constexpr std::uint64_t jit_closure_type_base = 0x20000000;
 	inline constexpr std::uint64_t jit_object_type_base = 0x30000000;
 	inline constexpr std::uint64_t jit_enum_type_base = 0x40000000;
+	inline constexpr std::uint64_t jit_task_type_base = 0x50000000;
 
 	struct jit_aggregate_view
 	{
@@ -106,6 +113,7 @@ namespace x
 		std::uint64_t object_slots = 0;
 		jit_allocation *allocations = nullptr;
 		jit_allocation *pending_releases = nullptr;
+		void *scheduler = nullptr;
 
 		~jit_memory_usage()
 		{
@@ -124,6 +132,7 @@ namespace x
 	{
 		jit_function invoke = nullptr;
 		std::vector<std::uint32_t> globals;
+		bool schedules_tasks = false;
 	};
 	inline constexpr std::size_t jit_instruction_limit = 4096;
 	inline constexpr std::uint32_t native_frame_limit = 128;

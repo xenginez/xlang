@@ -788,7 +788,7 @@ namespace
 				}
 				case instruction::inst_await_task:
 					load(*args[0]);
-					write(opcode::await_task_);
+					write(opcode::await_typed_task_, _owner.type_index(*args[0]->type()));
 					break;
 				case instruction::inst_yield_task:
 					write(opcode::yield_task_);
