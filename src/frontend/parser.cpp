@@ -535,6 +535,10 @@ std::shared_ptr<x::type_node> x::parser::parse_primary_type()
 	{
 		return std::make_shared<x::base_type>(x::basetype_t::object_, prev().line(), prev().column());
 	}
+	else if (match(x::keyword_t::cptr_))
+	{
+		return std::make_shared<x::base_type>(x::basetype_t::cptr_, prev().line(), prev().column());
+	}
 	else if (match(x::token_t::identifier))
 	{
 		auto identifier_type = std::make_shared<x::identifier_type>(prev().line(), prev().column());

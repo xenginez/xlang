@@ -82,9 +82,14 @@ namespace
 		std::string_view text() const { return storage ? storage->text : literal; }
 		bool operator==(const string_value &other) const { return text() == other.text(); }
 	};
+	struct c_pointer
+	{
+		void *address;
+		bool operator==(const c_pointer &) const = default;
+	};
 	using value = std::variant<std::monostate, std::int32_t, bool, string_value, array_ref, enum_value,
 		object_ref, tuple_ref, closure_ref, wide_integer, floating_value, task_ref, generator_ref,
-		parallel_channel_ref, parallel_atomic_ref>;
+		parallel_channel_ref, parallel_atomic_ref, c_pointer>;
 
 	void trace_values(std::span<const value> values, const gc_visitor &visit);
 
@@ -446,6 +451,7 @@ namespace
 		if (name == "bool") return basetype_t::bool_;
 		if (name == "string") return basetype_t::string_;
 		if (name == "object") return basetype_t::object_;
+		if (name == "cptr") return basetype_t::cptr_;
 		invalid("unsupported scalar type in module");
 	}
 
@@ -786,6 +792,7 @@ namespace
 		if (const auto *number = std::get_if<floating_value>(&input)) return {number->type};
 		if (std::holds_alternative<bool>(input)) return {basetype_t::bool_};
 		if (std::holds_alternative<string_value>(input)) return {basetype_t::string_};
+		if (std::holds_alternative<c_pointer>(input)) return {basetype_t::cptr_};
 		if (const auto *array = std::get_if<array_ref>(&input))
 			return {.base = basetype_t::object_, .array_index = (*array)->type_index};
 		if (const auto *enumeration = std::get_if<enum_value>(&input))
@@ -846,6 +853,8 @@ namespace
 	{
 		if (type.is_dynamic() && !std::holds_alternative<std::monostate>(input))
 			return;
+		if (const auto *object = std::get_if<object_ref>(&input); object && !*object && type.base == basetype_t::cptr_)
+			return;
 		if (const auto *object = std::get_if<object_ref>(&input); object && type.object_index)
 		{
 			if (!*object || class_is_a(mod, (*object)->type_index, *type.object_index))
@@ -857,7 +866,7 @@ namespace
 
 	value default_value(value_type type)
 	{
-		if (type.object_index || type.is_dynamic())
+		if (type.object_index || type.is_dynamic() || type.base == basetype_t::cptr_)
 			return static_cast<object_ref>(nullptr);
 		if (type.array_index || type.enum_index || type.tuple_index || type.function_index || type.task_index || type.generator_index)
 			return std::monostate{};
@@ -1198,7 +1207,8 @@ namespace
 						invalid("cannot overwrite a const field");
 					const auto type = read_type(_module, declaration.type_index);
 					const auto *reference = std::get_if<object_ref>(&input);
-					const bool accepts_null = (type.object_index || type.is_dynamic()) && reference && !*reference;
+					const bool accepts_null = (type.object_index || type.is_dynamic() || type.base == basetype_t::cptr_) &&
+						reference && !*reference;
 					if (!accepts_null && !matches_type(input, type))
 						invalid("value does not match the dynamic field type");
 					write_managed(*object.node(), field_at(object, index), std::move(input));
@@ -1592,7 +1602,7 @@ namespace
 			else
 			{
 				const auto *object = std::get_if<object_ref>(&input);
-				const bool nullable = type.is_dynamic() || type.object_index.has_value();
+				const bool nullable = type.is_dynamic() || type.object_index.has_value() || type.base == basetype_t::cptr_;
 				if (!(nullable && object && !*object) && !matches_type(input, type))
 					invalid("object value does not match the requested cast type");
 				push(std::move(input));
@@ -1700,6 +1710,8 @@ namespace
 				append("bool");
 			else if (type.base == basetype_t::string_)
 				append("string");
+			else if (type.base == basetype_t::cptr_)
+				append("cptr");
 			else
 				invalid("cannot reflect this type");
 		}
@@ -2347,6 +2359,8 @@ namespace
 				}
 				else if constexpr (std::is_same_v<T, task_ref> || std::is_same_v<T, generator_ref>)
 					invalid("parallel values cannot contain tasks or generators");
+				else if constexpr (std::is_same_v<T, c_pointer>)
+					invalid("parallel values cannot contain native pointers");
 				else if constexpr (std::is_same_v<T, parallel_channel_ref>)
 				{
 					// Queueing a channel in itself or in another queued channel would form a native ownership cycle.
@@ -3310,6 +3324,8 @@ namespace
 
 		value decode_foreign_scalar(const foreign_value &returned, basetype_t type)
 		{
+			if (type == basetype_t::cptr_)
+				return returned.pointer ? value(c_pointer{returned.pointer}) : value(static_cast<object_ref>(nullptr));
 			if (type == basetype_t::bool_)
 				return returned.integer != 0;
 			if (const auto *integer = integer_format_of(type))
@@ -3321,6 +3337,11 @@ namespace
 
 		static foreign_value encode_foreign_value(const value &input, const foreign_type &type)
 		{
+			if (type.scalar == basetype_t::cptr_)
+			{
+				const auto *pointer = std::get_if<c_pointer>(&input);
+				return {.pointer = pointer ? pointer->address : nullptr};
+			}
 			if (!type.struct_index)
 				return encode_foreign_scalar(input);
 			const auto &elements = std::get<tuple_ref>(input)->elements;

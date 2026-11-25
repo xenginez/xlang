@@ -29,6 +29,11 @@ struct nested_measurement
 	pair second;
 };
 extern "C" nested_measurement update_nested(nested_measurement);
+extern "C" void *new_opaque(std::int32_t);
+extern "C" std::int32_t read_opaque(const void *);
+extern "C" void free_opaque(void *);
+struct pointer_box { void *value; std::uint8_t tag; };
+extern "C" pointer_box echo_pointer_box(pointer_box);
 
 std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 {
@@ -41,6 +46,10 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 		{"math", "edit_bytes", reinterpret_cast<native_function>(edit_bytes)},
 		{"math", "update_measurement", reinterpret_cast<native_function>(update_measurement)},
 		{"math", "update_nested", reinterpret_cast<native_function>(update_nested)},
+		{"math", "new_opaque", reinterpret_cast<native_function>(new_opaque)},
+		{"math", "read_opaque", reinterpret_cast<native_function>(read_opaque)},
+		{"math", "free_opaque", reinterpret_cast<native_function>(free_opaque)},
+		{"math", "echo_pointer_box", reinterpret_cast<native_function>(echo_pointer_box)},
 	};
 	return symbols;
 }

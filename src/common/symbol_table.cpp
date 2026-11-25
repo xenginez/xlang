@@ -555,6 +555,7 @@ void x::symbol_table::builtin_types()
 	BUILTIN_TYPE(float64, 8)
 	BUILTIN_TYPE(string, sizeof(void *))
 	BUILTIN_TYPE(object, sizeof(void *))
+	BUILTIN_TYPE(cptr, sizeof(void *))
 
 #undef BUILTIN_TYPE
 }

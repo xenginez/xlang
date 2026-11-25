@@ -78,7 +78,7 @@ namespace x
 	constexpr bool foreign_scalar(basetype_t type)
 	{
 		return integer_format_of(type) || type == basetype_t::bool_ || type == basetype_t::string_ ||
-			type == basetype_t::float32_ || type == basetype_t::float64_;
+			type == basetype_t::float32_ || type == basetype_t::float64_ || type == basetype_t::cptr_;
 	}
 
 	constexpr bool foreign_struct_field(basetype_t type)

@@ -167,9 +167,11 @@ func add(a: int32, b: int32) -> int32;
 
 C 调用支持整数、`bool`、`float32`、`float64` 和以 NUL 结尾的 C 字符串，也可返回 `void`。字符串在调用边界复制。调用在当前任务同步执行。
 
+`cptr` 表示 C 的不透明指针，可用于参数、返回值和结构体字段。可比较两个指针或与 `null` 比较。指针指向的资源由 C API 管理，需按该 API 的所有权约定调用释放函数。
+
 `byte[]` 参数映射为 `uint8_t *`，长度由签名单独声明和传入。运行时在调用前复制缓冲，返回时将修改写回原数组。同一次调用传入同一个数组时共享缓冲，空数组传递空指针。C 函数只可在调用期间访问对应范围。
 
-字段包含 C 兼容整数、`bool`、`float32`、`float64` 或其他 C 兼容结构体的非空 `struct` 可按值传入 C，也可作为返回值。xlang 字段的顺序和类型须与 C 声明一致，布局和填充由 libffi 按主机 C ABI 计算。
+字段包含 C 兼容整数、`bool`、`float32`、`float64`、`cptr` 或其他 C 兼容结构体的非空 `struct` 可按值传入 C，也可作为返回值。xlang 字段的顺序和类型须与 C 声明一致，布局和填充由 libffi 按主机 C ABI 计算。
 
 对于链接进 `x` 的 C 静态库，使用 `import "math", type=static as native;`，并复用 `[extern = "native.add"]` 声明。库名 `math` 对应注册表中的逻辑名称。构建时启用 `XLANG_ENABLE_FFI`，用 `XLANG_STATIC_FFI_LIBRARIES` 指定静态库目标或文件路径，用 `XLANG_STATIC_FFI_REGISTRY_SOURCE` 指定注册表源码的绝对路径。注册表应引用静态库的真实 C 声明，并保证 xlang 声明与 C 签名一致。
 

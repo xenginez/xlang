@@ -32,6 +32,8 @@ endfunction()
 configure_file("${CMAKE_CURRENT_LIST_DIR}/foreign_calls.x.in" "${work}/calls.x" @ONLY)
 expect_command(0 "" "^$" "${XC}" calls.x -o modules/calls.xmod)
 expect_command(42 "xlang\n" "^$" "${X}" run modules/calls.xmod)
+file(WRITE "${work}/invalid_pointer_cast.x" "func main() { var handle = cast<cptr>(42); }")
+expect_command(1 "" "casts require numeric types" "${XC}" --check invalid_pointer_cast.x)
 
 file(WRITE "${work}/missing_symbol.x" "import \"${library}\", type=${library_type} as ffi; [extern=\"ffi.no_such_symbol\"] func absent(); func main() { absent(); }")
 expect_command(0 "" "^$" "${XC}" missing_symbol.x -o modules/missing_symbol.xmod)

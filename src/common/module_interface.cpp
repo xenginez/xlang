@@ -36,6 +36,7 @@ namespace
 		if (name == "bool") return basetype_t::bool_;
 		if (name == "string") return basetype_t::string_;
 		if (name == "object") return basetype_t::object_;
+		if (name == "cptr") return basetype_t::cptr_;
 		return {};
 	}
 }

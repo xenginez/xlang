@@ -35,6 +35,7 @@ namespace x
 		double number = 0.0;
 		std::string text;
 		std::span<std::byte> bytes;
+		void *pointer = nullptr;
 		std::vector<foreign_value> fields;
 	};
 

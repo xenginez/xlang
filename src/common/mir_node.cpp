@@ -56,6 +56,9 @@ x::mir_type::mir_type(x::basetype_t base_type)
 	case x::basetype_t::object_:
 		name = "object";
 		break;
+	case x::basetype_t::cptr_:
+		name = "cptr";
+		break;
 	}
 }
 
@@ -102,6 +105,8 @@ size_t x::mir_type::size() const
 			return 8; // pointer size
 		case x::basetype_t::object_:
 			return 8; // pointer size
+		case x::basetype_t::cptr_:
+			return sizeof(void *);
 		}
 	}
 	else if (kind == x::type_kind_t::array_)
@@ -560,6 +565,7 @@ void x::mir_module::init_builtin_types()
 	types["float64"] = type_float64;
 	types["string"] = type_string;
 	types["object"] = type_object;
+	types["cptr"] = std::make_shared<mir_type>(x::basetype_t::cptr_);
 }
 
 void x::mir_module::add_function(std::shared_ptr<x::mir_function> func)

@@ -214,6 +214,7 @@ namespace x
 		thread_local_,
 		match_,
 		struct_,
+		cptr_,
 	};
 
 	enum class operator_t
@@ -534,6 +535,7 @@ namespace x
 		float64_,
 		string_,
 		object_,
+		cptr_,
 	};
 
 	enum class qualified_t

@@ -84,13 +84,13 @@ namespace
 		case basetype_t::int64_: return &ffi_type_sint64;
 		case basetype_t::float32_: return &ffi_type_float;
 		case basetype_t::float64_: return &ffi_type_double;
-		case basetype_t::string_: return &ffi_type_pointer;
+		case basetype_t::string_: case basetype_t::cptr_: return &ffi_type_pointer;
 		default: throw std::runtime_error("unsupported native ABI type");
 		}
 	}
 
 	using abi_slot = std::variant<std::int8_t, std::uint8_t, std::int16_t, std::uint16_t,
-		std::int32_t, std::uint32_t, std::int64_t, std::uint64_t, float, double, const char *, std::byte *, std::vector<std::byte>>;
+		std::int32_t, std::uint32_t, std::int64_t, std::uint64_t, float, double, const char *, void *, std::byte *, std::vector<std::byte>>;
 
 	abi_slot abi_argument(basetype_t type, const foreign_value &input)
 	{
@@ -108,6 +108,7 @@ namespace
 		case basetype_t::float32_: return static_cast<float>(input.number);
 		case basetype_t::float64_: return input.number;
 		case basetype_t::string_: return input.text.c_str();
+		case basetype_t::cptr_: return input.pointer;
 		default: throw std::runtime_error("unsupported native argument type");
 		}
 	}
@@ -119,6 +120,7 @@ namespace
 		float single = 0;
 		double real = 0;
 		const char *text = nullptr;
+		void *pointer = nullptr;
 
 		void *address(basetype_t type, std::size_t size)
 		{
@@ -128,6 +130,7 @@ namespace
 			case basetype_t::float32_: return &single;
 			case basetype_t::float64_: return &real;
 			case basetype_t::string_: return &text;
+			case basetype_t::cptr_: return &pointer;
 			// libffi widens narrow integral results to a machine word.
 			default: return size <= sizeof(word) ? static_cast<void *>(&word) : &wide;
 			}
@@ -137,6 +140,8 @@ namespace
 		{
 			if (type == basetype_t::void_)
 				return {};
+			if (type == basetype_t::cptr_)
+				return {.pointer = pointer};
 			if (type == basetype_t::float32_ || type == basetype_t::float64_)
 				return {.number = type == basetype_t::float32_ ? static_cast<double>(single) : real};
 			if (type == basetype_t::string_)
@@ -214,7 +219,8 @@ namespace
 				}
 				const auto argument = abi_argument(layout._type.scalar, value.fields[i]);
 				std::visit([&](const auto &field) {
-					if constexpr (std::is_arithmetic_v<std::decay_t<decltype(field)>>)
+					if constexpr (std::is_arithmetic_v<std::decay_t<decltype(field)>> ||
+						std::is_same_v<std::decay_t<decltype(field)>, void *>)
 						std::memcpy(target.data(), &field, sizeof(field));
 				}, argument);
 			}
@@ -236,7 +242,12 @@ namespace
 				auto slot = abi_argument(layout._type.scalar, {});
 				result.fields.push_back(std::visit([&](auto &field) -> foreign_value {
 					using field_type = std::decay_t<decltype(field)>;
-					if constexpr (std::is_arithmetic_v<field_type>)
+					if constexpr (std::is_same_v<field_type, void *>)
+					{
+						std::memcpy(&field, source.data(), sizeof(field));
+						return {.pointer = field};
+					}
+					else if constexpr (std::is_arithmetic_v<field_type>)
 					{
 						std::memcpy(&field, source.data(), sizeof(field));
 						if constexpr (std::is_floating_point_v<field_type>)

@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdlib.h>
 
 #if defined(XLANG_STATIC_TEST_FIXTURE)
 #define EXPORT
@@ -85,4 +86,30 @@ EXPORT struct nested_measurement update_nested(struct nested_measurement item)
 	item.second = previous;
 	item.tag = 99;
 	return item;
+}
+
+EXPORT void *new_opaque(int32_t value)
+{
+	int32_t *storage = malloc(sizeof(*storage));
+	if (storage != NULL)
+		*storage = value;
+	return storage;
+}
+
+EXPORT int32_t read_opaque(const void *value)
+{
+	return value == NULL ? -1 : *(const int32_t *)value;
+}
+
+EXPORT void free_opaque(void *value)
+{
+	free(value);
+}
+
+struct pointer_box { void *value; uint8_t tag; };
+
+EXPORT struct pointer_box echo_pointer_box(struct pointer_box input)
+{
+	input.tag++;
+	return input;
 }

@@ -338,6 +338,7 @@ namespace
 				case basetype_t::bool_: return _module->type_bool;
 				case basetype_t::string_: return _module->type_string;
 				case basetype_t::object_: return _module->type_object;
+				case basetype_t::cptr_: return _module->find_type("cptr");
 				case basetype_t::void_:
 					if (allow_void)
 						return _module->type_void;
@@ -3636,8 +3637,8 @@ namespace
 			}
 			case astnode_t::null_expression:
 			{
-				if (!object_reference(expected) && !dynamic_object(expected))
-					fail(source, "'null' requires an expected object, class or interface type");
+				if (!object_reference(expected) && !dynamic_object(expected) && expected != _module->find_type("cptr"))
+					fail(source, "'null' requires an expected object, class or interface type, or cptr");
 				auto node = at<hir_null_expr>(source);
 				node->result_type = expected;
 				return node;

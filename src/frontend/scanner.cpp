@@ -511,6 +511,7 @@ x::token x::scanner::scan_identifier_or_keyword()
 		KEYWORD(float64),
 		KEYWORD(string),
 		KEYWORD(object),
+		KEYWORD(cptr),
 		KEYWORD(var),
 		KEYWORD(func),
 		KEYWORD(enum),

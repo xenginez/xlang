@@ -123,6 +123,9 @@ void x::type_resolution::visit(x::base_type &node)
 	case x::basetype_t::object_:
 		type_info = _table->lookup_type("object");
 		break;
+	case x::basetype_t::cptr_:
+		type_info = _table->lookup_type("cptr");
+		break;
 	}
 	if (!type_info)
 	{
