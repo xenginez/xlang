@@ -5,6 +5,7 @@
 #include <format>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -15,6 +16,7 @@
 #include "common/library_version.h"
 #include "common/module_file.h"
 #include "build_fingerprint.h"
+#include "c_header.h"
 #include "compiler.h"
 #include "logger.h"
 #include "parser.h"
@@ -417,6 +419,55 @@ namespace
 			return index;
 		}
 
+		void import_native(std::size_t index, const import_node &import, const std::filesystem::path &source,
+			foreign_library_import library)
+		{
+			if (!import.header)
+			{
+				_sources[index].foreign_libraries.emplace(import.alias, std::move(library));
+				return;
+			}
+
+			if (source.empty()) throw std::runtime_error("C header imports require a local source file");
+			if (import.header->empty() || import.header->find('\0') != std::string::npos)
+				throw std::runtime_error("invalid C header path");
+			const auto relative_header = utf8_path(*import.header);
+			if (relative_header.has_root_path() || relative_header.extension() != ".h")
+				throw std::runtime_error("expected a relative path to a .h header");
+			const auto header = std::filesystem::canonical(source.parent_path() / relative_header);
+			if (_environment) require_path_within(header, _environment->source_boundary);
+			const auto identity = std::tuple{header, import.source, import.import_type};
+			if (const auto found = _headers.find(identity); found != _headers.end())
+			{
+				_sources[index].dependencies.emplace(import.alias, found->second);
+				return;
+			}
+			if (std::filesystem::file_size(header) > module::max_file_size)
+				throw std::runtime_error("C header exceeds 16 MiB");
+			const auto declarations = bind_c_header(header);
+			if (_environment)
+				for (const auto &include : declarations.user_includes)
+					require_path_within(include, _environment->source_boundary);
+			const auto bytes = std::as_bytes(std::span<const char>(declarations.source.data(), declarations.source.size()));
+			if (bytes.size() > module::max_file_size - _source_bytes)
+				throw std::runtime_error("source files exceed 16 MiB in total");
+			_source_bytes += bytes.size();
+			if (_fingerprint)
+			{
+				_fingerprint->add("C header bindings");
+				_fingerprint->add_path(header);
+				_fingerprint->add(import.source);
+				_fingerprint->add(bytes);
+			}
+			const auto name = header.generic_u8string();
+			const auto program = parse(bytes, std::string(name.begin(), name.end()) + " (" + import.source + ")");
+			const auto dependency = _sources.size();
+			_sources.push_back({program, {}, {}, {}, false});
+			_sources.back().foreign_libraries.emplace("__c_header_library", std::move(library));
+			_headers.emplace(identity, dependency);
+			_sources[index].dependencies.emplace(import.alias, dependency);
+		}
+
 		void resolve_imports(std::size_t index, const std::filesystem::path &path, std::string_view url, std::size_t depth,
 			const embedded_import_paths &embedded_paths = {})
 		{
@@ -437,6 +488,8 @@ namespace
 						throw std::runtime_error("version constraints require a binary module or package import");
 					if (import->hash && import->import_type != import_t::module_ && import->import_type != import_t::package_)
 						throw std::runtime_error("hash constraints require a remote binary module or URL package");
+					if (import->header && import->import_type != import_t::dynamic_ && import->import_type != import_t::static_)
+						throw std::runtime_error("C headers require a dynamic or static library import");
 					if (import->import_type == import_t::module_)
 					{
 						const auto remote_binary = remote || import->source.find("://") != std::string::npos;
@@ -473,14 +526,14 @@ namespace
 							throw std::runtime_error("expected a relative .dll, .so or .dylib path");
 						if (_environment)
 							require_path_within(_module_directory / path, _environment->source_boundary);
-						_sources[index].foreign_libraries.emplace(import->alias, foreign_library_import{import->source, false});
+						import_native(index, *import, path, foreign_library_import{import->source, false});
 						continue;
 					}
 					if (import->import_type == import_t::static_)
 					{
 						if (!valid_static_library_name(import->source))
 							throw std::runtime_error("expected a static library name with letters, digits, underscores or hyphens");
-						_sources[index].foreign_libraries.emplace(import->alias, foreign_library_import{import->source, true});
+						import_native(index, *import, path, foreign_library_import{import->source, true});
 						continue;
 					}
 					if (import->import_type != import_t::source_)
@@ -520,6 +573,7 @@ namespace
 		}
 
 		std::map<std::string, std::size_t> _locations;
+		std::map<std::tuple<std::filesystem::path, std::string, import_t>, std::size_t> _headers;
 		std::set<std::size_t> _visiting;
 		embedded_libraries &_embedded;
 		std::size_t _embedded_size = 0;

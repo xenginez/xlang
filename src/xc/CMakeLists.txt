@@ -11,6 +11,7 @@ add_custom_command(
 add_library(xlang_compiler STATIC
 	"${compiler_id_header}"
 	../frontend/compiler.cpp
+	../frontend/c_header.cpp
 	../common/ast_node.cpp
 	../common/hir_node.cpp
 	../common/logger.cpp
@@ -36,6 +37,17 @@ target_include_directories(xlang_compiler PRIVATE ../common ../frontend "${CMAKE
 set_source_files_properties(../frontend/source_module.cpp PROPERTIES COMPILE_DEFINITIONS
 	"XLANG_STDLIB_SOURCE=\"${PROJECT_SOURCE_DIR}/lib\";XLANG_STDLIB_INSTALLED=\"${INSTALL_LIB_DIR}/xlang\"")
 target_link_libraries(xlang_compiler PUBLIC xlang_module)
+option(XLANG_ENABLE_C_HEADERS "Import C header declarations with libclang" OFF)
+if(XLANG_ENABLE_C_HEADERS)
+	find_path(XLANG_LIBCLANG_INCLUDE_DIR clang-c/Index.h HINTS ${PROJECT_SOURCE_DIR}/3rd/llvm-project/clang/include)
+	find_library(XLANG_LIBCLANG_LIBRARY NAMES clang libclang)
+	if(NOT XLANG_LIBCLANG_INCLUDE_DIR OR NOT XLANG_LIBCLANG_LIBRARY)
+		message(FATAL_ERROR "XLANG_ENABLE_C_HEADERS requires libclang headers and a library. Set CMAKE_PREFIX_PATH to the libclang installation.")
+	endif()
+	target_compile_definitions(xlang_compiler PRIVATE XLANG_ENABLE_C_HEADERS)
+	target_include_directories(xlang_compiler SYSTEM PRIVATE ${XLANG_LIBCLANG_INCLUDE_DIR})
+	target_link_libraries(xlang_compiler PRIVATE ${XLANG_LIBCLANG_LIBRARY})
+endif()
 if(XLANG_ENABLE_HTTP)
 	find_package(CURL 7.85 REQUIRED COMPONENTS HTTPS)
 	target_compile_definitions(xlang_compiler PRIVATE XLANG_ENABLE_HTTP)

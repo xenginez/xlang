@@ -35,6 +35,34 @@ expect_command(42 "xlang\n" "^$" "${X}" run modules/calls.xmod)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/foreign_callbacks.x.in" "${work}/callbacks.x" @ONLY)
 expect_command(0 "" "^$" "${XC}" callbacks.x -o modules/callbacks.xmod)
 expect_command(42 "" "^$" "${X}" run modules/callbacks.xmod)
+if(C_HEADERS)
+	configure_file("${CMAKE_CURRENT_LIST_DIR}/foreign_fixture.h" "${work}/abi.h" COPYONLY)
+	set(header_import [=[
+import "@library@", type=@library_type@, header="abi.h" as c;
+
+func main() -> int32 {
+	if (c.narrow() != -7 || c.echo_text("sample") != "sample") { return 1; }
+	var sample = c.measurement(17, 2.0, -5, 1);
+	var value = c.nested_measurement(40, sample, c.pair(8, 1.0), c.pair(9, 2.0));
+	var updated = c.update_nested(value);
+	if (updated.sample.number != 42.0 || updated.pair.left != 9 || updated.sample.valid != 1) { return 2; }
+	var handle = c.new_opaque(19);
+	defer { c.free_opaque(handle); }
+	var returned = c.invoke_small(func(start: int16, pointer: cptr, label: string) -> int8 {
+		return label == "native" ? cast<int8>(c.read_opaque(pointer) + cast<int32>(start)) : 0;
+	});
+	if (returned != 14 || c.read_opaque(handle) != 19) { return 3; }
+	return 42;
+}
+]=])
+	string(CONFIGURE "${header_import}" header_import @ONLY)
+	file(WRITE "${work}/headers.x" "${header_import}")
+	expect_command(0 "" "^$" "${XC}" headers.x -o modules/headers.xmod)
+	expect_command(42 "" "^$" "${X}" run modules/headers.xmod)
+	file(WRITE "${work}/only-packed.h" "#pragma pack(push, 1)\nstruct Packed { unsigned char a; double b; };\n#pragma pack(pop)\nstruct Packed use_packed(struct Packed value);\n")
+	file(WRITE "${work}/packed.x" "import \"${library}\", type=${library_type}, header=\"only-packed.h\" as c; func main() {}")
+	expect_command(1 "" "C header has no supported externally linked function declarations" "${XC}" --check packed.x)
+endif()
 file(WRITE "${work}/invalid_pointer_cast.x" "func main() { var handle = cast<cptr>(42); }")
 expect_command(1 "" "casts require numeric types" "${XC}" --check invalid_pointer_cast.x)
 file(WRITE "${work}/invalid_variadic.x" "import \"${library}\", type=${library_type} as ffi; [extern=\"ffi.sum_variadic\"] [variadic=0] func bad(count: int32) -> float64; func main() {}")

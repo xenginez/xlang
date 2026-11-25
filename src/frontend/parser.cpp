@@ -227,6 +227,15 @@ std::shared_ptr<x::ast_node> x::parser::parse_import_node()
 			else
 				error("expected string for hash in import options");
 		}
+		else if (key == "header")
+		{
+			if (import_node->header)
+				error("duplicate header in import options");
+			if (match(x::token_t::string))
+				import_node->header = prev().value();
+			else
+				error("expected string for header in import options");
+		}
 		else if (key == "platform")
 		{
 			do

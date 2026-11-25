@@ -82,6 +82,7 @@ if(BUILD_TESTING)
 		add_test(NAME xlang.foreign_calls
 			COMMAND ${CMAKE_COMMAND}
 			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> -DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture>
+			-DC_HEADERS=${XLANG_ENABLE_C_HEADERS}
 			-P ${PROJECT_SOURCE_DIR}/tests/foreign_calls.cmake)
 		add_library(xlang_static_foreign_fixture STATIC ../tests/foreign_fixture.c)
 		target_link_libraries(xlang_static_foreign_fixture PRIVATE Threads::Threads)
@@ -92,6 +93,7 @@ if(BUILD_TESTING)
 			COMMAND ${CMAKE_COMMAND}
 			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:xlang_static_foreign_runner>
 			-DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture> -DSTATIC_FIXTURE=ON
+			-DC_HEADERS=${XLANG_ENABLE_C_HEADERS}
 			-P ${PROJECT_SOURCE_DIR}/tests/foreign_calls.cmake)
 	endif()
 	if(XLANG_ENABLE_JIT)
