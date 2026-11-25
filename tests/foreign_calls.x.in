@@ -25,6 +25,10 @@ func updateNested(input: NestedMeasurement) -> NestedMeasurement;
 [extern = "ffi.free_opaque"] func freeOpaque(value: cptr);
 struct PointerBox { value: cptr; tag: uint8; }
 [extern = "ffi.echo_pointer_box"] func echoPointerBox(input: PointerBox) -> PointerBox;
+[extern = "ffi.sum_variadic"] [variadic = 1] func sumVariadic(count: int32) -> float64;
+[extern = "ffi.sum_variadic"] [variadic = 1] func sumVariadic(count: int32, first: int8) -> float64;
+[extern = "ffi.sum_variadic"] [variadic = 1]
+func sumVariadic(count: int32, first: int8, second: float32, third: uint32, fourth: cptr, fifth: bool) -> float64;
 
 func main() -> int32 {
 	var callback = read;
@@ -54,6 +58,8 @@ func main() -> int32 {
 	if (box.tag != 3 || box.value != handle || empty.tag != 4 || null != empty.value) { return 7; }
 	var boxed: object = handle;
 	if (cast<cptr>(boxed) != handle || len(new cptr[](2)) != 2) { return 8; }
+	if (sumVariadic(0) != 0.0 || sumVariadic(1, -7) != -7.0 ||
+		sumVariadic(5, -7, 2.5, 42, handle, true) != 80.5) { return 9; }
 	io.println(echo("x" + "lang"));
 	return callback() + 1;
 }

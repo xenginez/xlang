@@ -1232,7 +1232,8 @@ namespace
 			const auto *contract = dynamic_cast<hir_interface_decl *>(owner);
 			const auto *object = dynamic_cast<hir_class_decl *>(owner);
 			const bool abstract_method = source.qualifiers & qualified_t::abstract_;
-			const bool is_foreign = source.attributes.size() == 1 && source.attributes.front()->name == "extern";
+			const auto binding = std::ranges::find(source.attributes, "extern", &attribute_node::name);
+			const bool is_foreign = binding != source.attributes.end();
 			if (source.is_generator && (owner || is_foreign ||
 				(source.qualifiers != qualified_t::none_ && source.qualifiers != qualified_t::async_)))
 				fail(source, "generator functions must be module functions with at most the async modifier");
@@ -1301,7 +1302,7 @@ namespace
 			if (const auto *operation = dynamic_cast<const operator_declaration *>(&source))
 				validate_operator(*operation, *function);
 			if (is_foreign)
-				bind_foreign(source, *function);
+				bind_foreign(source, **binding, *function);
 			auto qualified = (_source_index == 0 ? fullname : function->source_path + ":" + fullname) + "(";
 			for (std::size_t i = 0; i < function->parameters.size(); ++i)
 			{
@@ -1333,9 +1334,20 @@ namespace
 			return function;
 		}
 
-		void bind_foreign(const function_declaration &source, hir_function &function)
+		void bind_foreign(const function_declaration &source, const attribute_node &external, hir_function &function)
 		{
-			const auto *binding = dynamic_cast<const string_literal *>(source.attributes.front()->argument.get());
+			for (const auto &attribute : source.attributes)
+			{
+				if (attribute.get() == &external)
+					continue;
+				if (attribute->name != "variadic" || function.foreign_fixed_arguments)
+					fail(*attribute, "unsupported or duplicate extern function attribute");
+				const auto *count = dynamic_cast<const integer_literal *>(attribute->argument.get());
+				if (!count || count->value <= 0 || static_cast<std::uint64_t>(count->value) > function.parameters.size())
+					fail(*attribute, "variadic requires the number of fixed arguments, from 1 to the parameter count");
+				function.foreign_fixed_arguments = static_cast<std::uint32_t>(count->value);
+			}
+			const auto *binding = dynamic_cast<const string_literal *>(external.argument.get());
 			if (!binding || binding->value.find('\0') != std::string::npos)
 				fail(source, "extern requires a string in the form 'library.symbol'");
 			const auto dot = binding->value.find('.');

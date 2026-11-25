@@ -27,6 +27,7 @@ namespace x
 		std::vector<foreign_type> parameters;
 		foreign_type result;
 		bool is_static = false;
+		std::uint32_t fixed_arguments = 0;
 	};
 
 	struct foreign_value

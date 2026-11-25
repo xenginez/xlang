@@ -34,6 +34,7 @@ extern "C" std::int32_t read_opaque(const void *);
 extern "C" void free_opaque(void *);
 struct pointer_box { void *value; std::uint8_t tag; };
 extern "C" pointer_box echo_pointer_box(pointer_box);
+extern "C" double sum_variadic(std::int32_t, ...);
 
 std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 {
@@ -50,6 +51,7 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 		{"math", "read_opaque", reinterpret_cast<native_function>(read_opaque)},
 		{"math", "free_opaque", reinterpret_cast<native_function>(free_opaque)},
 		{"math", "echo_pointer_box", reinterpret_cast<native_function>(echo_pointer_box)},
+		{"math", "sum_variadic", reinterpret_cast<native_function>(sum_variadic)},
 	};
 	return symbols;
 }

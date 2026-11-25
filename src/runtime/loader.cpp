@@ -487,11 +487,12 @@ namespace
 			{
 				const bool dynamic = record.name == foreign_functions_section_name;
 				const bool foreign = dynamic || record.name == static_foreign_functions_section_name;
+				const bool variadic = record.name == foreign_variadic_section_name;
 				const bool abstract = record.name == abstract_classes_section_name;
 				const bool names = record.name == function_names_section_name;
-				if (!foreign && !abstract && !names && record.name != public_fields_section_name)
+				if (!foreign && !variadic && !abstract && !names && record.name != public_fields_section_name)
 					continue;
-				const auto width = (foreign ? 3 : names ? 2 : 1) * sizeof(std::uint32_t);
+				const auto width = (foreign ? 3 : (names || variadic) ? 2 : 1) * sizeof(std::uint32_t);
 				if (!seen.insert(record.name).second || record.data.size() % width != 0)
 					throw std::runtime_error("invalid linked module metadata '" + record.name + "'");
 				auto &dest = _metadata[record.name];
@@ -499,6 +500,14 @@ namespace
 				{
 					std::uint32_t index;
 					offset += module::read_u32(record.data, offset, index);
+					if (variadic)
+					{
+						std::uint32_t fixed;
+						offset += module::read_u32(record.data, offset, fixed);
+						module::write_u32(dest, physical_functions(index));
+						module::write_u32(dest, fixed);
+						continue;
+					}
 					if (names)
 					{
 						std::uint32_t name;
@@ -638,7 +647,7 @@ std::vector<std::byte> x::reload_module_signature(const module &image)
 			}
 		}
 		else if (name != entry_section_name && name != module_initializer_section_name && name != worker_initializer_section_name &&
-			name != abstract_classes_section_name && name != public_fields_section_name)
+			name != abstract_classes_section_name && name != public_fields_section_name && name != foreign_variadic_section_name)
 			shape._string = image._string;
 	}
 	return module::save_to_memory(shape);

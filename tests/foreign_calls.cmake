@@ -34,6 +34,8 @@ expect_command(0 "" "^$" "${XC}" calls.x -o modules/calls.xmod)
 expect_command(42 "xlang\n" "^$" "${X}" run modules/calls.xmod)
 file(WRITE "${work}/invalid_pointer_cast.x" "func main() { var handle = cast<cptr>(42); }")
 expect_command(1 "" "casts require numeric types" "${XC}" --check invalid_pointer_cast.x)
+file(WRITE "${work}/invalid_variadic.x" "import \"${library}\", type=${library_type} as ffi; [extern=\"ffi.sum_variadic\"] [variadic=0] func bad(count: int32) -> float64; func main() {}")
+expect_command(1 "" "variadic requires the number of fixed arguments" "${XC}" --check invalid_variadic.x)
 
 file(WRITE "${work}/missing_symbol.x" "import \"${library}\", type=${library_type} as ffi; [extern=\"ffi.no_such_symbol\"] func absent(); func main() { absent(); }")
 expect_command(0 "" "^$" "${XC}" missing_symbol.x -o modules/missing_symbol.xmod)
@@ -75,9 +77,9 @@ expect_command(1 "" "extern parameters require C-compatible scalar types" "${XC}
 file(MAKE_DIRECTORY "${module_directory}/deps")
 configure_file("${FIXTURE}" "${module_directory}/deps/linked_${library_file}" COPYONLY)
 file(WRITE "${module_directory}/deps/native.x"
-	"import \"./linked_${library_file}\", type=dynamic as ffi; [extern=\"ffi.narrow\"] public func n() -> int8;")
+	"import \"./linked_${library_file}\", type=dynamic as ffi; [extern=\"ffi.narrow\"] public func n() -> int8; [extern=\"ffi.sum_variadic\"] [variadic=1] public func n(count: int32, value: int16) -> float64;")
 file(WRITE "${module_directory}/app.x"
-	"import \"./deps/native.xmod\", type=module as native; func main() -> int32 { return cast<int32>(native.n()) + 49; }")
+	"import \"./deps/native.xmod\", type=module as native; func main() -> int32 { return cast<int32>(native.n()) + cast<int32>(native.n(1, 49)); }")
 expect_command(0 "" "^$" "${XC}" --library modules/deps/native.x)
 expect_command(0 "" "^$" "${XC}" modules/app.x)
 expect_command(42 "" "^$" "${X}" run modules/app.xmod)

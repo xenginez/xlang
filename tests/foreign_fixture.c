@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 #if defined(XLANG_STATIC_TEST_FIXTURE)
 #define EXPORT
@@ -112,4 +113,18 @@ EXPORT struct pointer_box echo_pointer_box(struct pointer_box input)
 {
 	input.tag++;
 	return input;
+}
+
+EXPORT double sum_variadic(int32_t count, ...)
+{
+	va_list arguments;
+	va_start(arguments, count);
+	double total = 0;
+	if (count > 0) total += va_arg(arguments, int);
+	if (count > 1) total += va_arg(arguments, double);
+	if (count > 2) total += va_arg(arguments, uint32_t);
+	if (count > 3) total += read_opaque(va_arg(arguments, void *));
+	if (count > 4) total += va_arg(arguments, int);
+	va_end(arguments);
+	return total;
 }

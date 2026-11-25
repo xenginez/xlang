@@ -1494,6 +1494,24 @@ namespace
 					function.foreign = std::move(signature);
 				}
 			}
+			bool has_variadic_section = false;
+			for (const auto &metadata : _module._custom.entries)
+			{
+				if (metadata.name != foreign_variadic_section_name)
+					continue;
+				if (std::exchange(has_variadic_section, true) || metadata.data.size() % (2 * sizeof(std::uint32_t)) != 0)
+					invalid("invalid variadic function metadata");
+				int offset = 0;
+				while (static_cast<std::size_t>(offset) < metadata.data.size())
+				{
+					const auto index = read_u32(metadata.data, offset);
+					const auto fixed = read_u32(metadata.data, offset);
+					if (index >= _functions.size() || !_functions[index].foreign || fixed == 0 ||
+						fixed > _functions[index].parameters.size() || _functions[index].foreign->fixed_arguments != 0)
+						invalid("invalid variadic function signature");
+					_functions[index].foreign->fixed_arguments = fixed;
+				}
+			}
 		}
 
 		void prepare_allocation(std::size_t cost, const std::size_t &used, std::size_t limit,

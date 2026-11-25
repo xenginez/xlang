@@ -346,6 +346,7 @@ namespace x
 		qualified_t qualifiers = qualified_t::none_;
 		bool is_async = false;
 		bool foreign_static = false;
+		std::uint32_t foreign_fixed_arguments = 0;
 		std::string foreign_library;
 		std::string foreign_symbol;
 		std::string imported_module;

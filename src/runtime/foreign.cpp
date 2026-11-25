@@ -169,10 +169,21 @@ namespace
 		}
 	};
 
+	basetype_t promoted_vararg(basetype_t type)
+	{
+		if (type == basetype_t::float32_)
+			return basetype_t::float64_;
+		const auto *integer = integer_format_of(type);
+		if (type == basetype_t::bool_ || (integer && integer->bits < 32))
+			return basetype_t::int32_;
+		return type;
+	}
+
 	class abi_layout
 	{
 	public:
-		explicit abi_layout(const foreign_type &type) : _type(type)
+		explicit abi_layout(const foreign_type &type, bool variadic = false)
+			: _type(type), _scalar(variadic ? promoted_vararg(type.scalar) : type.scalar)
 		{
 			if (!type.struct_index)
 				return;
@@ -192,7 +203,7 @@ namespace
 		{
 			if (_type.struct_index)
 				return &_structure;
-			return _type.byte_buffer ? &ffi_type_pointer : abi_type(_type.scalar);
+			return _type.byte_buffer ? &ffi_type_pointer : abi_type(_scalar);
 		}
 
 		abi_slot argument(const foreign_value &value) const
@@ -200,7 +211,7 @@ namespace
 			if (_type.byte_buffer)
 				return value.bytes.empty() ? nullptr : value.bytes.data();
 			if (!_type.struct_index)
-				return abi_argument(_type.scalar, value);
+				return abi_argument(_scalar, value);
 			std::vector<std::byte> bytes(_structure.size);
 			encode_struct(bytes, value);
 			return bytes;
@@ -264,6 +275,7 @@ namespace
 
 	private:
 		const foreign_type &_type;
+		basetype_t _scalar;
 		ffi_type _structure{};
 		std::vector<abi_layout> _fields;
 		std::vector<ffi_type *> _elements;
@@ -307,7 +319,7 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 	layouts.reserve(arguments.size());
 	for (std::size_t i = 0; i < arguments.size(); ++i)
 	{
-		auto &layout = layouts.emplace_back(signature.parameters[i]);
+		auto &layout = layouts.emplace_back(signature.parameters[i], signature.fixed_arguments && i >= signature.fixed_arguments);
 		types.push_back(layout.type());
 		slots.push_back(layout.argument(arguments[i]));
 	}
@@ -322,7 +334,11 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 	ffi_cif cif;
 	abi_layout result_layout(signature.result);
 	auto *result_type = result_layout.type();
-	if (ffi_prep_cif(&cif, FFI_DEFAULT_ABI, static_cast<unsigned>(types.size()), result_type, types.data()) != FFI_OK)
+	const auto count = static_cast<unsigned>(types.size());
+	const auto status = signature.fixed_arguments
+		? ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, signature.fixed_arguments, count, result_type, types.data())
+		: ffi_prep_cif(&cif, FFI_DEFAULT_ABI, count, result_type, types.data());
+	if (status != FFI_OK)
 		throw std::runtime_error("could not prepare native call");
 	if (signature.result.struct_index)
 	{
