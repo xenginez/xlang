@@ -116,6 +116,10 @@ namespace
 					throw std::runtime_error("in dependency '" + name + "' of '" + config.name + "': " + error.what());
 				}
 			}
+			for (const auto &[definition, dependency] : _projects)
+				if (dependency.artifact && dependency.config.library)
+					environment.artifacts.emplace(std::filesystem::weakly_canonical(dependency.config.output),
+						&dependency.artifact->bytecode);
 			node.artifact = compile_source(config.input, display(config.input),
 				{.library = config.library, .entry = config.entry, .environment = &environment,
 				 .previous_output = check_only ? nullptr : &config.output,

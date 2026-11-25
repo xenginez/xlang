@@ -1115,6 +1115,7 @@ void x::copy_visitor::visit(operator_declaration &node)
 void x::copy_visitor::visit(template_declaration &node)
 {
 	auto _node = std::make_shared<template_declaration>(node.line(), node.column());
+	_node->source = node.source;
 	_node->name = node.name;
 	_node->access_modifier = node.access_modifier;
 	if (node.function)

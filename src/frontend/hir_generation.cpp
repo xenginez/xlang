@@ -551,18 +551,19 @@ namespace
 				if (_sources[_source_index].binary_libraries.contains(import->alias))
 				{
 					const auto &library = *_sources[_source_index].binary_libraries.at(import->alias).exports;
+					const auto prefix = import->alias.empty() ? std::string{} : import->alias + ".";
 					auto &types = _module_named_types[_source_index];
 					for (const auto &symbol : library.enums)
 						if (symbol.type->enumeration->is_public)
-							types.emplace(import->alias + "." + symbol.type->enumeration->name, symbol.type);
+							types.emplace(prefix + symbol.type->enumeration->name, symbol.type);
 					for (const auto &[index, record] : library.structs)
 						if (record->structure->is_public)
-							types.emplace(import->alias + "." + record->nominal->symbol, record);
+							types.emplace(prefix + record->nominal->symbol, record);
 					for (const auto &contract : library.objects)
 						if (!contract.imported && (contract.flags & public_object_contract))
-							types.emplace(import->alias + "." + contract.type->nominal->symbol, contract.type);
+							types.emplace(prefix + contract.type->nominal->symbol, contract.type);
 					for (const auto &alias : library.type_aliases)
-						if (!types.emplace(import->alias + "." + alias.name, alias.target).second)
+						if (!types.emplace(prefix + alias.name, alias.target).second)
 							fail(node, "duplicate library type name '" + alias.name + "'");
 				}
 				return;
@@ -1062,11 +1063,12 @@ namespace
 		void declare_module_import(const import_node &declaration)
 		{
 			const auto &library = _sources[_source_index].binary_libraries.at(declaration.alias);
+			const auto prefix = declaration.alias.empty() ? std::string{} : declaration.alias + ".";
 			if (_import_paths.insert(library.runtime_path).second)
 				_module->module_imports.push_back(library.runtime_path);
 			for (const auto &symbol : library.exports->functions)
 			{
-				const auto name = declaration.alias + "." + symbol.name;
+				const auto name = prefix + symbol.name;
 				auto function = std::make_shared<hir_function>(name);
 				function->set_fullname(std::format("<module import {}:{}:{}>", _source_index, name, symbol.index));
 				function->source_path = _sources[_source_index].program->path();
@@ -1088,7 +1090,7 @@ namespace
 			for (const auto &symbol : library.exports->globals)
 			{
 				auto slot = at<hir_local_stmt>(declaration);
-				slot->name = declaration.alias + "." + symbol.name;
+				slot->name = prefix + symbol.name;
 				slot->type = imported_type(declaration, symbol.signature.type);
 				slot->access = access_modifier_t::public_;
 				slot->qualified = symbol.signature.is_mutable ? qualified_t::none_ : qualified_t::const_;
@@ -1911,21 +1913,28 @@ namespace
 		}
 
 		template<typename T>
-		std::pair<const T *, bool> find_name(const std::string &name,
-			const std::vector<std::map<std::string, T>> &declarations) const
+		const T *find_scoped(const std::string &name, const std::map<std::string, T> &local) const
 		{
-			const auto &local = declarations[_source_index];
 			auto scope = _namespace;
 			for (;;)
 			{
 				if (const auto target = local.find(scope + name); target != local.end())
-					return {&target->second, false};
+					return &target->second;
 				if (scope.empty())
 					break;
 				scope.pop_back();
 				const auto parent = scope.rfind('.');
 				scope.resize(parent == std::string::npos ? 0 : parent + 1);
 			}
+			return nullptr;
+		}
+
+		template<typename T>
+		std::pair<const T *, bool> find_name(const std::string &name,
+			const std::vector<std::map<std::string, T>> &declarations) const
+		{
+			if (const auto *target = find_scoped(name, declarations[_source_index]))
+				return {target, false};
 
 			const auto dot = name.find('.');
 			if (dot == std::string::npos)
@@ -1967,8 +1976,8 @@ namespace
 			if (!entry)
 			{
 				const auto &types = _module_named_types[_source_index];
-				if (const auto type = types.find(name); type != types.end())
-					return imported_type(node, type->second);
+				if (const auto *type = find_scoped(name, types))
+					return imported_type(node, *type);
 				return {};
 			}
 			if (imported && entry->access != access_modifier_t::public_)
@@ -1987,8 +1996,8 @@ namespace
 			if (!entry)
 			{
 				const auto &binary = _module_functions[_source_index];
-				if (const auto function = binary.find(name); function != binary.end())
-					return function->second;
+				if (const auto *function = find_scoped(name, binary))
+					return *function;
 				return {};
 			}
 			if (!imported)
@@ -2035,8 +2044,8 @@ namespace
 			if (!entry)
 			{
 				const auto &binary = _module_globals[_source_index];
-				if (const auto slot = binary.find(name); slot != binary.end())
-					return variable_reference(source, name, slot->second, slot->second->type);
+				if (const auto *slot = find_scoped(name, binary))
+					return variable_reference(source, name, *slot, (*slot)->type);
 				return {};
 			}
 			auto *slot = *entry;

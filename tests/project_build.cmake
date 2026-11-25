@@ -105,6 +105,7 @@ public class Item {
 }
 var count = 19;
 public func next() -> Item { count += 1; return new Item(count); }
+public template<T> func keep(value: T) -> T { return value; }
 ]=])
 foreach(name left right)
 	file(WRITE "${work}/graph/${name}/project.xproj"
@@ -113,6 +114,7 @@ foreach(name left right)
 import "clock", type=package as core;
 public using Item = core.Item;
 public func next() -> Item { return core.next(); }
+public template<T> func keep(value: T) -> T { return core.keep(value); }
 ]=])
 endforeach()
 file(WRITE "${work}/graph/app/app.xproj" [=[
@@ -132,7 +134,7 @@ import "vendor", type=package as vendor;
 func main() -> int32 {
 	var a: left.Item = left.next();
 	var b: left.Item = right.next();
-	return a.value + b.value + vendor.answer() - 41;
+	return left.keep(a.value + b.value + vendor.answer() - 41);
 }
 ]=])
 expect_command(0 "Built graph -> ${work}/graph/dist/app.xmod\n" "^$" "${XB}" build graph/app/app.xproj)

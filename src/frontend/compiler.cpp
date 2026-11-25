@@ -14,6 +14,7 @@
 #include "hir_generation.h"
 #include "mir_generation.h"
 #include "source_module.h"
+#include "template_source.h"
 
 namespace
 {
@@ -62,7 +63,7 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		fingerprint.add_path(directory);
 	}
 	const auto sources = load_source_modules(input, display_name, options.environment,
-		options.previous_output ? &fingerprint : nullptr);
+		options.previous_output ? &fingerprint : nullptr, options.library);
 	if (sources.empty())
 		return {};
 	compiled_module result;
@@ -83,6 +84,7 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		eliminate_nonescaping_aggregates(*mir);
 		result.bytecode = generate_bytecode(*mir);
 		write_library_version(result.bytecode, options.library_version);
+		write_template_source(result.bytecode, sources.front().template_source);
 		library_version_requirements requirements;
 		for (const auto &source : sources)
 			for (const auto &[alias, binary] : source.binary_libraries)
@@ -93,7 +95,7 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 			result.bytecode._custom.entries.push_back({std::string(fingerprint_section), std::move(key)});
 	}
 	for (const auto &source : sources)
-		if (!source.remote)
+		if (!source.remote && !source.embedded)
 			result.sources.push_back(utf8_path(source.program->path()));
 	for (const auto &dependency : result.bytecode._import.modules)
 		result.libraries.push_back(directory / relative_module_path(result.bytecode._string.strings.at(dependency.name)));

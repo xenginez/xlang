@@ -339,6 +339,14 @@ namespace x
 		};
 
 		template_declaration(size_t line, size_t column) : declaration(x::astnode_t::template_declaration, line, column) {}
+		struct source_range
+		{
+			std::size_t first_line = 0;
+			std::size_t first_column = 0;
+			std::size_t last_line = 0;
+			std::size_t last_column = 0;
+		};
+		source_range source;
 		std::string name;
 		std::vector<parameter> parameters;
 		std::shared_ptr<x::function_declaration> function;

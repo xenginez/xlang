@@ -24,6 +24,7 @@ add_library(xlang_compiler STATIC
 	../frontend/scanner.cpp
 	../frontend/source_module.cpp
 	../frontend/remote_source.cpp
+	../frontend/template_source.cpp
 	../frontend/semantic_analysis.cpp
 	../frontend/symbol_resolution.cpp
 	../frontend/type_checker.cpp

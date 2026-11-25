@@ -19,6 +19,7 @@
 #include "parser.h"
 #include "remote_source.h"
 #include "scanner.h"
+#include "template_source.h"
 
 namespace
 {
@@ -98,8 +99,8 @@ namespace
 	class source_loader
 	{
 	public:
-		source_loader(const module_environment *environment, build_fingerprint *fingerprint)
-			: _environment(environment), _fingerprint(fingerprint) {}
+		source_loader(const module_environment *environment, build_fingerprint *fingerprint, bool export_templates)
+			: _environment(environment), _fingerprint(fingerprint), _export_templates(export_templates) {}
 
 		std::vector<source_module> load(const std::filesystem::path &root, std::string_view name)
 		{
@@ -113,12 +114,17 @@ namespace
 		{
 			std::shared_ptr<const module_library_interface> exports;
 			std::string version;
+			std::optional<std::size_t> template_scope;
 		};
 
-		source_module::binary_import load_library(const std::filesystem::path &path, const module *artifact = nullptr,
+		source_module::binary_import load_library(const std::filesystem::path &path, std::size_t depth, const module *artifact,
 			std::string_view constraint = {}, std::string_view project_constraint = {})
 		{
-			const auto file = artifact ? std::filesystem::weakly_canonical(path) : std::filesystem::canonical(path);
+			const auto key = std::filesystem::weakly_canonical(path);
+			if (!artifact && _environment)
+				if (const auto found = _environment->artifacts.find(key); found != _environment->artifacts.end())
+					artifact = found->second;
+			const auto file = artifact ? key : std::filesystem::canonical(path);
 			const auto relative = path.lexically_relative(_module_directory);
 			if (relative.empty())
 				throw std::runtime_error("cannot describe the import relative to the module directory");
@@ -128,7 +134,10 @@ namespace
 				_fingerprint->add_path(file);
 				_fingerprint->add_path(relative);
 			}
+			const auto utf8 = relative.generic_u8string();
+			const std::string runtime_path(utf8.begin(), utf8.end());
 			auto &library = _library_exports[file];
+			std::string template_source;
 			if (!library.exports)
 			{
 				const auto disk_bytes = artifact ? std::vector<std::byte>{} : read_file(file);
@@ -147,6 +156,7 @@ namespace
 				library.version = read_library_version(*artifact);
 				library.exports = std::make_shared<const module_library_interface>(
 					module_interface_reader(*artifact, _export_types, path).exports());
+				template_source = read_template_source(*artifact);
 			}
 			std::vector<std::string> requirements;
 			for (const auto required : {constraint, project_constraint})
@@ -157,19 +167,20 @@ namespace
 							(library.version.empty() ? "unversioned" : library.version) + "'");
 					requirements.emplace_back(required);
 				}
-			const auto utf8 = relative.generic_u8string();
-			return {std::string(utf8.begin(), utf8.end()), library.exports, std::move(requirements)};
+			if (!template_source.empty())
+				load_template_scope(file, runtime_path, template_source, depth, library);
+			return {runtime_path, library.exports, std::move(requirements), library.template_scope};
 		}
 
-		source_module::binary_import load_package(const std::string &name, std::string_view constraint)
+		source_module::binary_import load_package(const std::string &name, std::string_view constraint, std::size_t depth)
 		{
 			if (_environment)
 				if (const auto found = _environment->packages.find(name); found != _environment->packages.end())
-					return load_library(found->second.file, found->second.compiled, constraint, found->second.version);
+					return load_library(found->second.file, depth, found->second.compiled, constraint, found->second.version);
 			throw std::runtime_error("package '" + name + "' is not a declared project dependency");
 		}
 
-		static std::shared_ptr<program_node> parse(const std::vector<std::byte> &bytes, std::string_view name)
+		static std::shared_ptr<program_node> parse(std::span<const std::byte> bytes, std::string_view name)
 		{
 			std::string_view source(bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data()), bytes.size());
 			if (source.starts_with("\xEF\xBB\xBF"))
@@ -192,6 +203,28 @@ namespace
 			if (!program)
 				throw diagnostics_reported{};
 			return program;
+		}
+
+		void load_template_scope(const std::filesystem::path &path, const std::string &runtime_path,
+			const std::string &source, std::size_t depth, library_record &library)
+		{
+			if (depth >= 128)
+				throw std::runtime_error("library template import nesting limit exceeded");
+			if (source.size() > module::max_file_size - _source_bytes)
+				throw std::runtime_error("source files and library templates exceed 16 MiB in total");
+			_source_bytes += source.size();
+			const auto bytes = std::as_bytes(std::span(source.data(), source.size()));
+			const auto program = parse(bytes, runtime_path + " templates");
+			validate_template_source(*program);
+			const auto index = _sources.size();
+			library.template_scope = index;
+			_sources.push_back({.program = program, .embedded = true});
+			resolve_imports(index, path, {}, depth);
+			auto self = std::make_shared<import_node>(1, 1);
+			self->import_type = import_t::module_;
+			self->source = runtime_path;
+			program->nodes.insert(program->nodes.begin(), std::move(self));
+			_sources[index].binary_libraries.emplace("", source_module::binary_import{runtime_path, library.exports});
 		}
 
 		std::size_t load_file(const std::filesystem::path &file, std::string_view name, std::size_t depth)
@@ -262,6 +295,18 @@ namespace
 				return import && !matches_target(*import);
 			});
 			_sources.push_back({program, {}, {}, {}, remote});
+			resolve_imports(index, path, url, depth);
+			if (index == 0 && _export_templates)
+				_sources[index].template_source = export_template_source(_sources[index], bytes);
+			_visiting.erase(index);
+			return index;
+		}
+
+		void resolve_imports(std::size_t index, const std::filesystem::path &path, std::string_view url, std::size_t depth)
+		{
+			const auto program = _sources[index].program;
+			const auto name = program->path();
+			const bool remote = !url.empty();
 			std::set<std::string> aliases;
 			for (const auto &node : program->nodes)
 			{
@@ -279,12 +324,18 @@ namespace
 						if (remote || import->source.find("://") != std::string::npos)
 							throw std::runtime_error("binary module imports require a local path");
 						const auto library = (path.parent_path() / relative_module_path(import->source)).lexically_normal();
-						_sources[index].binary_libraries.emplace(import->alias, load_library(library, nullptr, import->version));
+						auto dependency = load_library(library, depth + 1, nullptr, import->version);
+						if (dependency.template_scope)
+							_sources[index].dependencies.emplace(import->alias, *dependency.template_scope);
+						_sources[index].binary_libraries.emplace(import->alias, std::move(dependency));
 						continue;
 					}
 					if (import->import_type == import_t::package_)
 					{
-						_sources[index].binary_libraries.emplace(import->alias, load_package(import->source, import->version));
+						auto dependency = load_package(import->source, import->version, depth + 1);
+						if (dependency.template_scope)
+							_sources[index].dependencies.emplace(import->alias, *dependency.template_scope);
+						_sources[index].binary_libraries.emplace(import->alias, std::move(dependency));
 						continue;
 					}
 					if (import->import_type == import_t::dynamic_)
@@ -341,15 +392,13 @@ namespace
 						name, import->line(), import->column(), import->source, error.what()));
 				}
 			}
-
-			_visiting.erase(index);
-			return index;
 		}
 
 		std::map<std::string, std::size_t> _locations;
 		std::set<std::size_t> _visiting;
 		const module_environment *_environment;
 		build_fingerprint *_fingerprint;
+		bool _export_templates;
 		std::filesystem::path _module_directory;
 		module_type_pool _export_types;
 		std::map<std::filesystem::path, library_record> _library_exports;
@@ -359,10 +408,10 @@ namespace
 }
 
 std::vector<x::source_module> x::load_source_modules(const std::filesystem::path &root, std::string_view display_name,
-	const module_environment *environment, build_fingerprint *fingerprint)
+	const module_environment *environment, build_fingerprint *fingerprint, bool export_templates)
 try
 {
-	return source_loader(environment, fingerprint).load(root, display_name);
+	return source_loader(environment, fingerprint, export_templates).load(root, display_name);
 }
 catch (const diagnostics_reported &)
 {

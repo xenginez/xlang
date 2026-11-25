@@ -574,6 +574,8 @@ std::shared_ptr<x::type_node> x::parser::parse_tuple_type()
 std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t default_access)
 {
 	const nesting_guard nesting(*this);
+	const auto first_line = peek().line();
+	const auto first_column = peek().column();
 	auto attributes = parse_attributes();
 	const bool explicit_access = check(x::keyword_t::public_) || check(x::keyword_t::private_) ||
 		check(x::keyword_t::protected_);
@@ -648,6 +650,7 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 		if (auto function_template = std::dynamic_pointer_cast<x::template_declaration>(declaration);
 			function_template)
 		{
+			function_template->source = {first_line, first_column, prev().line(), prev().column()};
 			if (function_template->function)
 				function_template->function->access_modifier = access_modifier;
 			if (function_template->nominal)

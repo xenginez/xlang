@@ -585,6 +585,48 @@ expect_command(1 "" "requires version .*found '1.4.0'" "${X}" run versions/app.x
 expect_command(0 "" "^$" "${XC}" --library versions/lib.x)
 expect_command(1 "" "found 'unversioned'" "${X}" run versions/app.xmod)
 
+file(MAKE_DIRECTORY "${work}/templates" "${work}/template-deploy")
+file(WRITE "${work}/templates/lib.x" [=[
+var count = 0;
+public interface Readable { func read() -> int32; }
+namespace api {
+	public func next() -> int32 { count++; return count; }
+	template<T> func partner(value: T) -> T { return value; }
+	/*模板*/ public template<T> func publish(value: T) -> T, int32 {
+		return partner(value), next();
+	}
+	public template<T> class Box : Readable {
+		public var value: T;
+		construct(value: T) { this.value = value; }
+		public func read() -> int32 { return next(); }
+	}
+}
+public template<T: Readable> func consume(value: T) -> int32 { return value.read(); }
+]=])
+expect_command(0 "" "^$" "${XC}" --library templates/lib.x)
+file(COPY "${work}/templates/lib.xmod" DESTINATION "${work}/template-deploy")
+file(WRITE "${work}/template-deploy/app.x" [=[
+import "./lib.xmod", type=module as lib;
+func main() -> int32 {
+	if (lib.api.next() != 1) { return 1; }
+	var first = lib.api.publish("你好");
+	var label = "";
+	var tick = 0;
+	tuple(label, tick) = first;
+	if (label != "你好" || tick != 2) { return 2; }
+	var item: lib.api.Box<int32> = new lib.api.Box<int32>(39);
+	if (lib.consume(item) != 3) { return 3; }
+	return item.value + 3;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" template-deploy/app.x)
+expect_command(42 "" "^$" "${X}" run template-deploy/app.xmod)
+file(WRITE "${work}/template-deploy/private.x" [=[
+import "./lib.xmod", type=module as lib;
+func main() -> int32 { return lib.api.partner<int32>(42); }
+]=])
+expect_command(1 "" "private to its source module" "${XC}" --check template-deploy/private.x)
+
 if(HTTP)
 	file(REMOVE "${work}/remote.port")
 	file(WRITE "${work}/remote-server.x" [=[

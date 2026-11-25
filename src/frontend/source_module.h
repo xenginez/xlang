@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,12 +32,15 @@ namespace x
 			std::string runtime_path;
 			std::shared_ptr<const module_library_interface> exports;
 			std::vector<std::string> version_requirements;
+			std::optional<std::size_t> template_scope;
 		};
 		std::map<std::string, binary_import> binary_libraries;
 		bool remote = false;
+		bool embedded = false;
+		std::string template_source;
 	};
 
 	// Module zero is the root source. Dependencies are resolved relative to the importer.
 	std::vector<source_module> load_source_modules(const std::filesystem::path &root, std::string_view display_name,
-		const module_environment *environment = nullptr, build_fingerprint *fingerprint = nullptr);
+		const module_environment *environment = nullptr, build_fingerprint *fingerprint = nullptr, bool export_templates = false);
 }
