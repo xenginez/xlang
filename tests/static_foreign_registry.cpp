@@ -38,6 +38,9 @@ extern "C" double sum_variadic(std::int32_t, ...);
 extern "C" std::int8_t invoke_small(std::int8_t (*)(std::int16_t, void *, const char *));
 extern "C" nested_measurement invoke_nested(nested_measurement, nested_measurement (*)(nested_measurement));
 extern "C" std::int32_t invoke_then_write(std::int32_t (*)(std::int32_t), std::uint8_t *);
+extern "C" void store_callback(std::int32_t (*)(std::int32_t));
+extern "C" std::int32_t invoke_stored(std::int32_t);
+extern "C" std::int32_t notify_on_thread(void (*)(std::int32_t, const char *), std::int32_t);
 
 std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 {
@@ -58,6 +61,9 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 		{"math", "invoke_small", reinterpret_cast<native_function>(invoke_small)},
 		{"math", "invoke_nested", reinterpret_cast<native_function>(invoke_nested)},
 		{"math", "invoke_then_write", reinterpret_cast<native_function>(invoke_then_write)},
+		{"math", "store_callback", reinterpret_cast<native_function>(store_callback)},
+		{"math", "invoke_stored", reinterpret_cast<native_function>(invoke_stored)},
+		{"math", "notify_on_thread", reinterpret_cast<native_function>(notify_on_thread)},
 	};
 	return symbols;
 }

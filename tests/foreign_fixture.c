@@ -1,6 +1,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #if defined(XLANG_STATIC_TEST_FIXTURE)
 #define EXPORT
@@ -147,4 +152,40 @@ EXPORT int32_t invoke_then_write(int32_t (*callback)(int32_t), uint8_t *data)
 	int32_t second = callback(1);
 	data[0] = (first == 0 && second == 0) ? 42 : 99;
 	return first + second;
+}
+
+static int32_t (*retained)(int32_t);
+
+EXPORT void store_callback(int32_t (*callback)(int32_t)) { retained = callback; }
+EXPORT int32_t invoke_stored(int32_t input) { return retained ? retained(input) : -1; }
+
+struct notification { void (*callback)(int32_t, const char *); int32_t value; };
+
+#ifdef _WIN32
+static DWORD WINAPI notify_thread(void *opaque)
+#else
+static void *notify_thread(void *opaque)
+#endif
+{
+	struct notification *event = opaque;
+	char message[] = "copied";
+	event->callback(event->value, message);
+	message[0] = 'X';
+	return 0;
+}
+
+EXPORT int32_t notify_on_thread(void (*callback)(int32_t, const char *), int32_t value)
+{
+	struct notification event = { callback, value };
+#ifdef _WIN32
+	HANDLE thread = CreateThread(NULL, 0, notify_thread, &event, 0, NULL);
+	if (!thread) return -1;
+	const int32_t result = WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0 ? 0 : -2;
+	CloseHandle(thread);
+	return result;
+#else
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, notify_thread, &event) != 0) return -1;
+	return pthread_join(thread, NULL) == 0 ? 0 : -2;
+#endif
 }

@@ -2719,6 +2719,7 @@ namespace
 			case standard_type::float64_: return _module->type_float64;
 			case standard_type::string_: return _module->type_string;
 			case standard_type::object_: return _module->type_object;
+			case standard_type::cptr_: return _module->find_type("cptr");
 			case standard_type::bytes: return array_type_for(source, _module->find_type("byte"));
 			case standard_type::strings: return array_type_for(source, _module->type_string);
 			case standard_type::datagram: return tuple_type_for(source, {

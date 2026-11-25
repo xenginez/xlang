@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -51,6 +52,12 @@ namespace x
 		std::function<foreign_value(std::span<const foreign_value>)> callback;
 	};
 
+	struct foreign_callback_event
+	{
+		std::uint64_t serial;
+		std::vector<foreign_value> arguments;
+	};
+
 	class foreign_runtime
 	{
 	public:
@@ -60,6 +67,11 @@ namespace x
 		foreign_runtime &operator=(const foreign_runtime &) = delete;
 
 		foreign_value call(const foreign_signature &signature, std::span<const foreign_value> arguments);
+		bool callbacks_available() const;
+		void *retain_callback(std::shared_ptr<const foreign_callback_type> type, foreign_value callback,
+			std::optional<std::uint64_t> deferred);
+		bool release_callback(void *address, std::uint64_t serial);
+		std::vector<foreign_callback_event> take_callback_events();
 
 	private:
 		struct state;

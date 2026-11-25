@@ -92,6 +92,12 @@ namespace
 		parallel_channel_ref, parallel_atomic_ref, c_pointer>;
 
 	struct foreign_callback_exception { value error; };
+	struct retained_foreign_callback
+	{
+		closure_ref function;
+		std::shared_ptr<foreign_callback_type> type;
+		std::uint64_t serial;
+	};
 
 	void trace_values(std::span<const value> values, const gc_visitor &visit);
 
@@ -1157,6 +1163,7 @@ namespace
 					if (callback)
 						invalid("a C callback cannot suspend");
 					wake_timers();
+					complete_foreign_callbacks();
 					complete_file_tasks();
 					complete_socket_tasks();
 					complete_polled_tasks(_process_tasks, [this](const process_operation &operation) {
@@ -1168,7 +1175,8 @@ namespace
 					if (_ready_tasks.empty())
 					{
 						if (_timers.empty() && _file_tasks.empty() && _socket_tasks.empty() && _http_tasks.empty() &&
-							_parallel_tasks.empty() && _shared_tasks.empty() && _process_tasks.empty())
+							_parallel_tasks.empty() && _shared_tasks.empty() && _process_tasks.empty() &&
+							(_deferred_foreign_callbacks == 0 || _pending_tasks.empty()))
 							return finish_run();
 						wait_for_pending_work();
 						continue;
@@ -1670,6 +1678,7 @@ namespace
 		{
 			trace_values(_globals, visit);
 			trace_values(extra_roots, visit);
+			for (const auto &[address, callback] : _retained_foreign_callbacks) visit(callback.function.node());
 			visit(_root);
 			const auto trace_generators = [&](task_ref context) {
 				for (auto *producer = context; producer && producer->generator; producer = producer->generator->caller)
@@ -1681,6 +1690,7 @@ namespace
 			trace_generators(_active);
 			for (auto *caller : _foreign_callback_callers)
 			{
+				if (!caller) continue;
 				visit(caller);
 				caller->trace(visit);
 				trace_generators(caller);
@@ -2475,7 +2485,7 @@ namespace
 			const bool parallel = !_parallel_tasks.empty();
 			const bool shared = !_shared_tasks.empty();
 			auto deadline = _timers.empty() ? clock::time_point::max() : _timers.begin()->first;
-			if (_worker_stop.stop_possible() || !_process_tasks.empty() ||
+			if (_worker_stop.stop_possible() || !_process_tasks.empty() || _deferred_foreign_callbacks != 0 ||
 				static_cast<int>(files) + static_cast<int>(sockets) + static_cast<int>(http) +
 					static_cast<int>(parallel) + static_cast<int>(shared) > 1)
 				deadline = std::min(deadline, clock::now() + std::chrono::milliseconds(2));
@@ -3697,6 +3707,61 @@ namespace
 			return result;
 		}
 
+		void *retain_foreign_callback(const value &input, bool deferred)
+		{
+			const auto *closure = std::get_if<closure_ref>(&input);
+			if (!closure || !*closure) throw std::runtime_error("retained C callbacks require a function value");
+			std::size_t remaining = max_foreign_layout_nodes;
+			const auto type = foreign_abi_type(read_type(_module, (*closure)->type_index), true, remaining);
+			if (!type || !type->callback) throw std::runtime_error("retained C callback has an incompatible signature");
+			const auto &signature = type->callback;
+			if (deferred)
+			{
+				if (signature->result.struct_index || signature->result.scalar != basetype_t::void_)
+					throw std::runtime_error("deferred C callbacks must return void");
+				const auto references_pointer = [](const auto &self, const foreign_type &field) -> bool {
+					return field.scalar == basetype_t::cptr_ || std::ranges::any_of(field.fields,
+						[&](const auto &nested) { return self(self, nested); });
+				};
+				if (std::ranges::any_of(signature->parameters, [&](const auto &parameter) {
+					return references_pointer(references_pointer, parameter);
+				})) throw std::runtime_error("deferred C callbacks cannot borrow opaque pointers");
+			}
+			const auto serial = deferred ? std::optional(_next_foreign_callback++) : std::nullopt;
+			foreign_value target{.callback = [this, function = *closure, signature](std::span<const foreign_value> arguments) {
+				return call_foreign_callback(function, *signature, arguments);
+			}};
+		const auto address = _foreign.retain_callback(signature, std::move(target), serial);
+		try { _retained_foreign_callbacks.emplace(address, retained_foreign_callback{*closure, signature, serial.value_or(0)}); }
+		catch (...) { _foreign.release_callback(address, serial.value_or(0)); throw; }
+		_deferred_foreign_callbacks += deferred;
+			return address;
+		}
+
+		bool release_foreign_callback(void *address)
+		{
+			const auto found = _retained_foreign_callbacks.find(address);
+			if (found == _retained_foreign_callbacks.end()) return false;
+			_foreign.release_callback(address, found->second.serial);
+			_deferred_foreign_callbacks -= found->second.serial != 0;
+			_retained_foreign_callbacks.erase(found);
+			return true;
+		}
+
+		void complete_foreign_callbacks()
+		{
+			if (_deferred_foreign_callbacks == 0) return;
+			for (const auto &event : _foreign.take_callback_events())
+			{
+				const auto found = std::ranges::find_if(_retained_foreign_callbacks,
+					[&](const auto &entry) { return entry.second.serial == event.serial; });
+				if (found == _retained_foreign_callbacks.end()) continue;
+				const auto signature = found->second.type;
+				try { call_foreign_callback(found->second.function, *signature, event.arguments); }
+				catch (const foreign_callback_exception &failure) { report_uncaught("uncaught deferred C callback exception", failure.error); }
+			}
+		}
+
 		void call_foreign(const foreign_signature &signature, std::size_t base)
 		{
 			std::vector<foreign_value> arguments;
@@ -3972,6 +4037,26 @@ namespace
 				{
 					throw_exception(standard_string(error.what()));
 				}
+				return;
+			}
+			if (function >= standard_function::ffi_callbacks_available && function <= standard_function::ffi_release_callback)
+			{
+				try
+				{
+					if (function == standard_function::ffi_callbacks_available) push(_foreign.callbacks_available());
+					else if (function == standard_function::ffi_retain_callback)
+					{
+						const auto deferred = pop_as<bool>();
+						push(c_pointer{retain_foreign_callback(pop(), deferred)});
+					}
+					else
+					{
+						const auto input = pop();
+						const auto *pointer = std::get_if<c_pointer>(&input);
+						push(pointer && release_foreign_callback(pointer->address));
+					}
+				}
+				catch (const std::runtime_error &error) { throw_exception(standard_string(error.what())); }
 				return;
 			}
 			const auto signature = standard_functions[id].arguments();
@@ -4277,6 +4362,9 @@ namespace
 		std::vector<value_type> _global_types;
 		std::vector<value> _globals;
 		std::vector<task_ref> _foreign_callback_callers;
+		std::map<void *, retained_foreign_callback> _retained_foreign_callbacks;
+		std::uint64_t _next_foreign_callback = 1;
+		std::size_t _deferred_foreign_callbacks = 0;
 		task_ref _root = nullptr;
 		task_ref _active = nullptr;
 		std::set<task_ref> _pending_tasks;

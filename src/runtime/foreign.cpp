@@ -1,5 +1,7 @@
 #include "foreign.h"
 
+#include <atomic>
+
 #include <stdexcept>
 #include <utility>
 
@@ -346,22 +348,24 @@ namespace
 			return failure;
 		}
 
-		void remember_failure()
+		void remember_failure(std::exception_ptr error)
 		{
 			const std::lock_guard guard(mutex);
 			if (!failure)
-				failure = std::current_exception();
+				failure = std::move(error);
 		}
 	};
 
 	class callback_trampoline
 	{
 	public:
-		callback_trampoline(const foreign_callback_type &signature, const foreign_value &target, callback_call &call)
-			: _function(target.callback), _call(call), _result(signature.result)
+		callback_trampoline(std::shared_ptr<const foreign_callback_type> signature, foreign_value target,
+			std::function<bool()> ready, std::function<void(std::exception_ptr)> on_error)
+			: _signature(std::move(signature)), _function(std::move(target.callback)), _ready(std::move(ready)),
+			  _on_error(std::move(on_error)), _result(_signature->result)
 		{
-			_layouts.reserve(signature.parameters.size());
-			for (const auto &parameter : signature.parameters)
+			_layouts.reserve(_signature->parameters.size());
+			for (const auto &parameter : _signature->parameters)
 				_types.push_back(_layouts.emplace_back(parameter).type());
 			if (ffi_prep_cif(&_cif, FFI_DEFAULT_ABI, static_cast<unsigned>(_types.size()), _result.type(), _types.data()) != FFI_OK)
 				throw std::runtime_error("could not prepare C callback signature");
@@ -371,16 +375,18 @@ namespace
 		}
 
 		void *code() const { return _code; }
+		bool active() const { return _active.load(std::memory_order_acquire) != 0; }
 
 	private:
 		static void dispatch(ffi_cif *, void *result, void **arguments, void *context) noexcept
 		{
 			auto &callback = *static_cast<callback_trampoline *>(context);
+			callback._active.fetch_add(1, std::memory_order_acq_rel);
+			const auto complete = [](callback_trampoline *target) { target->_active.fetch_sub(1, std::memory_order_release); };
+			const std::unique_ptr<callback_trampoline, decltype(complete)> invocation(&callback, complete);
 			try
 			{
-				if (callback._call.caller != std::this_thread::get_id())
-					throw std::runtime_error("C callbacks must run on the calling thread");
-				if (!callback._call.error())
+				if (callback._ready())
 				{
 					std::vector<foreign_value> converted;
 					converted.reserve(callback._layouts.size());
@@ -392,14 +398,17 @@ namespace
 			}
 			catch (...)
 			{
-				callback._call.remember_failure();
+				callback._on_error(std::current_exception());
 			}
 			if (const auto size = callback._result.callback_return_size())
 				std::memset(result, 0, size);
 		}
 
-		const std::function<foreign_value(std::span<const foreign_value>)> &_function;
-		callback_call &_call;
+		std::shared_ptr<const foreign_callback_type> _signature;
+		std::function<foreign_value(std::span<const foreign_value>)> _function;
+		std::function<bool()> _ready;
+		std::function<void(std::exception_ptr)> _on_error;
+		std::atomic<std::size_t> _active = 0;
 		abi_layout _result;
 		std::vector<abi_layout> _layouts;
 		std::vector<ffi_type *> _types;
@@ -414,6 +423,14 @@ struct x::foreign_runtime::state
 {
 	std::filesystem::path directory;
 	std::map<std::filesystem::path, library_handle> libraries;
+#if FFI_CLOSURES
+	const std::thread::id owner = std::this_thread::get_id();
+	callback_call *calling = nullptr;
+	std::map<void *, std::unique_ptr<callback_trampoline>> callbacks;
+	std::mutex event_mutex;
+	std::vector<foreign_callback_event> events;
+	std::exception_ptr event_failure;
+#endif
 
 	native_function find_dynamic_symbol(const foreign_signature &signature)
 	{
@@ -456,7 +473,11 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 		if (parameter.callback)
 		{
 #if FFI_CLOSURES
-			auto target = std::make_unique<callback_trampoline>(*parameter.callback, arguments[i], callbacks);
+			auto target = std::make_unique<callback_trampoline>(parameter.callback, arguments[i], [&] {
+				if (callbacks.caller != std::this_thread::get_id())
+					throw std::runtime_error("C callbacks must run on the calling thread");
+				return !callbacks.error();
+			}, [&](std::exception_ptr error) { callbacks.remember_failure(std::move(error)); });
 			slots.push_back(target->code());
 			trampolines.push_back(std::move(target));
 #else
@@ -484,11 +505,13 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 	if (status != FFI_OK)
 		throw std::runtime_error("could not prepare native call");
 	const auto invoke = [&](void *result) {
+#if FFI_CLOSURES
+		auto *previous = std::exchange(_state->calling, &callbacks);
+#endif
 		ffi_call(&cif, function, result, locations.data());
 #if FFI_CLOSURES
-		if (!trampolines.empty())
-			if (const auto error = callbacks.error())
-				std::rethrow_exception(error);
+		_state->calling = previous;
+		if (const auto error = callbacks.error()) std::rethrow_exception(error);
 #endif
 	};
 	if (signature.result.struct_index)
@@ -513,4 +536,91 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &, std::span<c
 }
 #endif
 
-x::foreign_runtime::~foreign_runtime() = default;
+x::foreign_runtime::~foreign_runtime()
+{
+#ifdef XLANG_ENABLE_FFI
+	_state->libraries.clear();
+#endif
+}
+
+bool x::foreign_runtime::callbacks_available() const
+{
+#if defined(XLANG_ENABLE_FFI) && FFI_CLOSURES
+	return true;
+#else
+	return false;
+#endif
+}
+
+void *x::foreign_runtime::retain_callback(std::shared_ptr<const foreign_callback_type> type, foreign_value callback,
+	std::optional<std::uint64_t> deferred)
+{
+#if defined(XLANG_ENABLE_FFI) && FFI_CLOSURES
+	if (_state->callbacks.size() >= 128) throw std::runtime_error("retained C callback limit exceeded");
+	std::unique_ptr<callback_trampoline> trampoline;
+	if (deferred)
+	{
+		callback.callback = [state = _state.get(), serial = *deferred](std::span<const foreign_value> arguments) -> foreign_value {
+			std::size_t text_remaining = 65536;
+			const auto check = [&](const auto &self, const foreign_value &item) -> void {
+				if (item.text.size() > text_remaining) throw std::runtime_error("deferred C callback arguments exceed size limit");
+				text_remaining -= item.text.size();
+				for (const auto &field : item.fields) self(self, field);
+			};
+			for (const auto &item : arguments) check(check, item);
+			const std::lock_guard lock(state->event_mutex);
+			if (state->events.size() >= 128) throw std::runtime_error("too many deferred C callback events");
+			state->events.push_back({serial, {arguments.begin(), arguments.end()}});
+			return {};
+		};
+		trampoline = std::make_unique<callback_trampoline>(std::move(type), std::move(callback), [] { return true; },
+			[state = _state.get()](std::exception_ptr error) {
+				const std::lock_guard lock(state->event_mutex);
+				if (!state->event_failure) state->event_failure = std::move(error);
+			});
+	}
+	else
+	{
+		trampoline = std::make_unique<callback_trampoline>(std::move(type), std::move(callback),
+			[state = _state.get()] {
+				return state->owner == std::this_thread::get_id() && state->calling && !state->calling->error();
+			}, [state = _state.get()](std::exception_ptr error) {
+				if (state->calling) state->calling->remember_failure(std::move(error));
+			});
+	}
+	const auto address = trampoline->code();
+	_state->callbacks.emplace(address, std::move(trampoline));
+	return address;
+#else
+	throw std::runtime_error("retained C callbacks require libffi closure support");
+#endif
+}
+
+bool x::foreign_runtime::release_callback(void *address, std::uint64_t serial)
+{
+#if defined(XLANG_ENABLE_FFI) && FFI_CLOSURES
+	const auto found = _state->callbacks.find(address);
+	if (found == _state->callbacks.end()) return false;
+	if (found->second->active()) throw std::runtime_error("cannot release a running C callback");
+	if (serial != 0)
+	{
+		const std::lock_guard lock(_state->event_mutex);
+		std::erase_if(_state->events, [serial](const auto &event) { return event.serial == serial; });
+	}
+	_state->callbacks.erase(found);
+	return true;
+#else
+	return false;
+#endif
+}
+
+std::vector<x::foreign_callback_event> x::foreign_runtime::take_callback_events()
+{
+#if defined(XLANG_ENABLE_FFI) && FFI_CLOSURES
+	const std::lock_guard lock(_state->event_mutex);
+	if (auto failure = std::exchange(_state->event_failure, {})) std::rethrow_exception(failure);
+	return std::exchange(_state->events, {});
+#else
+	return {};
+#endif
+}

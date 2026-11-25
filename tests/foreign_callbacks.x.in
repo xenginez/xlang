@@ -1,0 +1,40 @@
+import "@library@", type=@library_type@ as native;
+import "std.ffi" as ffi;
+import "std.concurrent" as concurrent;
+
+[extern = "native.store_callback"] func store(callback: cptr);
+[extern = "native.invoke_stored"] func invoke(input: int32) -> int32;
+[extern = "native.notify_on_thread"] func notifyOnThread(callback: cptr, input: int32) -> int32;
+
+class Box { var n: int32; construct(n: int32) { this.n = n; } public func value() -> int32 { return this.n; } }
+
+func retainAdder() -> cptr {
+	var data = Box(12);
+	return ffi.retain(func([data], input: int32) -> int32 {
+		if (input == 17) { throw 17; }
+		return data.value() + input;
+	});
+}
+
+func async main() -> int32 {
+	if (!ffi.callbacksAvailable()) { return 1; }
+	var pointer = retainAdder();
+	defer { store(null); ffi.release(pointer); }
+	store(pointer);
+	foreach (index : 0..256) { var discarded = new byte[](2048); }
+	if (invoke(30) != 42) { return 2; }
+	try { invoke(17); return 3; }
+	catch (error: int32) { if (error != 17) { return 4; } }
+	store(null);
+	if (!ffi.release(pointer) || ffi.release(pointer) || invoke(0) != -1) { return 5; }
+	pointer = null;
+	try { ffi.retainDeferred(func() -> int32 { return 0; }); return 6; }
+	catch (error: string) { if (error != "deferred C callbacks must return void") { return 7; } }
+	var channel = concurrent.Channel<int32>(2);
+	var event = ffi.retainDeferred(func([channel], input: int32, text: string) {
+		if (text != "copied" || !channel.trySend(input)) { throw "invalid callback notification"; }
+	});
+	defer { ffi.release(event); }
+	if (notifyOnThread(event, 40) != 0 || notifyOnThread(event, 2) != 0) { return 8; }
+	return await channel.receive() + await channel.receive();
+}

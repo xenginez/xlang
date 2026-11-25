@@ -32,6 +32,7 @@ func main() {
 | `std.concurrent` | 协作式任务组合、有界 `Channel<T>`，以及按输入顺序返回结果的 `parallelMapOrdered` |
 | `std.net` | 主机名解析、TCP、UDP 和 TLS 客户端套接字，提供可取消的异步建连与收发 |
 | `std.http` | HTTP/HTTPS 客户端、HTTP/1.1 流式服务端和 WebSocket 客户端与服务端 |
+| `std.ffi` | 保留 C 回调、将其他线程的 C 通知交给原 VM、释放回调绑定 |
 | `std.runtime` | 在原 VM 内替换经过校验的兼容模块代码 |
 
 ## 输入、错误和资源

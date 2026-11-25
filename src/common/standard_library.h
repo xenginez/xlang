@@ -8,7 +8,7 @@
 namespace x
 {
 	enum class standard_type { void_, bool_, int32_, int64_, float64_, string_, bytes, strings, datagram, signal, any_task,
-		http_response, worker_function, worker_result, object_, process_capture, gc_statistics };
+		http_response, worker_function, worker_result, object_, process_capture, gc_statistics, cptr_ };
 
 	enum class standard_function : std::uint32_t
 	{
@@ -42,6 +42,7 @@ namespace x
 		fs_watch_available, fs_watch_open, fs_watch_poll, fs_watch_close,
 		process_spawn, process_write, process_stdout, process_stderr, process_wait, process_close_input,
 		process_terminate, process_close,
+		ffi_callbacks_available, ffi_retain_callback, ffi_release_callback,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -209,6 +210,9 @@ namespace x
 		{"processCloseInput", standard_type::void_, {standard_type::int32_}},
 		{"processTerminate", standard_type::bool_, {standard_type::int32_}},
 		{"processClose", standard_type::void_, {standard_type::int32_}},
+		{"ffiCallbacksAvailable", standard_type::bool_, {}},
+		{"ffiRetainCallback", standard_type::cptr_, {standard_type::object_, standard_type::bool_}},
+		{"ffiReleaseCallback", standard_type::bool_, {standard_type::cptr_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";
