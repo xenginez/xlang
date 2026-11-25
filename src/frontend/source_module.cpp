@@ -136,7 +136,8 @@ namespace
 			if (!artifact)
 				if (const auto found = _embedded_artifacts.find(path.lexically_normal()); found != _embedded_artifacts.end())
 					artifact = found->second.get();
-			const auto file = artifact ? key : std::filesystem::canonical(path);
+			const auto bundled = _local_bundles.find(path.lexically_normal());
+			const auto file = artifact || bundled != _local_bundles.end() ? key : std::filesystem::canonical(path);
 			const auto relative = path.lexically_relative(_module_directory);
 			if (relative.empty())
 				throw std::runtime_error("cannot describe the import relative to the module directory");
@@ -154,14 +155,15 @@ namespace
 			std::string template_source;
 			if (!library.exports)
 			{
-				const auto disk_bytes = artifact ? std::vector<std::byte>{} : read_file(file);
-				const auto compiled = artifact ? nullptr : module::load_from_memory(disk_bytes);
+				const auto disk_bytes = artifact || bundled != _local_bundles.end() ? std::vector<std::byte>{} : read_file(file);
+				const auto &bytes = bundled == _local_bundles.end() ? disk_bytes : bundled->second;
+				const auto compiled = artifact ? nullptr : module::load_from_memory(bytes);
 				if (_fingerprint)
 				{
 					if (artifact)
 						_fingerprint->add(module::save_to_memory(*artifact));
 					else
-						_fingerprint->add(disk_bytes);
+						_fingerprint->add(bytes);
 				}
 				if (!artifact)
 					artifact = compiled.get();
@@ -172,6 +174,14 @@ namespace
 					module_interface_reader(*artifact, _export_types, path).exports());
 				library.embedded_paths = read_embedded_import_paths(*artifact);
 				template_source = read_template_source(*artifact);
+				if (!template_source.empty())
+					for (auto &[name, payload] : read_embedded_libraries(*artifact))
+					{
+						const auto location = (path.parent_path() / utf8_path(name)).lexically_normal();
+						const auto [existing, added] = _local_bundles.try_emplace(location, std::move(payload));
+						if (!added && existing->second != payload)
+							throw std::runtime_error("conflicting embedded library '" + name + "'");
+					}
 			}
 			std::vector<std::string> requirements;
 			for (const auto required : {constraint, project_constraint})
@@ -639,6 +649,7 @@ namespace
 		std::size_t _remote_decoded_size = 0;
 		std::map<std::string, remote_library> _remote_libraries;
 		std::map<std::filesystem::path, std::shared_ptr<module>> _embedded_artifacts;
+		std::map<std::filesystem::path, std::vector<std::byte>> _local_bundles;
 		std::set<std::string> _remote_visiting;
 		const module_environment *_environment;
 		build_fingerprint *_fingerprint;

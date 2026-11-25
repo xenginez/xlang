@@ -889,6 +889,23 @@ execute_process(COMMAND "${XC}" remote-bundled.x WORKING_DIRECTORY "${WORK}" RES
 if(NOT compiled STREQUAL "0")
 	message(FATAL_ERROR "Published library with its own embedded graph failed to compile")
 endif()
+file(MAKE_DIRECTORY "${WORK}/installed")
+file(COPY "${WORK}/remote-binary-package.xmod" DESTINATION "${WORK}/installed")
+file(WRITE "${WORK}/local-bundled.x" [==[
+import "./installed/remote-binary-package.xmod", type=module as bundled;
+func main() -> int32 {
+	if (bundled.next() != 41) { return 1; }
+	return bundled.forward(bundled.next());
+}
+]==])
+execute_process(COMMAND "${XC}" local-bundled.x WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE compiled)
+if(NOT compiled STREQUAL "0")
+	message(FATAL_ERROR "Local library with its own embedded graph failed to compile")
+endif()
+execute_process(COMMAND "${X}" run local-bundled.xmod WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE code)
+if(NOT code STREQUAL "42")
+	message(FATAL_ERROR "Local library with its own embedded graph returned ${code}")
+endif()
 file(MAKE_DIRECTORY "${WORK}/published")
 file(COPY "${WORK}/remote-binary-app.xmod" "${WORK}/remote-graph.xmod" "${WORK}/remote-bundled.xmod" DESTINATION "${WORK}/published")
 foreach(app IN ITEMS remote-binary-app remote-package remote-graph remote-bundled)

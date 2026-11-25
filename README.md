@@ -97,6 +97,8 @@ AOT 和 JIT 支持类实例、字段访问、类与接口类型检查和转换�
 
 远程库可用 `import "https://example.com/math.xmod", type=module, version=">=1.2.0,<2.0.0" as math;` 导入。也可在项目依赖中声明 `math = { url = "https://example.com/math.xmod", version = "1.2.3" }`，再用 `type=package` 导入。两种写法都接受可选的 `hash="sha256:<64 位十六进制摘要>"`，校验指定库文件。编译器读取远程库自带的依赖，从重定向后的 URL 下载其余相对路径依赖，并把整条依赖链嵌入输出。远程二进制库使用 xlang 模块依赖，原生库经本地导入。
 
+导入本地的已打包库时，编译器也可读取库内依赖，实例化引用这些依赖的公开泛型。
+
 `xc --library helper.x -o helper.xmod` 可单独编译库模块。库模块包含全局初始化代码，并且无需声明 `main`。
 
 `import "./helper.xmod", type=module as helper;` 导入已编译的库。编译器从源码位置读取库的签名，运行时从导入方 `.xmod` 所在目录查找依赖。发布时保留相对路径布局，并一起提供可执行模块与所有库模块。库可导入其他库，共用的库只初始化一次。运行时在执行入口前检查缺失的依赖、循环和签名不匹配。
