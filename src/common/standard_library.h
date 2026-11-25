@@ -35,6 +35,7 @@ namespace x
 		tcp_shutdown_write, udp_send_async,
 		reload_module,
 		net_resolve_async, tcp_connect_async,
+		fs_read_async, fs_write_async, file_read_async, file_seek_async, file_write_async, file_flush_async, fs_stamp_async,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -162,6 +163,13 @@ namespace x
 		{"netResolveAsync", standard_type::strings, {standard_type::string_, standard_type::int32_}, true},
 		{"tcpConnectAsync", standard_type::int32_,
 			{standard_type::string_, standard_type::int32_, standard_type::int32_}, true},
+		{"fsReadAsync", standard_type::bytes, {standard_type::string_}, true},
+		{"fsWriteAsync", standard_type::void_, {standard_type::string_, standard_type::bytes}, true},
+		{"fileReadAsync", standard_type::bytes, {standard_type::int32_, standard_type::int32_}, true},
+		{"fileSeekAsync", standard_type::void_, {standard_type::int32_, standard_type::int64_}, true},
+		{"fileWriteAsync", standard_type::void_, {standard_type::int32_, standard_type::bytes}, true},
+		{"fileFlushAsync", standard_type::void_, {standard_type::int32_}, true},
+		{"fsStampAsync", standard_type::string_, {standard_type::string_}, true},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

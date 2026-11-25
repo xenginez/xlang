@@ -1,6 +1,7 @@
 #include "async_file_io.h"
 
 #include <algorithm>
+#include <future>
 #include <stdexcept>
 #include <utility>
 
@@ -17,13 +18,60 @@ x::async_file_io::~async_file_io()
 	_changes.notify_all();
 }
 
-std::uint64_t x::async_file_io::submit(std::string path, std::optional<std::string> contents)
+std::uint64_t x::async_file_io::enqueue(operation run, bool report)
 {
 	std::lock_guard lock(_mutex);
 	const auto id = _next_id++;
-	_requests.push_back({id, std::move(path), std::move(contents)});
+	_requests.push_back({id, std::move(run), report});
 	_changes.notify_all();
 	return id;
+}
+
+std::uint64_t x::async_file_io::submit(operation run)
+{
+	return enqueue(std::move(run), true);
+}
+
+x::async_file_io::operation x::async_file_io::text_operation(std::string path, std::optional<std::string> contents)
+{
+	return [path = std::move(path), contents = std::move(contents)]() -> standard_value {
+		try
+		{
+			if (path.find('\0') != std::string::npos)
+				throw std::runtime_error("path contains a NUL byte");
+			const auto file = utf8_path(path);
+			if (contents)
+			{
+				const auto status = std::filesystem::symlink_status(file);
+				if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
+					throw std::runtime_error("expected a regular file destination");
+				if (contents->size() > module::max_file_size)
+					throw std::runtime_error("text exceeds 16 MiB");
+				write_file_atomically(file, std::as_bytes(std::span<const char>(*contents)));
+				return std::monostate{};
+			}
+			if (!std::filesystem::is_regular_file(file))
+				throw std::runtime_error("expected an existing regular file");
+			const auto bytes = read_file(file);
+			const auto *text = bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data());
+			return std::string(text, bytes.size());
+		}
+		catch (const std::exception &error)
+		{
+			throw std::runtime_error(std::string(contents ? "async write failed: " : "async read failed: ") + error.what());
+		}
+	};
+}
+
+x::standard_value x::async_file_io::invoke(operation run)
+{
+	const auto task = std::make_shared<std::packaged_task<standard_value()>>(std::move(run));
+	auto result = task->get_future();
+	enqueue([task]() -> standard_value {
+		(*task)();
+		return std::monostate{};
+	}, false);
+	return result.get();
 }
 
 bool x::async_file_io::discard_pending(std::uint64_t id)
@@ -69,33 +117,16 @@ void x::async_file_io::work()
 		completion result{item.id, {}};
 		try
 		{
-			if (item.path.find('\0') != std::string::npos)
-				throw std::runtime_error("path contains a NUL byte");
-			const auto path = utf8_path(item.path);
-			if (item.contents)
-			{
-				const auto status = std::filesystem::symlink_status(path);
-				if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
-					throw std::runtime_error("expected a regular file destination");
-				if (item.contents->size() > module::max_file_size)
-					throw std::runtime_error("text exceeds 16 MiB");
-				write_file_atomically(path, std::as_bytes(std::span<const char>(*item.contents)));
-			}
-			else
-			{
-				if (!std::filesystem::is_regular_file(path))
-					throw std::runtime_error("expected an existing regular file");
-				const auto bytes = read_file(path);
-				const auto *text = bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data());
-				result.text.emplace(text, bytes.size());
-			}
+			result.payload = item.run();
 		}
 		catch (const std::exception &error)
 		{
 			result.failed = true;
-			result.text = std::string(item.contents ? "async write failed: " : "async read failed: ") + error.what();
+			result.payload = std::string(error.what());
 		}
 
+		if (!item.report)
+			continue;
 		lock.lock();
 		_completed.push_back(std::move(result));
 		lock.unlock();

@@ -167,7 +167,7 @@ namespace
 		{
 			module::custom_section::entry contracts{std::string(enum_contracts_section_name), {}};
 			for (const auto &[name, type] : mir.types)
-				if (type->kind == type_kind_t::enum_ && (!mir.entry || !type->imported_enum_module.empty()))
+				if (type->kind == type_kind_t::enum_)
 				{
 					module::write_u32(contracts.data, type_index(*type));
 					module::write_u32(contracts.data, type->imported_enum_module.empty() ? no_module_index

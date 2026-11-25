@@ -74,6 +74,31 @@ namespace
 		return {text.begin(), text.end()};
 	}
 
+	std::string file_stamp(const std::filesystem::path &path)
+	{
+		std::error_code error;
+		const auto missing = [&] {
+			return error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory;
+		};
+		const auto status = std::filesystem::status(path, error);
+		if (missing() || status.type() == std::filesystem::file_type::not_found)
+			return {};
+		if (error)
+			throw std::system_error(error, "cannot inspect watched path");
+		const auto modified = std::filesystem::last_write_time(path, error);
+		if (missing())
+			return {};
+		if (error)
+			throw std::system_error(error, "cannot read watched path timestamp");
+		const auto size = std::filesystem::is_regular_file(status) ? std::filesystem::file_size(path, error) : 0;
+		if (missing())
+			return {};
+		if (error)
+			throw std::system_error(error, "cannot read watched path size");
+		return std::to_string(static_cast<int>(status.type())) + "|" +
+			std::to_string(modified.time_since_epoch().count()) + "|" + std::to_string(size);
+	}
+
 	std::optional<std::string> environment(const std::string &name)
 	{
 		if (name.empty() || name.find('=') != std::string::npos || name.find('\0') != std::string::npos)
@@ -194,14 +219,14 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::regex_matches: return regex_matches(text(0), text(1));
 	case fn::regex_search: return regex_search(text(0), text(1));
 	case fn::regex_replace: return regex_replace(text(0), text(1), text(2));
-	case fn::fs_read:
+	case fn::fs_read: case fn::fs_read_async:
 	{
 		auto bytes = read_file(path(0));
 		if (bytes.size() > 1024 * 1024)
 			throw std::runtime_error("file exceeds byte array size limit");
 		return bytes;
 	}
-	case fn::fs_write:
+	case fn::fs_write: case fn::fs_write_async:
 		write_file_atomically(path(0), std::get<std::vector<std::byte>>(arguments[1]));
 		return {};
 	case fn::fs_exists: return std::filesystem::exists(path(0));
@@ -238,11 +263,12 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::path_is_absolute: return path(0).is_absolute();
 	case fn::file_open_read: return _files.open_read(path(0));
 	case fn::file_open_write: return _files.open_write(path(0), std::get<bool>(arguments[1]));
-	case fn::file_read: return _files.read(integer(0), integer(1));
-	case fn::file_seek: _files.seek(integer(0), std::get<std::int64_t>(arguments[1])); return {};
-	case fn::file_write: _files.write(integer(0), std::get<std::vector<std::byte>>(arguments[1])); return {};
-	case fn::file_flush: _files.flush(integer(0)); return {};
+	case fn::file_read: case fn::file_read_async: return _files.read(integer(0), integer(1));
+	case fn::file_seek: case fn::file_seek_async: _files.seek(integer(0), std::get<std::int64_t>(arguments[1])); return {};
+	case fn::file_write: case fn::file_write_async: _files.write(integer(0), std::get<std::vector<std::byte>>(arguments[1])); return {};
+	case fn::file_flush: case fn::file_flush_async: _files.flush(integer(0)); return {};
 	case fn::file_close: _files.close(integer(0)); return {};
+	case fn::fs_stamp_async: return file_stamp(path(0));
 	case fn::current_directory: return path_text(std::filesystem::current_path());
 	case fn::environment_has: return environment(text(0)).has_value();
 	case fn::environment_get:

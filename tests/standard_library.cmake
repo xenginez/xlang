@@ -932,3 +932,62 @@ func main() -> int32 { return math.answer(); }
 ]=])
 expect_command(0 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_STDLIB_DIR=${work}/stdlib-override" "${XC}" override.x)
 expect_command(42 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_STDLIB_DIR=${work}/absent" "${X}" run override.xmod)
+file(REMOVE "${work}/watch-target")
+file(WRITE "${work}/async-files.x" [=[
+import "std.fs" as fs;
+var changes = 0;
+
+func async changeFile() {
+	await fs.writeTextAsync("watch-target", "created");
+	while (changes < 1) { yield; }
+	await fs.writeTextAsync("watch-target", "updated with more bytes");
+	while (changes < 2) { yield; }
+	fs.remove("watch-target");
+}
+
+func async main() -> int32 {
+	var data: byte[] = [0, 7, 255];
+	var storing = fs.writeBytesAsync("typed-async.bin", data);
+	data[1] = 99;
+	await storing;
+	var stored = await fs.readBytesAsync("typed-async.bin");
+	if (len(stored) != 3 || stored[0] != 0 || stored[1] != 7 || stored[2] != 255) { return 1; }
+
+	var writer = fs.openWrite("async-stream.bin");
+	var writingFirst = writer.writeAsync([12, 34]);
+	var writingLast = writer.writeAsync([56]);
+	var flush = writer.flushAsync();
+	writer.close();
+	await writingFirst;
+	await writingLast;
+	await flush;
+	var reader = fs.openRead("async-stream.bin");
+	var partial = reader.readAsync(2);
+	var reset = reader.seekAsync(0);
+	var whole = reader.readAsync(10);
+	reader.close();
+	var part = await partial;
+	await reset;
+	var all = await whole;
+	if (len(part) != 2 || part[0] != 12 || part[1] != 34 ||
+		len(all) != 3 || all[0] != 12 || all[2] != 56) { return 2; }
+
+	var changing = changeFile();
+	foreach (event : fs.watch("watch-target", 1)) {
+		if (event.path != "watch-target") { return 3; }
+		if (changes == 0 && event.kind != fs.ChangeKind.Created) { return 4; }
+		if (changes == 1 && event.kind != fs.ChangeKind.Modified) { return 5; }
+		if (changes == 2 && event.kind != fs.ChangeKind.Deleted) { return 6; }
+		changes++;
+		if (changes == 3) { break; }
+	}
+	await changing;
+	try {
+		await fs.readBytesAsync("watch-target");
+		return 7;
+	} catch (error: string) {}
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" async-files.x)
+expect_command(42 "^$" "^$" "${X}" run async-files.xmod)

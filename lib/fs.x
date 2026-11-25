@@ -1,10 +1,15 @@
 import "std.internal" as host;
 import "std.encoding" as encoding;
+import "std.async" as tasks;
 
 public func readBytes(path: string) -> byte[] { return host.fsRead(path); }
 public func writeBytes(path: string, data: byte[]) { host.fsWrite(path, data); }
 public func readText(path: string) -> string { return encoding.decodeUtf8(readBytes(path)); }
 public func writeText(path: string, text: string) { writeBytes(path, encoding.encodeUtf8(text)); }
+public func readBytesAsync(path: string) -> task<byte[]> { return host.fsReadAsync(path); }
+public func writeBytesAsync(path: string, data: byte[]) -> task<void> { return host.fsWriteAsync(path, data); }
+public func async readTextAsync(path: string) -> string { return encoding.decodeUtf8(await readBytesAsync(path)); }
+public func writeTextAsync(path: string, text: string) -> task<void> { return writeBytesAsync(path, encoding.encodeUtf8(text)); }
 public func exists(path: string) -> bool { return host.fsExists(path); }
 public func isFile(path: string) -> bool { return host.fsIsFile(path); }
 public func isDirectory(path: string) -> bool { return host.fsIsDirectory(path); }
@@ -27,7 +32,9 @@ public class FileReader {
 	private construct(handle: int32) { this.handle = handle; }
 	public func static open(path: string) -> FileReader { return FileReader(host.fileOpenRead(path)); }
 	public func read(maximum: int32) -> byte[] { return host.fileRead(this.handle, maximum); }
+	public func readAsync(maximum: int32) -> task<byte[]> { return host.fileReadAsync(this.handle, maximum); }
 	public func seek(offset: int64) { host.fileSeek(this.handle, offset); }
+	public func seekAsync(offset: int64) -> task<void> { return host.fileSeekAsync(this.handle, offset); }
 	public func closed() -> bool { return this.handle == 0; }
 	public func close() {
 		var handle = this.handle;
@@ -43,7 +50,9 @@ public class FileWriter {
 		return FileWriter(host.fileOpenWrite(path, append));
 	}
 	public func write(data: byte[]) { host.fileWrite(this.handle, data); }
+	public func writeAsync(data: byte[]) -> task<void> { return host.fileWriteAsync(this.handle, data); }
 	public func flush() { host.fileFlush(this.handle); }
+	public func flushAsync() -> task<void> { return host.fileFlushAsync(this.handle); }
 	public func closed() -> bool { return this.handle == 0; }
 	public func close() {
 		var handle = this.handle;
@@ -55,3 +64,23 @@ public class FileWriter {
 public func openRead(path: string) -> FileReader { return FileReader.open(path); }
 public func openWrite(path: string) -> FileWriter { return FileWriter.open(path, false); }
 public func openAppend(path: string) -> FileWriter { return FileWriter.open(path, true); }
+
+public enum ChangeKind { Created, Modified, Deleted }
+public struct FileChange { path: string; kind: ChangeKind; }
+
+public func async generator watch(path: string, intervalMilliseconds: int32) -> FileChange {
+	if (intervalMilliseconds <= 0) { throw "file watch interval must be positive"; }
+	var previous = await host.fsStampAsync(path);
+	while (true) {
+		var pause = tasks.sleep(intervalMilliseconds);
+		defer { tasks.cancel(pause); }
+		await pause;
+		var current = await host.fsStampAsync(path);
+		if (current == previous) { continue; }
+		var kind = ChangeKind.Modified;
+		if (previous == "") { kind = ChangeKind.Created; }
+		else if (current == "") { kind = ChangeKind.Deleted; }
+		previous = current;
+		yield FileChange(path, kind);
+	}
+}

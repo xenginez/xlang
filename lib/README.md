@@ -22,7 +22,7 @@ func main() {
 | `std.container` | `List<T>`、`Stack<T>`、`Queue<T>` 和按插入顺序遍历的 `StringMap<T>`。`List.toArray` 返回副本 |
 | `std.json` | `parse`、`encode`、类型化访问和 `Value` 工厂。数字通过 `numberText` 保存原始精度和表示 |
 | `std.regex` | `matches` 完整匹配、`search` 查找、`replaceAll` 字面替换 |
-| `std.fs` | 字节和 UTF-8 文本读写、分段文件流、路径处理、目录枚举、元数据查询、创建目录和删除单个路径 |
+| `std.fs` | 同步和异步字节读写、UTF-8 文本、分段文件流、路径处理、目录枚举和路径变更监听 |
 | `std.os` | 平台、架构、工作目录和环境变量查询 |
 | `std.time` | Unix 毫秒时间、单调纳秒时间、异步休眠和毫秒换算 |
 | `std.processing` | `currentId` 和 `run(executable, arguments)`。直接启动指定可执行文件并等待退出，返回退出码 |
@@ -110,3 +110,8 @@ func async main() {
 ```sh
 ctest --test-dir build -C Debug -R xlang.standard_library --output-on-failure
 ```
+## 异步文件与路径监听
+
+- `readBytesAsync`、`writeBytesAsync`、`readTextAsync` 和 `writeTextAsync` 返回任务。异步写入在提交时复制字节。已排队的操作可以通过 `std.async.cancel` 取消。
+- `FileReader` 提供 `readAsync` 和 `seekAsync`，`FileWriter` 提供 `writeAsync` 和 `flushAsync`。同一 VM 中，异步流操作与同步关闭按提交顺序执行。
+- `foreach (change : fs.watch(path, intervalMilliseconds))` 读取路径的创建、修改和删除事件。监听在首次迭代时建立基线，按间隔检查指定路径的元数据。两次检查之间的多次变更可能合并为一次事件。

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -2105,19 +2106,24 @@ namespace
 
 		void submit_file_task(std::uint32_t type_index, bool write)
 		{
-			constexpr std::size_t max_pending_tasks = 32;
-			if (_file_tasks.size() >= max_pending_tasks)
-				invalid("too many pending async file operations");
 			std::optional<std::string> contents;
 			if (write)
 				contents.emplace(pop_as<string_value>().text());
 			auto path = std::string(pop_as<string_value>().text());
+			submit_file_task(type_index, async_file_io::text_operation(std::move(path), std::move(contents)));
+		}
+
+		void submit_file_task(std::uint32_t type_index, async_file_io::operation run)
+		{
+			constexpr std::size_t max_pending_tasks = 32;
+			if (_file_tasks.size() >= max_pending_tasks)
+				invalid("too many pending async file operations");
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			if (!_file_io)
 				_file_io = std::make_unique<async_file_io>();
+			_file_tasks.emplace(_file_io->submit(std::move(run)), task);
 			_pending_tasks.insert(task);
-			_file_tasks.emplace(_file_io->submit(std::move(path), std::move(contents)), task);
 			push(task);
 		}
 
@@ -2128,11 +2134,8 @@ namespace
 			for (const auto &result : _file_io->take_completed())
 			{
 				const auto task = _file_tasks.find(result.id);
-				std::optional<value> payload;
-				if (result.text)
-				{
-					payload = string_value{allocate_string(*result.text)};
-				}
+				const auto type = task_layout(_module, task->second->type_index).result;
+				auto payload = std::visit([&](const auto &item) { return standard_result_value(item, type); }, result.payload);
 				finish_task(task->second, std::move(payload),
 					result.failed ? task_status::failed : task_status::finished);
 				_file_tasks.erase(task);
@@ -3559,11 +3562,18 @@ namespace
 			standard_value result;
 			try
 			{
+				const auto args = std::span(arguments).first(signature.size());
 				if (standard_functions[id].asynchronous)
 				{
-					const auto args = std::span(arguments).first(signature.size());
 					if (function == standard_function::http_request)
 						submit_http_task(type_index, args);
+					else if (function >= standard_function::fs_read_async && function <= standard_function::fs_stamp_async)
+					{
+						std::vector<standard_value> copied(std::make_move_iterator(args.begin()), std::make_move_iterator(args.end()));
+						submit_file_task(type_index, [this, function, copied = std::move(copied)]() mutable {
+							return _standard_library.invoke(function, copied);
+						});
+					}
 					else
 						submit_socket_task(function, type_index, args);
 					return;
@@ -3572,8 +3582,11 @@ namespace
 					check_socket_write(std::get<std::int32_t>(arguments[0]));
 				if (function == standard_function::reload_module)
 					result = reload_module(std::get<std::string>(arguments[0]));
+				else if (_file_io && ((function >= standard_function::file_open_read && function <= standard_function::file_close) ||
+					function == standard_function::fs_read || function == standard_function::fs_write))
+					result = _file_io->invoke([this, function, args] { return _standard_library.invoke(function, args); });
 				else
-					result = _standard_library.invoke(function, std::span(arguments).first(signature.size()));
+					result = _standard_library.invoke(function, args);
 			}
 			catch (const std::runtime_error &error)
 			{
