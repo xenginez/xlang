@@ -1,5 +1,6 @@
 import "std.internal" as host;
 import "std.fs" as fs;
+import "std.async" as tasks;
 
 public func reload(path: string) -> bool { return host.reloadModule(path); }
 
@@ -9,15 +10,42 @@ public struct ReloadEvent {
 	error: string;
 }
 
+func applyWatchedReload(target: string, onEvent: func(ReloadEvent)) {
+	var changed = false;
+	var failure = "";
+	try { changed = reload(target); }
+	catch (error: string) { failure = error; }
+	onEvent(ReloadEvent(target, changed, failure));
+}
+
+func matchesWatchedFile(path: string, target: string) -> bool {
+	if (path == target) { return true; }
+	try { return fs.canonical(path) == fs.canonical(target); }
+	catch (error: string) { return false; }
+}
+
 public func async watchReload(path: string, intervalMilliseconds: int32, onEvent: func(ReloadEvent)) {
+	if (intervalMilliseconds <= 0) { throw "file watch interval must be positive"; }
 	var target = fs.absolute(path);
+	var directory = fs.parent(target);
+	if (fs.directoryWatchAvailable() && fs.isDirectory(directory)) {
+		var watcher = fs.openDirectoryWatcher(directory);
+		defer { watcher.close(); }
+		while (true) {
+			var pause = tasks.sleep(intervalMilliseconds);
+			defer { tasks.cancel(pause); }
+			await pause;
+			foreach (change : watcher.poll()) {
+				if (change.kind == fs.ChangeKind.Deleted || !matchesWatchedFile(change.path, target) || !fs.isFile(target)) {
+					continue;
+				}
+				applyWatchedReload(target, onEvent);
+				break;
+			}
+		}
+	}
 	foreach (change : fs.watch(target, intervalMilliseconds)) {
-		if (change.kind == fs.ChangeKind.Deleted) { continue; }
-		var changed = false;
-		var failure = "";
-		try { changed = reload(target); }
-		catch (error: string) { failure = error; }
-		onEvent(ReloadEvent(target, changed, failure));
+		if (change.kind != fs.ChangeKind.Deleted) { applyWatchedReload(target, onEvent); }
 	}
 }
 

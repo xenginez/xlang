@@ -212,7 +212,7 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 
 类字段可重新排序，也可增加类型支持默认值的可变字段。现有对象按字段名迁移并保留身份和循环引用，新字段在这些对象上取类型默认值。重载后新建的对象执行新版构造函数。已有字段须保留原类型和可变性。
 
-`std.runtime.watchReload(path, intervalMilliseconds, onEvent)` 启动可取消的后台任务。它从进程当前目录解析相对路径，在替换文件创建或修改后尝试重载。每次尝试都会向回调传递 `ReloadEvent`，其中包含是否应用了新版本以及失败时的错误消息。
+`std.runtime.watchReload(path, intervalMilliseconds, onEvent)` 启动可取消的后台任务。它从进程当前目录解析相对路径，在替换文件创建或修改后尝试重载。Windows 和 Linux 上会优先读取原生目录事件，其余环境通过文件元数据检查变更。每次尝试向回调传递 `ReloadEvent`，其中包含是否应用了新版本和错误消息。
 
 `std.runtime.collectionStats()` 返回当前 VM 的 GC 指标，包括新生代和老年代节点数、各类收集次数、回收和移动的节点数、移动字节数，以及最近和最长的停顿时长。停顿时长以纳秒计。
 

@@ -286,10 +286,15 @@ func async main() -> int32 {
 	var watching = runtime.watchReload(path, 3, notify);
 	defer { tasks.cancel(watching); }
 	await tasks.sleep(30);
+	await fs.writeTextAsync("watched-unrelated.tmp", "ignore");
+	fs.remove("watched-unrelated.tmp");
+	await tasks.sleep(25);
+	if (events != 0) { return 12; }
 	await fs.writeTextAsync(path, "damaged image");
 	if (!await waitForEvent(1) || applied || failure == "" || code() != 2) { return 1; }
 	await fs.writeBytesAsync(path, await fs.readBytesAsync("watched-new.xmod"));
-	if (!await waitForEvent(2) || !applied || failure != "" || code() != 42) { return 3; }
+	for (var attempt = 0; attempt < 200 && code() != 42; attempt++) { await tasks.sleep(5); }
+	if (code() != 42 || failure != "") { return 3; }
 	if (!tasks.cancel(watching)) { return 4; }
 	try { await watching; return 5; }
 	catch (error: string) { if (error != "task cancelled") { return 6; } }
