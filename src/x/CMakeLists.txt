@@ -3,7 +3,7 @@ target_link_libraries(xlang_loader PUBLIC xlang_module)
 
 add_library(xlang_runtime STATIC ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
 	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp
-	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp
+	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp ../runtime/standard_time.cpp
 	../runtime/parallel_workers.cpp ../runtime/parallel_shared.cpp)
 add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
 target_link_libraries(xlang_native PRIVATE xlang_module)

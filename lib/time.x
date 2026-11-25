@@ -17,6 +17,25 @@ public struct DateTime {
 	offsetMinutes: int32;
 }
 
+public struct LocalDateTime {
+	year: int32;
+	month: int32;
+	day: int32;
+	hour: int32;
+	minute: int32;
+	second: int32;
+	millisecond: int32;
+}
+
+public struct ZonedDateTime {
+	local: LocalDateTime;
+	zone: string;
+	offsetSeconds: int32;
+	unixMilliseconds: int64;
+}
+
+public enum LocalTimeChoice { Reject, Earlier, Later }
+
 var const dayMilliseconds: int64 = 86400000;
 var const maximumTimestamp: int64 = 9223372036854775807;
 var const minimumTimestamp: int64 = -9223372036854775808;
@@ -88,13 +107,17 @@ func millisecondsInDay(date: DateTime) -> int64 {
 	return cast<int64>((date.hour * 3600 + date.minute * 60 + date.second) * 1000 + date.millisecond);
 }
 
-public func fromUnixMilliseconds(timestamp: int64, offsetMinutes: int32) -> DateTime {
+func calendarAtOffset(timestamp: int64, offset: int64, offsetMinutes: int32) -> DateTime {
 	var days = floorDivide(timestamp, dayMilliseconds);
 	var milliseconds = timestamp % dayMilliseconds;
 	if (milliseconds < 0) { milliseconds += dayMilliseconds; }
-	milliseconds += offsetMilliseconds(offsetMinutes);
+	milliseconds += offset;
 	var carry = floorDivide(milliseconds, dayMilliseconds);
 	return civilDate(days + carry, milliseconds - carry * dayMilliseconds, offsetMinutes);
+}
+
+public func fromUnixMilliseconds(timestamp: int64, offsetMinutes: int32) -> DateTime {
+	return calendarAtOffset(timestamp, offsetMilliseconds(offsetMinutes), offsetMinutes);
 }
 
 public func toUnixMilliseconds(date: DateTime) -> int64 {
@@ -122,4 +145,23 @@ public func weekday(date: DateTime) -> int32 {
 public func addDays(date: DateTime, days: int32) -> DateTime {
 	offsetMilliseconds(date.offsetMinutes);
 	return civilDate(localDays(date) + cast<int64>(days), millisecondsInDay(date), date.offsetMinutes);
+}
+
+public func timeZonesAvailable() -> bool { return host.timeZoneAvailable(); }
+
+public func zonedFromUnixMilliseconds(timestamp: int64, zone: string) -> ZonedDateTime {
+	var offset = host.timeZoneOffset(timestamp, zone);
+	var date = calendarAtOffset(timestamp, cast<int64>(offset) * 1000, 0);
+	var local = LocalDateTime(date.year, date.month, date.day, date.hour, date.minute, date.second, date.millisecond);
+	return ZonedDateTime(local, zone, offset, timestamp);
+}
+
+public func zonedFromLocal(local: LocalDateTime, zone: string, choice: LocalTimeChoice) -> ZonedDateTime {
+	var date = DateTime(local.year, local.month, local.day, local.hour, local.minute, local.second, local.millisecond, 0);
+	var timestamp = host.timeZoneResolve(toUnixMilliseconds(date), zone, cast<int32>(choice));
+	return zonedFromUnixMilliseconds(timestamp, zone);
+}
+
+public func zonedFromLocal(local: LocalDateTime, zone: string) -> ZonedDateTime {
+	return zonedFromLocal(local, zone, LocalTimeChoice.Reject);
 }

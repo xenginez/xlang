@@ -24,6 +24,7 @@
 #include "standard_http.h"
 #include "standard_process.h"
 #include "standard_regex.h"
+#include "standard_time.h"
 
 namespace
 {
@@ -310,6 +311,9 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::monotonic_time:
 		return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 			std::chrono::steady_clock::now().time_since_epoch()).count());
+	case fn::time_zone_available: return time_zone_database_available();
+	case fn::time_zone_offset: return time_zone_offset(std::get<std::int64_t>(arguments[0]), text(1));
+	case fn::time_zone_resolve: return resolve_local_time(std::get<std::int64_t>(arguments[0]), text(1), integer(2));
 	case fn::thread_id: return thread_id();
 	case fn::cpu_count: return static_cast<std::int32_t>(std::max(1u, std::thread::hardware_concurrency()));
 	case fn::process_id: return current_process_id();

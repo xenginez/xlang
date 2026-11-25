@@ -1154,6 +1154,34 @@ func main() -> int32 {
 expect_command(0 "^$" "^$" "${XC}" calendar.x)
 expect_command(42 "^$" "^$" "${X}" run calendar.xmod)
 
+file(WRITE "${work}/time_zones.x" [=[
+import "./compiled/time.xmod", type=module as time;
+func main() -> int32 {
+	var local = time.LocalDateTime(1969, 12, 31, 23, 59, 59, 999);
+	var utc = time.zonedFromLocal(local, "Etc/UTC");
+	if (utc.local != local || utc.unixMilliseconds != -1 || utc.offsetSeconds != 0) { return 1; }
+	if (!time.timeZonesAvailable()) { return 42; }
+	var fall = time.LocalDateTime(2024, 11, 3, 1, 30, 0, 123);
+	var first = time.zonedFromLocal(fall, "America/New_York", time.LocalTimeChoice.Earlier);
+	var second = time.zonedFromLocal(fall, "America/New_York", time.LocalTimeChoice.Later);
+	if (first.unixMilliseconds != 1730611800123 || first.offsetSeconds != -14400 || first.local != fall) { return 2; }
+	if (second.unixMilliseconds != 1730615400123 || second.offsetSeconds != -18000 || second.local != fall) { return 3; }
+	if (time.zonedFromUnixMilliseconds(second.unixMilliseconds, second.zone) != second) { return 4; }
+	try { time.zonedFromLocal(fall, "America/New_York"); return 5; }
+	catch (error: string) { if (error != "local time is ambiguous in time zone: America/New_York") { return 6; } }
+	var gap = time.LocalDateTime(2024, 3, 10, 2, 30, 0, 0);
+	try { time.zonedFromLocal(gap, "America/New_York", time.LocalTimeChoice.Later); return 7; }
+	catch (error: string) { if (error != "local time does not exist in time zone: America/New_York") { return 8; } }
+	var other = time.zonedFromUnixMilliseconds(1704067200000, "Asia/Kathmandu");
+	if (other.local != time.LocalDateTime(2024, 1, 1, 5, 45, 0, 0) || other.offsetSeconds != 20700) { return 9; }
+	try { time.zonedFromUnixMilliseconds(0, "Missing/Zone"); return 10; }
+	catch (error: string) { if (error != "unknown IANA time zone: Missing/Zone") { return 11; } }
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" time_zones.x)
+expect_command(42 "^$" "^$" "${X}" run time_zones.xmod)
+
 if(DEFINED PROCESS_FIXTURE)
 	file(TO_CMAKE_PATH "${PROCESS_FIXTURE}" executable)
 	set(process_fixture [=[

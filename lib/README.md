@@ -145,6 +145,8 @@ ctest --test-dir build -C Debug -R xlang.standard_library --output-on-failure
 
 `std.time.DateTime` 保存公历日期、本地时分秒和毫秒，以及显式的 UTC 偏移分钟数。`fromUnixMilliseconds` 和 `toUnixMilliseconds` 在日期与有符号的 Unix 毫秒之间转换。`addDays` 保留一天内的时间与偏移，`daysInMonth` 和 `isLeapYear` 适用公历闰年规则。`weekday` 从周一的 1 到周日的 7。
 
+`zonedFromUnixMilliseconds(timestamp, zone)` 按 IANA 时区名称转换瞬时，返回本地日历时间、Unix 毫秒和精确到秒的 UTC 偏移。`zonedFromLocal(local, zone)` 将 `LocalDateTime` 转换为瞬时，并报告夏令时造成的重复或不存在的本地时间。重复时间可传入 `LocalTimeChoice.Earlier` 或 `LocalTimeChoice.Later` 选择，跳过的本地时间会抛出异常。`timeZonesAvailable()` 查询宿主时区数据库，UTC 转换始终可用。
+
 ## 子进程管道
 
 `std.processing.capture(executable, arguments, standardInput)` 通过标准输入管道发送字节，并分别读取标准输出和标准错误。进程退出后返回 `ProcessResult`，其中包含退出码和两个字节数组。`captureAsync` 在独立 worker 中执行同一操作。每条输出流最多捕获 1 MiB。
