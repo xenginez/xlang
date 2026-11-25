@@ -59,6 +59,10 @@ namespace x
 		self_await,
 		negative_sleep,
 		unobserved_task_exception,
+		generator_type,
+		generator_busy,
+		generator_yield,
+		generator_close,
 		integer_overflow_base = 0x100
 	};
 
@@ -84,6 +88,7 @@ namespace x
 	inline constexpr std::uint64_t jit_object_type_base = 0x30000000;
 	inline constexpr std::uint64_t jit_enum_type_base = 0x40000000;
 	inline constexpr std::uint64_t jit_task_type_base = 0x50000000;
+	inline constexpr std::uint64_t jit_generator_type_base = 0x60000000;
 
 	struct jit_aggregate_view
 	{

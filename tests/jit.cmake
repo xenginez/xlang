@@ -419,6 +419,10 @@ expect_command(0 "" "^$" "${XC}" "${CMAKE_CURRENT_LIST_DIR}/native_async_methods
 expect_command(42 "" "^$" "${X}" run async-methods.xmod)
 expect_command(42 "" "^$" "${X}" run --jit-only async-methods.xmod)
 
+expect_command(0 "" "^$" "${XC}" "${CMAKE_CURRENT_LIST_DIR}/native_generators.x" -o generators.xmod)
+expect_command(42 "" "^$" "${X}" run generators.xmod)
+expect_command(42 "" "^$" "${X}" run --jit-only generators.xmod)
+
 file(WRITE "${work}/unobserved-task.x" [=[
 func async fail() { throw "background"; }
 func main() { fail(); }

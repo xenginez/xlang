@@ -153,7 +153,10 @@ namespace
 		case op::newtuple_: return stack_effect{static_cast<int>(inst.extra), 1};
 		case op::newclosure_: return stack_effect{static_cast<int>(inst.literal), 1};
 		case op::call_indirect_: return stack_effect{static_cast<int>(inst.extra) + 1, static_cast<int>(inst.literal)};
-		case op::spawn_task_: case op::spawn_method_: return stack_effect{static_cast<int>(inst.literal), 1};
+		case op::spawn_task_: case op::spawn_method_: case op::new_generator_: case op::new_async_generator_:
+			return stack_effect{static_cast<int>(inst.literal), 1};
+		case op::next_generator_: case op::generator_current_: return stack_effect{1, 1};
+		case op::yield_generator_: case op::close_generator_: return stack_effect{1, 0};
 		case op::await_typed_task_: return stack_effect{1, static_cast<int>(inst.literal)};
 		case op::sleep_task_: return stack_effect{1, 1};
 		case op::yield_task_: return stack_effect{0, 0};
@@ -280,7 +283,8 @@ namespace
 				return {};
 			if (before.handler >= 0 && (inst.opcode == op::throw_ || inst.opcode == op::call_ ||
 				inst.opcode == op::call_indirect_ || inst.opcode == op::callvirt_ || inst.opcode == op::callinterface_ ||
-				inst.opcode == op::await_typed_task_) &&
+				inst.opcode == op::await_typed_task_ || inst.opcode == op::next_generator_ ||
+				inst.opcode == op::close_generator_) &&
 				before.depth - pop < layout.states[before.handler].depth)
 				return {};
 			switch (inst.opcode)
@@ -291,7 +295,7 @@ namespace
 				continue;
 			case op::throw_:
 				continue;
-			case op::jmp_: case op::jz_:
+			case op::jmp_: case op::jz_: case op::yield_generator_:
 				if (!merge(find_offset(instructions, inst.operand), after))
 					return {};
 				if (inst.opcode == op::jmp_)
@@ -403,6 +407,10 @@ namespace
 		LLVMValueRef sleep_task = nullptr;
 		LLVMValueRef await_task = nullptr;
 		LLVMValueRef yield_task = nullptr;
+		LLVMValueRef create_generator = nullptr;
+		LLVMValueRef resume_generator = nullptr;
+		LLVMValueRef generator_current = nullptr;
+		LLVMValueRef yield_generator = nullptr;
 	};
 
 	class ir_function
@@ -1281,7 +1289,7 @@ namespace
 					LLVMAddCase(dispatch, tag(native_object_type(actual)), target_block);
 					at(target_block);
 					if (spawning)
-						spawn_native_task(target, first, count, extra);
+						create_native_coroutine(target, first, count, extra, false);
 					else
 						invoke(index, top, _calls[target].function, base, base, literal != 0);
 					LLVMBuildBr(builder(), complete);
@@ -1340,11 +1348,41 @@ namespace
 				store(top - 1, pack(matched, basetype_t::bool_));
 				break;
 			}
-			case op::spawn_task_:
+			case op::spawn_task_: case op::new_generator_: case op::new_async_generator_:
 			{
 				const auto count = static_cast<std::uint32_t>(literal);
-				spawn_native_task(arg, top - count, count, extra);
+				create_native_coroutine(arg, top - count, count, extra, operation != op::spawn_task_);
 				break;
+			}
+			case op::next_generator_: case op::close_generator_:
+			{
+				const bool closing = operation == op::close_generator_;
+				const auto base = address(_slots, top - 1);
+				LLVMValueRef args[] = {memory_usage(), base, constant(_i32, closing), _call_result};
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.resume_generator),
+					_support.resume_generator, args, 4, "");
+				finish_invocation(index, top, status, base, !closing);
+				break;
+			}
+			case op::generator_current_:
+			{
+				const auto base = address(_slots, top - 1);
+				LLVMValueRef args[] = {memory_usage(), base, base};
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.generator_current),
+					_support.generator_current, args, 3, "");
+				guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+				break;
+			}
+			case op::yield_generator_:
+			{
+				LLVMValueRef args[] = {memory_usage(), address(_slots, top - 1)};
+				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.yield_generator),
+					_support.yield_generator, args, 2, "");
+				const auto closing = compare(LLVMIntEQ, status, constant(_i32, static_cast<std::uint32_t>(jit_status::generator_close)));
+				guard(LLVMBuildOr(builder(), closing, compare(LLVMIntEQ, status, constant(_i32, 0)), ""), status);
+				store(top - 1, LLVMConstNull(_slot_type));
+				LLVMBuildCondBr(builder(), closing, _blocks[find_offset(_instructions, arg)], _blocks[index + 1]);
+				return;
 			}
 			case op::sleep_task_:
 			{
@@ -1464,14 +1502,16 @@ namespace
 			LLVMBuildBr(builder(), _blocks[index + 1]);
 		}
 
-		void spawn_native_task(std::uint32_t target, std::uint32_t first, std::uint32_t count, std::uint32_t task_type) const
+		void create_native_coroutine(std::uint32_t target, std::uint32_t first, std::uint32_t count,
+			std::uint32_t type_index, bool generator) const
 		{
 			for (std::uint32_t i = 0; i < count; ++i)
 				require_tag(load(first + i), _calls[target].parameter_types[i], jit_status::value_type);
 			const auto base = address(_slots, first);
-			LLVMValueRef args[] = {memory_usage(), _calls[target].function, base, constant(_i32, count),
-				constant(_i32, jit_task_type_base + task_type), base};
-			const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.spawn_task), _support.spawn_task, args, 6, "");
+			const auto function = generator ? _support.create_generator : _support.spawn_task;
+			const auto tag = (generator ? jit_generator_type_base : jit_task_type_base) + type_index;
+			LLVMValueRef args[] = {memory_usage(), _calls[target].function, base, constant(_i32, count), constant(_i32, tag), base};
+			const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(function), function, args, 6, "");
 			guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
 		}
 
@@ -1597,6 +1637,11 @@ namespace
 			if (std::holds_alternative<module::type_section::task_type>(info))
 			{
 				result.type = static_cast<basetype_t>(jit_task_type_base + index);
+				return result;
+			}
+			if (std::holds_alternative<module::type_section::generator_type>(info))
+			{
+				result.type = static_cast<basetype_t>(jit_generator_type_base + index);
 				return result;
 			}
 			if (std::holds_alternative<module::type_section::enum_type>(info))
@@ -1807,6 +1852,15 @@ namespace
 				else if (task.result != no_module_index)
 					throw std::runtime_error("unsupported native timer signature");
 			}
+			else if (instruction.op == op::new_generator_ || instruction.op == op::new_async_generator_)
+			{
+				const auto &generator = std::get<module::type_section::generator_type>(source._type.entries.at(extra).info);
+				types.signature_type(generator.element);
+				const auto &target = function_type(source, instruction.operand);
+				if (!target.results.empty() || target.params.size() > 1024)
+					throw std::runtime_error("unsupported native generator signature");
+				literal = target.params.size();
+			}
 			function.instructions.push_back({offset, instruction.op, instruction.operand, extra, literal});
 		}
 		return function;
@@ -1881,7 +1935,8 @@ namespace
 				continue;
 			functions[index] = read_bytecode_function(source, types, index);
 			for (const auto &instruction : functions[index]->instructions)
-				if (instruction.opcode == op::call_ || instruction.opcode == op::newclosure_ || instruction.opcode == op::spawn_task_)
+				if (instruction.opcode == op::call_ || instruction.opcode == op::newclosure_ || instruction.opcode == op::spawn_task_ ||
+					instruction.opcode == op::new_generator_ || instruction.opcode == op::new_async_generator_)
 					pending.push_back(instruction.operand);
 				else if (instruction.opcode == op::newobj_ && objects.insert(instruction.operand).second)
 				{
@@ -2534,7 +2589,7 @@ namespace
 		return matches;
 	}
 
-	void declare_task_support(LLVMContextRef context, LLVMModuleRef module, native_support &support)
+	void declare_task_support(LLVMContextRef context, LLVMModuleRef module, native_support &support, bool generators)
 	{
 		const auto i32 = LLVMInt32TypeInContext(context);
 		const auto pointer = LLVMPointerTypeInContext(context, 0);
@@ -2548,6 +2603,13 @@ namespace
 		support.sleep_task = function("xlang_native_sleep_task", i32, {pointer, i32, i32, pointer});
 		support.await_task = function("xlang_native_await_task", i32, {pointer, pointer, pointer});
 		support.yield_task = function("xlang_native_yield_task", i32, {pointer});
+		if (generators)
+		{
+			support.create_generator = function("xlang_native_create_generator", i32, {pointer, pointer, pointer, i32, i32, pointer});
+			support.resume_generator = function("xlang_native_resume_generator", i32, {pointer, pointer, i32, pointer});
+			support.generator_current = function("xlang_native_generator_current", i32, {pointer, pointer, pointer});
+			support.yield_generator = function("xlang_native_yield_generator", i32, {pointer, pointer});
+		}
 		const auto copy = function("xlang_native_copy_task_slot", LLVMVoidTypeInContext(context), {pointer, pointer, pointer});
 		support.copy_task_slot = copy;
 		LLVMSetLinkage(copy, LLVMInternalLinkage);
@@ -2598,6 +2660,7 @@ namespace
 		bool constructs_objects = false;
 		bool writes_objects = false;
 		bool uses_tasks = false;
+		bool uses_generators = false;
 		for (const auto &function : functions)
 			if (function)
 			{
@@ -2606,6 +2669,10 @@ namespace
 					if (instruction.opcode == op::spawn_task_ || instruction.opcode == op::spawn_method_ || instruction.opcode == op::await_typed_task_ ||
 						instruction.opcode == op::sleep_task_ || instruction.opcode == op::yield_task_)
 						uses_tasks = true;
+					else if (instruction.opcode == op::new_generator_ || instruction.opcode == op::new_async_generator_ ||
+						instruction.opcode == op::next_generator_ || instruction.opcode == op::close_generator_ ||
+						instruction.opcode == op::yield_generator_ || instruction.opcode == op::generator_current_)
+						uses_generators = true;
 					else if (instruction.opcode == op::throw_)
 						strings.throws = true;
 					else if (instruction.opcode == op::ldelem_ || instruction.opcode == op::ldtuple_)
@@ -2726,6 +2793,7 @@ namespace
 		LLVMBuildRet(builder, LLVMConstInt(boolean, 1, false));
 		LLVMPositionBuilderAtEnd(builder, different);
 		LLVMBuildRet(builder, LLVMConstInt(boolean, 0, false));
+		uses_tasks |= uses_generators;
 		strings.throws |= uses_tasks;
 		if (uses_concat || uses_arrays || writes_arrays || constructs_tuples || constructs_closures || constructs_objects ||
 			writes_objects || uses_tasks)
@@ -2742,7 +2810,7 @@ namespace
 		if (uses_output)
 			strings.print = declare_output(context, module, descriptor, jit);
 		if (uses_tasks)
-			declare_task_support(context, module, strings);
+			declare_task_support(context, module, strings, uses_generators);
 		return strings;
 	}
 
@@ -3046,6 +3114,13 @@ x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 		LLVMAddGlobalMapping(_state->engine, strings.sleep_task, reinterpret_cast<void *>(&xlang_native_sleep_task));
 		LLVMAddGlobalMapping(_state->engine, strings.await_task, reinterpret_cast<void *>(&xlang_native_await_task));
 		LLVMAddGlobalMapping(_state->engine, strings.yield_task, reinterpret_cast<void *>(&xlang_native_yield_task));
+		if (strings.create_generator)
+		{
+			LLVMAddGlobalMapping(_state->engine, strings.create_generator, reinterpret_cast<void *>(&xlang_native_create_generator));
+			LLVMAddGlobalMapping(_state->engine, strings.resume_generator, reinterpret_cast<void *>(&xlang_native_resume_generator));
+			LLVMAddGlobalMapping(_state->engine, strings.generator_current, reinterpret_cast<void *>(&xlang_native_generator_current));
+			LLVMAddGlobalMapping(_state->engine, strings.yield_generator, reinterpret_cast<void *>(&xlang_native_yield_generator));
+		}
 		_state->task_symbols_mapped = true;
 	}
 	const auto address = LLVMGetFunctionAddress(_state->engine, name.c_str());

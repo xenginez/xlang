@@ -59,6 +59,8 @@ AOT 和 JIT 支持类实例、字段访问、类与接口类型检查和转换�
 
 原生入口支持 `async`、`await`、`yield`、异步虚方法与接口方法，以及 `std.async.sleep`。调度器按队列恢复协程，保留挂起的调用栈，并在入口返回后继续运行待处理任务。使用这些指令的 AOT 对象需要链接安装目录中的 `xlang_native_tasks` 静态库。Windows 可用 `cl source.obj xlang_native_tasks.lib`，其他平台可用 `c++ source.o -lxlang_native_tasks -pthread -o app`，并将库目录加入链接搜索路径。
 
+原生调度器也支持同步和异步生成器。`foreach` 可迭代、嵌套或中途退出，显式退出会关闭生成器并执行其清理代码。生成器内的异常传回消费方，异步生成器可等待调度器中的任务。
+
 `xf source.x` 将格式化结果输出到标准输出，`xf --write source.x` 写回文件。`xf --check source.x` 在需要格式化时返回 1，读取或词法错误返回 2。格式化使用制表符缩进，调整常见的行内空格，并保留字符串、注释、UTF-8 BOM 和已有的 LF/CRLF 换行风格。
 
 `xd disasm app.xmod` 离线查看模块的函数、入口、局部变量槽和字节码。`--function N` 按函数索引筛选。指令位置和跳转目标都是从函数字节码开头计算的十进制偏移，包含开头的 4 字节局部变量槽计数。旧模块也可以反汇编，缺少名称的函数用索引标识。

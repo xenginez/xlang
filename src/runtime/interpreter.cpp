@@ -3574,6 +3574,9 @@ namespace
 			case jit_status::enum_member: invalid("integer does not correspond to a member of the enum");
 			case jit_status::task_limit: invalid("native task allocation limit exceeded");
 			case jit_status::task_deadlock: invalid("task deadlock: no task can make progress");
+			case jit_status::generator_type: invalid("invalid generator value or iteration state");
+			case jit_status::generator_busy: invalid("generator is already running");
+			case jit_status::generator_yield: invalid("generator cannot yield here");
 			case jit_status::task_type: invalid("await task does not match its declared type");
 			case jit_status::self_await: invalid("task cannot await itself");
 			case jit_status::negative_sleep: invalid("sleep duration cannot be negative");
