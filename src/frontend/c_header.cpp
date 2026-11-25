@@ -195,14 +195,16 @@ namespace
 }
 #endif
 
-x::c_header_bindings x::bind_c_header(const std::filesystem::path &header)
+x::c_header_bindings x::bind_c_header(const std::filesystem::path &header, std::string_view target)
 {
 #ifdef XLANG_ENABLE_C_HEADERS
 	const std::unique_ptr<void, decltype(&clang_disposeIndex)> index(clang_createIndex(0, 0), clang_disposeIndex);
 	if (!index) throw std::runtime_error("cannot initialize C header parser");
 	const auto path = header.generic_u8string();
-	const char *options[] = {"-x", "c", "-std=c17", "-fno-modules"};
-	const auto parsed = clang_parseTranslationUnit(index.get(), reinterpret_cast<const char *>(path.c_str()), options, 4,
+	const auto target_option = "--target=" + std::string(target);
+	const char *options[] = {"-x", "c", "-std=c17", "-fno-modules", target_option.c_str()};
+	const auto parsed = clang_parseTranslationUnit(index.get(), reinterpret_cast<const char *>(path.c_str()), options,
+		target.empty() ? 4 : 5,
 		nullptr, 0, CXTranslationUnit_SkipFunctionBodies);
 	const std::unique_ptr<std::remove_pointer_t<CXTranslationUnit>, decltype(&clang_disposeTranslationUnit)>
 		unit(parsed, clang_disposeTranslationUnit);

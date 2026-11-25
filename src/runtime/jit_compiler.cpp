@@ -2972,7 +2972,36 @@ namespace
 	}
 }
 
-std::vector<std::byte> x::emit_native_object(const module &source)
+x::compile_target x::select_compile_target(std::string_view requested)
+{
+	if (requested.empty() || requested.find('\0') != std::string_view::npos)
+		throw std::runtime_error("invalid native target triple");
+	const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> normalized(
+		LLVMNormalizeTargetTriple(std::string(requested).c_str()), LLVMDisposeMessage);
+	const std::string_view triple(normalized.get());
+	const auto first = triple.find('-');
+	const auto architecture_name = triple.substr(0, first);
+	arch_t architecture;
+	if (architecture_name == "x86_64" || architecture_name == "amd64") architecture = arch_t::x64;
+	else if (architecture_name == "aarch64" || architecture_name == "arm64") architecture = arch_t::arm64;
+	else if (architecture_name == "mips64" || architecture_name == "mips64el") architecture = arch_t::mips64;
+	else if (architecture_name == "riscv64") architecture = arch_t::risc64;
+	else throw std::runtime_error("unsupported native target architecture: " + std::string(architecture_name));
+	const auto vendor = first == std::string_view::npos ? first : triple.find('-', first + 1);
+	if (vendor == std::string_view::npos) throw std::runtime_error("native target triple requires a platform");
+	const auto system_and_environment = triple.substr(vendor + 1);
+	const auto system = system_and_environment.substr(0, system_and_environment.find('-'));
+	platform_t platform;
+	if (system.starts_with("windows")) platform = platform_t::windows;
+	else if (system.starts_with("darwin") || system.starts_with("macos")) platform = platform_t::macos;
+	else if (system.starts_with("ios")) platform = platform_t::ios;
+	else if (system.starts_with("linux"))
+		platform = system_and_environment.find("-android") == std::string_view::npos ? platform_t::linux : platform_t::android;
+	else throw std::runtime_error("unsupported native target platform: " + std::string(system));
+	return {std::string(triple), architecture, platform};
+}
+
+std::vector<std::byte> x::emit_native_object(const module &source, std::string_view requested_target)
 {
 	const auto entry = module_function_record(source, entry_section_name);
 	if (!entry || !source._import.modules.empty())
@@ -2987,29 +3016,38 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 		(entry_signature.result != basetype_t::int32_ && entry_signature.result != basetype_t::void_))
 		throw std::runtime_error("native entry must take no arguments and return int32 or void");
 
-	static const bool initialized = !LLVMInitializeNativeTarget() && !LLVMInitializeNativeAsmPrinter();
-	if (!initialized)
-		throw std::runtime_error("could not initialize the native LLVM target");
+	static const bool initialized = [] {
+		LLVMInitializeAllTargetInfos();
+		LLVMInitializeAllTargets();
+		LLVMInitializeAllTargetMCs();
+		LLVMInitializeAllAsmPrinters();
+		return true;
+	}();
+	(void)initialized;
 	const std::unique_ptr<LLVMOpaqueContext, decltype(&LLVMContextDispose)> context(LLVMContextCreate(), LLVMContextDispose);
 	const std::unique_ptr<LLVMOpaqueModule, decltype(&LLVMDisposeModule)> module(
 		LLVMModuleCreateWithNameInContext("xlang_aot", context.get()), LLVMDisposeModule);
-	const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> triple(LLVMGetDefaultTargetTriple(), LLVMDisposeMessage);
-	LLVMSetTarget(module.get(), triple.get());
+	const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> host(
+		requested_target.empty() ? LLVMGetDefaultTargetTriple() : nullptr, LLVMDisposeMessage);
+	const auto triple = requested_target.empty() ? std::string(host.get()) : std::string(requested_target);
+	LLVMSetTarget(module.get(), triple.c_str());
 
 	LLVMTargetRef target;
 	char *error = nullptr;
-	if (LLVMGetTargetFromTriple(triple.get(), &target, &error))
+	if (LLVMGetTargetFromTriple(triple.c_str(), &target, &error))
 	{
 		const std::unique_ptr<char, decltype(&LLVMDisposeMessage)> message(error, LLVMDisposeMessage);
 		throw std::runtime_error(std::string("could not find native LLVM target: ") + message.get());
 	}
 	const std::unique_ptr<LLVMOpaqueTargetMachine, decltype(&LLVMDisposeTargetMachine)> machine(
-		LLVMCreateTargetMachine(target, triple.get(), "generic", "", LLVMCodeGenLevelDefault, LLVMRelocPIC,
+		LLVMCreateTargetMachine(target, triple.c_str(), "generic", "", LLVMCodeGenLevelDefault, LLVMRelocPIC,
 			LLVMCodeModelDefault), LLVMDisposeTargetMachine);
 	if (!machine)
 		throw std::runtime_error("could not create a native LLVM target machine");
 	const std::unique_ptr<LLVMOpaqueTargetData, decltype(&LLVMDisposeTargetData)> data_layout(
 		LLVMCreateTargetDataLayout(machine.get()), LLVMDisposeTargetData);
+	if (!requested_target.empty() && LLVMPointerSize(data_layout.get()) != 8)
+		throw std::runtime_error("the native target must use 64-bit pointers");
 	LLVMSetModuleDataLayout(module.get(), data_layout.get());
 
 	const auto slot = slot_type(context.get());
@@ -3029,7 +3067,7 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 
 	const auto calls = declare_call_graph(context.get(), module.get(), functions);
 	const auto strings = declare_native_support(context.get(), module.get(), source, types, functions, std::move(methods), false);
-	if (!strings.run_tasks && std::string_view(triple.get()).find("windows-msvc") != std::string_view::npos)
+	if (!strings.run_tasks && triple.find("windows-msvc") != std::string::npos)
 	{
 		constexpr std::string_view option = "/DEFAULTLIB:libcmt";
 		auto library = LLVMMDStringInContext2(context.get(), option.data(), option.size());
@@ -3064,7 +3102,12 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 	return {bytes, bytes + LLVMGetBufferSize(buffer.get())};
 }
 #else
-std::vector<std::byte> x::emit_native_object(const module &)
+x::compile_target x::select_compile_target(std::string_view)
+{
+	throw std::runtime_error("native compilation requires a build with XLANG_ENABLE_AOT");
+}
+
+std::vector<std::byte> x::emit_native_object(const module &, std::string_view)
 {
 	throw std::runtime_error("native compilation requires a build with XLANG_ENABLE_AOT");
 }

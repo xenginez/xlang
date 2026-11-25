@@ -60,11 +60,12 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		fingerprint.add(options.library ? "library" : "application");
 		fingerprint.add(options.entry);
 		fingerprint.add(options.library_version);
+		if (options.target) fingerprint.add(options.target->triple);
 		fingerprint.add_path(directory);
 	}
 	embedded_libraries embedded;
 	const auto sources = load_source_modules(input, display_name, embedded, options.environment,
-		options.previous_output ? &fingerprint : nullptr, options.library);
+		options.previous_output ? &fingerprint : nullptr, options.library, options.target);
 	if (sources.empty())
 		return {};
 	compiled_module result;

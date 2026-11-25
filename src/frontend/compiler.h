@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "common/module.h"
+#include "common/compile_target.h"
 
 namespace x
 {
@@ -34,6 +35,7 @@ namespace x
 		const module_environment *environment = nullptr;
 		const std::filesystem::path *previous_output = nullptr;
 		std::string_view library_version;
+		const compile_target *target = nullptr;
 	};
 
 	struct compiled_module

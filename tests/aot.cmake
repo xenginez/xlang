@@ -358,6 +358,53 @@ if(EXISTS "${work}/native-project.xmod" OR EXISTS "${work}/project/out/native-li
 	message(FATAL_ERROR "The native project build wrote intermediate bytecode modules")
 endif()
 
+cmake_host_system_information(RESULT host_arch QUERY OS_PLATFORM)
+string(TOLOWER "${host_arch}" host_arch)
+if(host_arch MATCHES "^(amd64|x86_64)$")
+	set(target_arch x86_64)
+	set(coff_magic 6486)
+elseif(host_arch MATCHES "^(arm64|aarch64)$")
+	set(target_arch aarch64)
+	set(coff_magic 64aa)
+endif()
+if(DEFINED target_arch)
+	if(CMAKE_HOST_WIN32)
+		set(target_platform linux)
+		set(target_triple "${target_arch}-unknown-linux-gnu")
+		set(target_ext o)
+		set(target_magic 7f454c4602)
+	else()
+		set(target_platform windows)
+		set(target_triple "${target_arch}-pc-windows-msvc")
+		set(target_ext obj)
+		set(target_magic "${coff_magic}")
+	endif()
+	file(WRITE "${work}/project/target-library.x" "public func answer() -> int32 { return 42; }")
+	file(WRITE "${work}/project/target.x"
+		"import \"./target-library.x\", platform=${target_platform} as lib; func main() -> int32 { return lib.answer(); }")
+	file(WRITE "${work}/project/cross.xproj" [=[
+[project]
+name = "cross-project"
+sources = "."
+root = "target.x"
+[build]
+type = "module"
+output = "../cross-project.xmod"
+]=])
+	run(0 "^$" "${XC}" --aot --target "${target_triple}" project/target.x)
+	run(0 "^$" "${XB}" build --aot --target "${target_triple}" project/cross.xproj)
+	foreach(cross_result IN ITEMS "project/target" cross-project)
+		file(READ "${work}/${cross_result}.${target_ext}" object_magic LIMIT 5 HEX)
+		if(NOT object_magic MATCHES "^${target_magic}")
+			message(FATAL_ERROR "Unexpected object format for ${cross_result}: ${object_magic}")
+		endif()
+	endforeach()
+endif()
+run(1 "unsupported native target architecture" "${XC}" --aot --target wasm32-unknown-unknown program.x -o invalid-target.o)
+if(EXISTS "${work}/invalid-target.o")
+	message(FATAL_ERROR "An invalid target produced a native object")
+endif()
+
 run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
 run(0 "^$" "${XC}" --aot uninitialized.x)

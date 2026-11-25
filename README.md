@@ -47,6 +47,8 @@ AOT 可链接预编译的 `.xmod` 库及其传递依赖。编译器在构建时�
 
 `xb build --aot project.xproj` 按项目文件选择入口、版本约束和依赖。编译器在内存中链接项目依赖，直接在配置的输出路径生成 `.obj` 或 `.o`，可交给系统链接器生成可执行程序。
 
+`xc --aot source.x --target x86_64-unknown-linux-gnu` 和 `xb build --aot project.xproj --target x86_64-unknown-linux-gnu` 可生成其他平台的原生对象。显式目标同时决定源文件的 `arch`、`platform` 导入筛选、C 头文件 ABI 和原生对象的默认扩展名。目标架构需要 64 位指针和对应的 LLVM 后端，链接需要目标平台的工具链和库。
+
 AOT 和 JIT 支持 `std.io.print` 与 `std.io.println`。JIT 在原生调用成功时提交缓冲的输出，触发解释器回退时会在解释执行中输出一次。
 
 `std.numeric` 的 `sqrt`、`pow`、`floor`、`ceil`、`round`、`exp` 和 `log` 也可在原生代码中执行，有限值域检查仍会抛出可捕获的语言异常。使用这些函数的 AOT 对象在 Unix 系统上链接时需要系统数学库 `-lm`。

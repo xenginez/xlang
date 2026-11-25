@@ -64,13 +64,14 @@ namespace
 #endif
 	}
 
-	bool matches_target(const import_node &import)
+	bool matches_target(const import_node &import, const compile_target *selected)
 	{
 		const auto allowed = [](auto filter, auto target) {
 			using bits = std::underlying_type_t<decltype(filter)>;
 			return filter == decltype(filter)::none || (static_cast<bits>(filter) & static_cast<bits>(target)) != 0;
 		};
-		return allowed(import.arch, host_architecture()) && allowed(import.platform, host_platform());
+		return allowed(import.arch, selected ? selected->architecture : host_architecture()) &&
+			allowed(import.platform, selected ? selected->platform : host_platform());
 	}
 
 	std::filesystem::path standard_source(std::string_view name)
@@ -103,8 +104,9 @@ namespace
 	{
 	public:
 		source_loader(embedded_libraries &embedded, const module_environment *environment,
-			build_fingerprint *fingerprint, bool export_templates)
-			: _embedded(embedded), _environment(environment), _fingerprint(fingerprint), _export_templates(export_templates) {}
+			build_fingerprint *fingerprint, bool export_templates, const compile_target *target)
+			: _embedded(embedded), _environment(environment), _fingerprint(fingerprint), _export_templates(export_templates),
+			  _target(target) {}
 
 		std::vector<source_module> load(const std::filesystem::path &root, std::string_view name)
 		{
@@ -407,9 +409,9 @@ namespace
 				_locations.emplace(url, index);
 			_visiting.insert(index);
 			const auto program = parse(bytes, name);
-			std::erase_if(program->nodes, [](const auto &node) {
+			std::erase_if(program->nodes, [this](const auto &node) {
 				const auto *import = dynamic_cast<const import_node *>(node.get());
-				return import && !matches_target(*import);
+				return import && !matches_target(*import, _target);
 			});
 			_sources.push_back({program, {}, {}, {}, remote});
 			resolve_imports(index, path, url, depth);
@@ -444,7 +446,7 @@ namespace
 			}
 			if (std::filesystem::file_size(header) > module::max_file_size)
 				throw std::runtime_error("C header exceeds 16 MiB");
-			const auto declarations = bind_c_header(header);
+			const auto declarations = bind_c_header(header, _target ? std::string_view(_target->triple) : std::string_view{});
 			if (_environment)
 				for (const auto &include : declarations.user_includes)
 					require_path_within(include, _environment->source_boundary);
@@ -584,6 +586,7 @@ namespace
 		const module_environment *_environment;
 		build_fingerprint *_fingerprint;
 		bool _export_templates;
+		const compile_target *_target;
 		std::filesystem::path _module_directory;
 		module_type_pool _export_types;
 		std::map<std::filesystem::path, library_record> _library_exports;
@@ -593,10 +596,11 @@ namespace
 }
 
 std::vector<x::source_module> x::load_source_modules(const std::filesystem::path &root, std::string_view display_name,
-	embedded_libraries &embedded, const module_environment *environment, build_fingerprint *fingerprint, bool export_templates)
+	embedded_libraries &embedded, const module_environment *environment, build_fingerprint *fingerprint, bool export_templates,
+	const compile_target *target)
 try
 {
-	return source_loader(embedded, environment, fingerprint, export_templates).load(root, display_name);
+	return source_loader(embedded, environment, fingerprint, export_templates, target).load(root, display_name);
 }
 catch (const diagnostics_reported &)
 {

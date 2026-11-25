@@ -28,9 +28,11 @@ namespace
 	class project_build
 	{
 	public:
-		project_config run(const path &manifest, bool check_only, bool native)
+		project_config run(const path &manifest, bool check_only, bool native, std::string_view target)
 		{
-#ifndef XLANG_ENABLE_AOT
+#ifdef XLANG_ENABLE_AOT
+			if (!target.empty()) _target = select_compile_target(target);
+#else
 			if (native) throw std::runtime_error("native project compilation requires a build with XLANG_ENABLE_AOT");
 #endif
 			const auto &root = compile_project(manifest, false, {}, 0, check_only);
@@ -69,10 +71,11 @@ namespace
 			if (root.config.library) throw std::runtime_error("native project builds require an executable project");
 			auto config = root.config;
 #ifdef _WIN32
-			config.output.replace_extension(".obj");
+			const auto host_extension = ".obj";
 #else
-			config.output.replace_extension(".o");
+			const auto host_extension = ".o";
 #endif
+			config.output.replace_extension(_target ? _target->object_extension() : host_extension);
 			validate_output(*root.artifact, config.output);
 			const auto &bytecode = root.artifact->bytecode;
 			std::shared_ptr<module> linked;
@@ -84,7 +87,8 @@ namespace
 						artifacts.emplace(std::filesystem::weakly_canonical(dependency->config.output), &dependency->artifact->bytecode);
 				linked = load_module(module::save_to_memory(bytecode), root.config.output, nullptr, &artifacts);
 			}
-			const auto object = emit_native_object(linked ? *linked : bytecode);
+			const auto object = emit_native_object(linked ? *linked : bytecode,
+				_target ? std::string_view(_target->triple) : std::string_view{});
 			std::filesystem::create_directories(config.output.parent_path());
 			write_file_atomically(config.output, object);
 			return config;
@@ -177,13 +181,15 @@ namespace
 			node.artifact = compile_source(config.input, display(config.input),
 				{.library = config.library, .entry = config.entry, .environment = &environment,
 				 .previous_output = check_only ? nullptr : &config.output,
-				 .library_version = config.library ? std::string_view(config.version) : std::string_view{}});
+				 .library_version = config.library ? std::string_view(config.version) : std::string_view{},
+				 .target = _target ? &*_target : nullptr});
 			if (!node.artifact)
 				throw std::runtime_error("could not compile project '" + config.name + "'");
 			_pending.push_back(&node);
 			return node;
 		}
 
+		std::optional<compile_target> _target;
 		std::map<path, project_node> _projects;
 		std::set<path> _outputs;
 		std::map<path, std::shared_ptr<module>> _prebuilt;
@@ -191,7 +197,8 @@ namespace
 	};
 }
 
-x::project_config x::build_project(const std::filesystem::path &manifest, bool check_only, bool native)
+x::project_config x::build_project(const std::filesystem::path &manifest, bool check_only, bool native,
+	std::string_view target)
 {
-	return project_build().run(manifest, check_only, native);
+	return project_build().run(manifest, check_only, native, target);
 }

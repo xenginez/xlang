@@ -8,11 +8,13 @@
 #include <vector>
 
 #include "common/global.h"
+#include "common/compile_target.h"
 
 namespace x
 {
 	class module;
-	std::vector<std::byte> emit_native_object(const module &source);
+	compile_target select_compile_target(std::string_view triple);
+	std::vector<std::byte> emit_native_object(const module &source, std::string_view triple = {});
 
 	enum class jit_status : std::int32_t
 	{
