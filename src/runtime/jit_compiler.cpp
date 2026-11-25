@@ -69,7 +69,13 @@ namespace
 
 	constexpr bool is_native_object(basetype_t type)
 	{
-		return static_cast<std::uint32_t>(type) >= jit_object_type_base;
+		const auto tag = static_cast<std::uint32_t>(type);
+		return tag >= jit_object_type_base && tag < jit_enum_type_base;
+	}
+
+	constexpr basetype_t native_enum_type(std::uint32_t index)
+	{
+		return static_cast<basetype_t>(jit_enum_type_base + index);
 	}
 
 	struct stack_effect
@@ -148,6 +154,10 @@ namespace
 		case op::callvirt_: case op::callinterface_:
 			return stack_effect{static_cast<int>(inst.extra), static_cast<int>(inst.literal)};
 		case op::ldfield_: case op::cast_: case op::isinst_: case op::trycast_: return stack_effect{1, 1};
+		case op::exception_matches_: case op::conv_i32_: return stack_effect{1, 1};
+		case op::throw_: return stack_effect{1, 0};
+		case op::enter_catch_: case op::enter_cleanup_: case op::leave_handler_:
+		case op::call_cleanup_: case op::ret_cleanup_: return stack_effect{0, 0};
 		case op::stfield_: return stack_effect{2, 0};
 		case op::ldtuple_: return stack_effect{1, 1};
 		case op::ldelem_: return stack_effect{2, 1};
@@ -181,10 +191,29 @@ namespace
 			? static_cast<std::size_t>(target - instructions.begin()) : instructions.size();
 	}
 
+	struct stack_state
+	{
+		int depth = -1;
+		int handler = -1;
+		int cleanup = -1;
+		bool operator==(const stack_state &) const = default;
+	};
+
+	struct cleanup_layout
+	{
+		int level = 0;
+		int parent = -1;
+		std::vector<std::size_t> resumes;
+	};
+
 	struct stack_layout
 	{
-		std::vector<int> depths;
+		std::vector<stack_state> states;
+		std::vector<cleanup_layout> cleanups;
 		int max_depth = 0;
+		int max_cleanup = 0;
+
+		int cleanup_level(int index) const { return index < 0 ? 0 : cleanups[index].level; }
 	};
 
 	std::optional<stack_layout> analyze(std::span<const jit_instruction> instructions,
@@ -203,36 +232,98 @@ namespace
 			if ((inst.opcode == op::ldarg_ || inst.opcode == op::starg_) && inst.operand >= parameters)
 				return {};
 		}
-		stack_layout layout{std::vector<int>(instructions.size(), -1)};
+		stack_layout layout{std::vector<stack_state>(instructions.size()), std::vector<cleanup_layout>(instructions.size())};
 		std::vector<std::size_t> pending{0};
-		layout.depths[0] = 0;
+		layout.states[0].depth = 0;
+		const auto merge = [&](std::size_t next, stack_state state) {
+			if (next >= instructions.size())
+				return false;
+			if (layout.states[next].depth == -1)
+			{
+				layout.states[next] = state;
+				layout.max_depth = std::max(layout.max_depth, state.depth);
+				pending.push_back(next);
+			}
+			return layout.states[next] == state;
+		};
+		const auto enter_cleanup = [&](std::size_t destination, stack_state current) {
+			if (destination >= instructions.size())
+				return false;
+			auto &cleanup = layout.cleanups[destination];
+			if (cleanup.level == 0)
+			{
+				cleanup.parent = current.cleanup;
+				cleanup.level = layout.cleanup_level(current.cleanup) + 1;
+				layout.max_cleanup = std::max(layout.max_cleanup, cleanup.level);
+			}
+			else if (cleanup.parent != current.cleanup)
+				return false;
+			current.cleanup = static_cast<int>(destination);
+			return merge(destination, current);
+		};
 		while (!pending.empty())
 		{
 			const auto index = pending.back();
 			pending.pop_back();
 			const auto &inst = instructions[index];
 			const auto [pop, push] = *effect(inst, result, calls, globals);
-			const auto before = layout.depths[index];
-			const auto after = before - pop + push;
-			if (before < pop || (inst.opcode == op::ret_ && before != pop))
+			const auto before = layout.states[index];
+			auto after = before;
+			after.depth += push - pop;
+			if (before.depth < pop)
 				return {};
-			layout.max_depth = std::max(layout.max_depth, after);
-			if (locals + parameters + layout.max_depth > max_slots)
+			if (before.handler >= 0 && (inst.opcode == op::throw_ || inst.opcode == op::call_ ||
+				inst.opcode == op::call_indirect_ || inst.opcode == op::callvirt_ || inst.opcode == op::callinterface_) &&
+				before.depth - pop < layout.states[before.handler].depth)
 				return {};
-			const auto merge = [&](std::size_t next) {
-				if (next >= instructions.size())
-					return false;
-				if (layout.depths[next] == -1)
-				{
-					layout.depths[next] = after;
-					pending.push_back(next);
-				}
-				return layout.depths[next] == after;
-			};
-			if ((inst.opcode == op::jmp_ || inst.opcode == op::jz_) &&
-				!merge(find_offset(instructions, inst.operand)))
-				return {};
-			if (inst.opcode != op::jmp_ && inst.opcode != op::ret_ && !merge(index + 1))
+			switch (inst.opcode)
+			{
+			case op::ret_:
+				if (before.depth != pop || before.handler >= 0 || before.cleanup >= 0)
+					return {};
+				continue;
+			case op::throw_:
+				continue;
+			case op::jmp_: case op::jz_:
+				if (!merge(find_offset(instructions, inst.operand), after))
+					return {};
+				if (inst.opcode == op::jmp_)
+					continue;
+				break;
+			case op::enter_catch_:
+			{
+				auto caught = before;
+				++caught.depth;
+				if (!merge(find_offset(instructions, inst.operand), caught))
+					return {};
+				after.handler = static_cast<int>(index);
+				break;
+			}
+			case op::enter_cleanup_:
+				if (!enter_cleanup(find_offset(instructions, inst.operand), before))
+					return {};
+				after.handler = static_cast<int>(index);
+				break;
+			case op::leave_handler_:
+				if (before.handler < 0 || layout.states[before.handler].cleanup != before.cleanup)
+					return {};
+				after.handler = layout.states[before.handler].handler;
+				break;
+			case op::call_cleanup_:
+			{
+				const auto target = find_offset(instructions, inst.operand);
+				if (!enter_cleanup(target, before))
+					return {};
+				layout.cleanups[target].resumes.push_back(index + 1);
+				break;
+			}
+			case op::ret_cleanup_:
+				if (before.cleanup < 0 || layout.states[before.cleanup] != before)
+					return {};
+				continue;
+			default: break;
+			}
+			if (!merge(index + 1, after) || locals + parameters + layout.max_depth + layout.max_cleanup > max_slots)
 				return {};
 		}
 		return layout;
@@ -297,6 +388,8 @@ namespace
 		std::map<std::uint32_t, std::vector<basetype_t>> object_fields;
 		std::map<std::uint32_t, native_field> fields;
 		native_methods methods;
+		bool throws = false;
+		std::map<std::uint32_t, std::span<const std::int32_t>> enum_values;
 	};
 
 	class ir_function
@@ -310,16 +403,19 @@ namespace
 			  _i32(LLVMInt32TypeInContext(context)), _i64(LLVMInt64TypeInContext(context)),
 			  _i128(LLVMIntTypeInContext(context, 128)),
 			  _f32(LLVMFloatTypeInContext(context)), _f64(LLVMDoubleTypeInContext(context)), _slot_type(slot_type(context)),
-			  _instructions(instructions), _parameters(parameters), _calls(calls), _globals(globals), _support(strings), _result(result),
+			  _instructions(instructions), _layout(layout), _parameters(parameters), _calls(calls), _globals(globals), _support(strings), _result(result),
 			  _operand_base(static_cast<std::uint32_t>(parameters.size()) + locals), _function(declaration)
 		{
 			const auto entry = block("entry");
-			for (auto depth : layout.depths)
-				_blocks.push_back(depth < 0 ? nullptr : block("instruction"));
+			for (const auto &state : layout.states)
+				_blocks.push_back(state.depth < 0 ? nullptr : block("instruction"));
 
 			at(entry);
 			guard(compare(LLVMIntULT, LLVMGetParam(_function, 2), constant(_i32, native_frame_limit)), jit_status::stack_limit);
-			const auto count = std::max(std::uint32_t{1}, _operand_base + static_cast<std::uint32_t>(layout.max_depth));
+			_cleanup_base = _operand_base + static_cast<std::uint32_t>(layout.max_depth);
+			const auto cleanup_slots = static_cast<std::uint32_t>(layout.max_cleanup);
+			const auto result_index = _cleanup_base + cleanup_slots;
+			const auto count = std::max(std::uint32_t{1}, result_index + (_support.throws ? 1u : 0u));
 			const auto indirect_slots = std::ranges::any_of(instructions, [](const auto &instruction) {
 				return instruction.opcode == op::call_indirect_;
 			}) ? _support.max_indirect_parameters : 0;
@@ -327,6 +423,13 @@ namespace
 			guard(compare(LLVMIntUGE, limit, constant(_i32, count + indirect_slots)), jit_status::stack_limit);
 			_remaining_slots = LLVMBuildSub(builder(), limit, constant(_i32, count + indirect_slots), "");
 			_slots = LLVMBuildArrayAlloca(builder(), _slot_type, constant(_i32, count), "slots");
+			if (cleanup_slots != 0)
+				_cleanup_resumes = LLVMBuildArrayAlloca(builder(), _i32, constant(_i32, cleanup_slots), "cleanup.resumes");
+			if (_support.throws)
+			{
+				_call_result = address(_slots, result_index);
+				LLVMBuildStore(builder(), LLVMConstNull(_slot_type), _call_result);
+			}
 			if (indirect_slots != 0)
 				_indirect_args = LLVMBuildArrayAlloca(builder(), _slot_type, constant(_i32, indirect_slots), "indirect.arguments");
 			if (_support.tuple_equals && std::ranges::any_of(instructions, [](const auto &instruction) {
@@ -359,7 +462,7 @@ namespace
 				if (_blocks[i])
 				{
 					at(_blocks[i]);
-					emit(i, _operand_base + static_cast<std::uint32_t>(layout.depths[i]));
+					emit(i, _operand_base + static_cast<std::uint32_t>(layout.states[i].depth));
 				}
 		}
 
@@ -492,6 +595,45 @@ namespace
 		{
 			LLVMBuildStore(builder(), constant(_i64, 1),
 				LLVMBuildStructGEP2(builder(), _support.aggregate_descriptor, reference, 4, ""));
+		}
+
+		LLVMValueRef cleanup_resume(unsigned level) const
+		{
+			auto offset = constant(_i32, level - 1);
+			return LLVMBuildInBoundsGEP2(builder(), _i32, _cleanup_resumes, &offset, 1, "");
+		}
+
+		void route_exception(std::size_t index, std::uint32_t top, LLVMValueRef exception, bool from_call = false) const
+		{
+			const auto state = _layout.states[index];
+			if (state.handler < 0)
+			{
+				assign(LLVMGetParam(_function, 1), exception);
+				finish(constant(_i32, static_cast<std::uint32_t>(jit_status::language_exception)));
+				return;
+			}
+
+			const auto &handler = _instructions[state.handler];
+			const auto saved = _layout.states[state.handler];
+			const auto entry = find_offset(_instructions, handler.operand);
+			const auto base = _operand_base + static_cast<std::uint32_t>(saved.depth);
+			const auto is_cleanup = handler.opcode == op::enter_cleanup_;
+			const auto new_level = static_cast<std::uint32_t>(_layout.cleanup_level(saved.cleanup));
+			const auto old_level = static_cast<std::uint32_t>(_layout.cleanup_level(state.cleanup));
+			if (is_cleanup)
+			{
+				store(_cleanup_base + new_level, exception);
+				LLVMBuildStore(builder(), constant(_i32, no_module_index), cleanup_resume(new_level + 1));
+			}
+			else
+				store(base, exception);
+			for (auto slot = base + (is_cleanup ? 0u : 1u); slot < top; ++slot)
+				store(slot, LLVMConstNull(_slot_type));
+			for (auto slot = new_level + (is_cleanup ? 1u : 0u); slot < old_level; ++slot)
+				store(_cleanup_base + slot, LLVMConstNull(_slot_type));
+			if (from_call)
+				assign(_call_result, LLVMConstNull(_slot_type));
+			LLVMBuildBr(builder(), _blocks[entry]);
 		}
 
 		LLVMValueRef pack(LLVMValueRef number, LLVMValueRef type) const
@@ -976,6 +1118,20 @@ namespace
 			case op::cast_: case op::isinst_: case op::trycast_:
 			{
 				const auto source = load(top - 1);
+				if (const auto enumeration = _support.enum_values.find(arg); enumeration != _support.enum_values.end())
+				{
+					const auto current = number(source, basetype_t::int32_);
+					const auto valid = block("enum.member");
+					const auto invalid = block("enum.invalid");
+					const auto selected = LLVMBuildSwitch(builder(), current, invalid, static_cast<unsigned>(enumeration->second.size()));
+					for (const auto member : enumeration->second)
+						LLVMAddCase(selected, constant(_i32, static_cast<std::uint32_t>(member)), valid);
+					at(invalid);
+					finish(constant(_i32, static_cast<std::uint32_t>(jit_status::enum_member)));
+					at(valid);
+					store(top - 1, pack(current, native_enum_type(arg)));
+					break;
+				}
 				const auto type = type_tag(source);
 				const auto matches = matches_type(type, tag(native_object_type(arg)));
 				const auto applies = LLVMBuildAnd(builder(), matches, compare(LLVMIntNE, payload(source), constant(_i64, 0)), "");
@@ -986,6 +1142,13 @@ namespace
 				else
 					store(top - 1, pack(LLVMBuildSelect(builder(), applies, payload(source), constant(_i64, 0), ""),
 						LLVMBuildSelect(builder(), applies, type, tag(basetype_t::object_), "")));
+				break;
+			}
+			case op::conv_i32_:
+			{
+				const auto source = load(top - 1);
+				guard(compare(LLVMIntUGE, type_tag(source), constant(_i64, jit_enum_type_base)), jit_status::operand_type);
+				store(top - 1, pack(payload(source), basetype_t::int32_));
 				break;
 			}
 			case op::ldtuple_:
@@ -1083,7 +1246,7 @@ namespace
 			{
 				const auto &target = _calls[arg];
 				const auto base = address(_slots, top - static_cast<std::uint32_t>(target.parameters));
-				invoke(target.function, base, base);
+				invoke(index, top, target.function, base, base, target.result != basetype_t::void_);
 				break;
 			}
 			case op::callvirt_: case op::callinterface_:
@@ -1101,7 +1264,7 @@ namespace
 					const auto target_block = block("call.method.target");
 					LLVMAddCase(dispatch, tag(native_object_type(actual)), target_block);
 					at(target_block);
-					invoke(_calls[target].function, base, base);
+					invoke(index, top, _calls[target].function, base, base, literal != 0);
 					LLVMBuildBr(builder(), complete);
 				}
 				at(unavailable);
@@ -1136,13 +1299,56 @@ namespace
 							address(_indirect_args, i));
 					for (std::uint32_t i = 0; i < extra; ++i)
 						LLVMBuildStore(builder(), load(first + 1 + i), address(_indirect_args, captured + i));
-					invoke(_calls[choice].function, _indirect_args ? _indirect_args : LLVMConstNull(pointer), address(_slots, first));
+					invoke(index, top, _calls[choice].function, _indirect_args ? _indirect_args : LLVMConstNull(pointer),
+						address(_slots, first), literal != 0);
 					LLVMBuildBr(builder(), complete);
 				}
 				at(unavailable);
 				finish(constant(_i32, static_cast<std::uint32_t>(jit_status::indirect_target)));
 				at(complete);
 				break;
+			}
+			case op::enter_catch_: case op::enter_cleanup_: case op::leave_handler_: break;
+			case op::exception_matches_:
+			{
+				const auto input = load(top - 1);
+				const auto actual = type_tag(input);
+				const auto expected = static_cast<basetype_t>(extra);
+				auto matched = constant(LLVMInt1TypeInContext(_context), 1);
+				if (expected != basetype_t::object_)
+					matched = is_native_object(expected) ? LLVMBuildAnd(builder(), matches_type(actual, tag(expected)),
+						compare(LLVMIntNE, actual, tag(basetype_t::object_)), "") : compare(LLVMIntEQ, actual, tag(expected));
+				store(top - 1, pack(matched, basetype_t::bool_));
+				break;
+			}
+			case op::throw_:
+				route_exception(index, top, load(top - 1));
+				return;
+			case op::call_cleanup_:
+			{
+				const auto entry = find_offset(_instructions, arg);
+				const auto level = static_cast<std::uint32_t>(_layout.cleanup_level(static_cast<int>(entry)));
+				LLVMBuildStore(builder(), constant(_i32, index + 1), cleanup_resume(level));
+				LLVMBuildBr(builder(), _blocks[entry]);
+				return;
+			}
+			case op::ret_cleanup_:
+			{
+				const auto entry = _layout.states[index].cleanup;
+				const auto level = static_cast<std::uint32_t>(_layout.cleanup_level(entry));
+				const auto next = LLVMBuildLoad2(builder(), _i32, cleanup_resume(level), "");
+				const auto invalid = block("cleanup.invalid");
+				const auto unwind = block("cleanup.unwind");
+				const auto &resumes = _layout.cleanups[entry].resumes;
+				const auto dispatch = LLVMBuildSwitch(builder(), next, invalid, static_cast<unsigned>(resumes.size() + 1));
+				LLVMAddCase(dispatch, constant(_i32, no_module_index), unwind);
+				for (const auto resume : resumes)
+					LLVMAddCase(dispatch, constant(_i32, resume), _blocks[resume]);
+				at(invalid);
+				finish(constant(_i32, static_cast<std::uint32_t>(jit_status::cleanup_continuation)));
+				at(unwind);
+				route_exception(index, top, load(_cleanup_base + level - 1));
+				return;
 			}
 			case op::call_std_: case op::callnative_:
 			{
@@ -1206,12 +1412,29 @@ namespace
 			LLVMBuildBr(builder(), _blocks[index + 1]);
 		}
 
-		void invoke(LLVMValueRef target, LLVMValueRef arguments, LLVMValueRef result) const
+		void invoke(std::size_t index, std::uint32_t top, LLVMValueRef target, LLVMValueRef arguments,
+			LLVMValueRef result, bool returns_value) const
 		{
 			const auto depth = LLVMBuildAdd(builder(), LLVMGetParam(_function, 2), constant(_i32, 1), "");
-			LLVMValueRef args[] = {arguments, result, depth, _remaining_slots, LLVMGetParam(_function, 4), memory_usage(), LLVMGetParam(_function, 6)};
+			LLVMValueRef args[] = {arguments, _call_result ? _call_result : result, depth, _remaining_slots,
+				LLVMGetParam(_function, 4), memory_usage(), LLVMGetParam(_function, 6)};
 			const auto status = LLVMBuildCall2(builder(), native_abi(_context), target, args, 7, "");
+			if (_call_result)
+			{
+				const auto thrown = block("call.thrown");
+				const auto returned = block("call.returned");
+				LLVMBuildCondBr(builder(), compare(LLVMIntEQ, status,
+					constant(_i32, static_cast<std::uint32_t>(jit_status::language_exception))), thrown, returned);
+				at(thrown);
+				route_exception(index, top, LLVMBuildLoad2(builder(), _slot_type, _call_result, ""), true);
+				at(returned);
+			}
 			guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+			if (_call_result && returns_value)
+			{
+				assign(result, LLVMBuildLoad2(builder(), _slot_type, _call_result, ""));
+				assign(_call_result, LLVMConstNull(_slot_type));
+			}
 		}
 
 		LLVMContextRef _context;
@@ -1223,6 +1446,7 @@ namespace
 		LLVMTypeRef _f64;
 		LLVMTypeRef _slot_type;
 		std::span<const jit_instruction> _instructions;
+		const stack_layout &_layout;
 		std::span<const basetype_t> _parameters;
 		std::span<const call_target> _calls;
 		std::span<const global_slot> _globals;
@@ -1232,6 +1456,9 @@ namespace
 		LLVMValueRef _function;
 		LLVMValueRef _slots;
 		LLVMValueRef _remaining_slots;
+		std::uint32_t _cleanup_base;
+		LLVMValueRef _cleanup_resumes = nullptr;
+		LLVMValueRef _call_result = nullptr;
 		LLVMValueRef _indirect_args = nullptr;
 		LLVMValueRef _comparison_budget = nullptr;
 		LLVMBasicBlockRef _cleanup = nullptr;
@@ -1298,6 +1525,11 @@ namespace
 			}
 
 			const auto &info = _source._type.entries[index].info;
+			if (std::holds_alternative<module::type_section::enum_type>(info))
+			{
+				result.type = native_enum_type(index);
+				return result;
+			}
 			if (std::holds_alternative<module::type_section::class_type>(info) ||
 				std::holds_alternative<module::type_section::interface_type>(info))
 			{
@@ -1453,7 +1685,11 @@ namespace
 				types.field(instruction.operand);
 			else if (instruction.op == op::cast_ || instruction.op == op::isinst_ || instruction.op == op::trycast_)
 			{
-				if (!is_native_object(types.signature_type(instruction.operand)))
+				const auto &info = source._type.entries.at(instruction.operand).info;
+				const auto *enumeration = std::get_if<module::type_section::enum_type>(&info);
+				const auto is_enum_cast = instruction.op == op::cast_ && enumeration &&
+					!enumeration->values.empty() && enumeration->values.size() <= jit_instruction_limit;
+				if (!is_enum_cast && !is_native_object(types.signature_type(instruction.operand)))
 					throw std::runtime_error("unsupported native cast type");
 			}
 			else if (instruction.op == op::callvirt_ || instruction.op == op::callinterface_)
@@ -1464,6 +1700,13 @@ namespace
 					throw std::runtime_error("unsupported native instance method signature");
 				extra = static_cast<std::uint32_t>(method.params.size());
 				literal = method.results.size();
+			}
+			else if (instruction.op == op::exception_matches_)
+			{
+				const auto &entry = source._type.entries.at(instruction.operand).info;
+				const auto *base = std::get_if<module::type_section::base_type>(&entry);
+				extra = static_cast<std::uint32_t>(base && source._string.strings.at(base->name) == "object"
+					? basetype_t::object_ : types.signature_type(instruction.operand));
 			}
 			function.instructions.push_back({offset, instruction.op, instruction.operand, extra, literal});
 		}
@@ -1705,7 +1948,8 @@ namespace
 		const auto used = LLVMGetParam(adjust, 2);
 		const auto value_type = LLVMBuildExtractValue(builder, value, 1, "");
 		const auto is_string = cmp(LLVMIntEQ, value_type, c64(static_cast<std::uint64_t>(basetype_t::string_)));
-		const auto is_aggregate = cmp(LLVMIntUGE, value_type, c64(jit_array_type_base));
+		const auto is_aggregate = LLVMBuildAnd(builder, cmp(LLVMIntUGE, value_type, c64(jit_array_type_base)),
+			cmp(LLVMIntULT, value_type, c64(jit_enum_type_base)), "");
 		const auto is_tuple = cmp(LLVMIntUGE, value_type, c64(jit_tuple_type_base));
 		const auto is_closure = cmp(LLVMIntUGE, value_type, c64(jit_closure_type_base));
 		const auto is_object = cmp(LLVMIntUGE, value_type, c64(jit_object_type_base));
@@ -1914,7 +2158,9 @@ namespace
 		const auto bits = LLVMBuildSelect(builder, is_string, LLVMConstPtrToInt(empty_string, i64), c64(0), "");
 		const auto aggregate_type = LLVMBuildSelect(builder, cmp(LLVMIntUGE, type, c64(jit_array_type_base)),
 			c64(static_cast<std::uint64_t>(basetype_t::void_)), type, "");
-		const auto initial_type = LLVMBuildSelect(builder, cmp(LLVMIntUGE, type, c64(jit_object_type_base)),
+		const auto nullable = LLVMBuildAnd(builder, cmp(LLVMIntUGE, type, c64(jit_object_type_base)),
+			cmp(LLVMIntULT, type, c64(jit_enum_type_base)), "");
+		const auto initial_type = LLVMBuildSelect(builder, nullable,
 			c64(static_cast<std::uint64_t>(basetype_t::object_)), aggregate_type, "");
 		const auto initial = LLVMBuildInsertValue(builder, LLVMBuildInsertValue(builder, LLVMConstNull(slot), bits, 0, ""), initial_type, 1, "");
 		LLVMBuildCondBr(builder, empty, done, loop);
@@ -2146,7 +2392,10 @@ namespace
 		LLVMPositionBuilderAtEnd(builder, entry);
 		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, actual, expected, ""), accepted, test_expected);
 		LLVMPositionBuilderAtEnd(builder, test_expected);
-		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntUGE, expected, number(jit_object_type_base), ""), test_null, rejected);
+		const auto is_class = LLVMBuildAnd(builder,
+			LLVMBuildICmp(builder, LLVMIntUGE, expected, number(jit_object_type_base), ""),
+			LLVMBuildICmp(builder, LLVMIntULT, expected, number(jit_enum_type_base), ""), "");
+		LLVMBuildCondBr(builder, is_class, test_null, rejected);
 		LLVMPositionBuilderAtEnd(builder, test_null);
 		LLVMBuildCondBr(builder, LLVMBuildICmp(builder, LLVMIntEQ, actual, number(static_cast<std::uint64_t>(basetype_t::object_)), ""),
 			accepted, dispatch);
@@ -2214,7 +2463,9 @@ namespace
 			{
 				uses_tuples |= is_native_tuple(function->result) || std::ranges::any_of(function->parameters, is_native_tuple);
 				for (const auto &instruction : function->instructions)
-					if (instruction.opcode == op::ldelem_ || instruction.opcode == op::ldtuple_)
+					if (instruction.opcode == op::throw_)
+						strings.throws = true;
+					else if (instruction.opcode == op::ldelem_ || instruction.opcode == op::ldtuple_)
 						uses_tuples = true;
 					else if (instruction.opcode == op::concat_str_)
 						uses_concat = true;
@@ -2260,6 +2511,12 @@ namespace
 						const auto field = types.field(instruction.operand);
 						uses_tuples |= instruction.opcode == op::ldfield_ && is_native_tuple(field.type);
 						strings.fields.try_emplace(instruction.operand, field);
+					}
+					else if (instruction.opcode == op::cast_)
+					{
+						const auto &info = source._type.entries[instruction.operand].info;
+						if (const auto *enumeration = std::get_if<x::module::type_section::enum_type>(&info))
+							strings.enum_values.try_emplace(instruction.operand, enumeration->values);
 					}
 					else if ((instruction.opcode == op::ldglobal_ || instruction.opcode == op::stglobal_) &&
 						instruction.operand < source._global.entries.size())

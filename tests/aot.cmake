@@ -203,6 +203,37 @@ func main() -> int32 {
 	return throughInterface(dynamicReader);
 }
 ]=])
+file(WRITE "${work}/exceptions.x" [=[
+var trace = "";
+enum Reason { Other, Failure }
+func fail(flag: bool) -> int32 {
+	defer { trace += "cleanup "; }
+	if (flag) { throw Reason.Failure; }
+	return 40;
+}
+func main() -> int32 {
+	var number = 0;
+	try {
+		fail(true);
+		return 2;
+	} catch (value: int32) {
+		return 3;
+	} catch (error: Reason) {
+		if (error != Reason.Failure || trace != "cleanup ") { return 4; }
+		number = fail(false);
+	} finally {
+		trace += "finally";
+	}
+	if (trace != "cleanup cleanup finally") { return 5; }
+	try {
+		defer { throw "replacement"; }
+		throw "original";
+	} catch (error: string) {
+		if (error != "replacement") { return 6; }
+	}
+	return number + 2;
+}
+]=])
 file(WRITE "${work}/tuples.x" [=[
 struct Point { x: int32; label: string; offset: float64; }
 var origin = Point(40, "起" + "点", -0.0);
@@ -262,6 +293,7 @@ run(0 "^$" "${XC}" --aot array-failure.x)
 run(0 "^$" "${XC}" --aot closures.x)
 run(0 "^$" "${XC}" --aot aggregates.x)
 run(0 "^$" "${XC}" --aot objects.x)
+run(0 "^$" "${XC}" --aot exceptions.x)
 run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
 run(0 "^$" "${XC}" --aot uninitialized.x)
@@ -273,7 +305,7 @@ endif()
 set(link_project [=[
 cmake_minimum_required(VERSION 3.14)
 project(xlang_native_fixture C)
-foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures objects tuples failure uninitialized)
+foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures objects exceptions tuples failure uninitialized)
 	set_source_files_properties("${name}.@object_ext@" PROPERTIES EXTERNAL_OBJECT TRUE)
 	add_executable(${name} "${name}.@object_ext@")
 	set_target_properties(${name} PROPERTIES LINKER_LANGUAGE C)
@@ -300,6 +332,7 @@ file(READ "${work}/linked/array-failure-${CONFIG}.txt" array_failure)
 file(READ "${work}/linked/aggregates-${CONFIG}.txt" aggregates)
 file(READ "${work}/linked/closures-${CONFIG}.txt" closures)
 file(READ "${work}/linked/objects-${CONFIG}.txt" objects)
+file(READ "${work}/linked/exceptions-${CONFIG}.txt" exceptions)
 file(READ "${work}/linked/tuples-${CONFIG}.txt" tuples)
 file(READ "${work}/linked/failure-${CONFIG}.txt" failure)
 file(READ "${work}/linked/uninitialized-${CONFIG}.txt" uninitialized)
@@ -314,6 +347,7 @@ run(1 "^$" "${array_failure}")
 run(42 "^$" "${aggregates}")
 run(42 "^$" "${closures}")
 run(42 "^$" "${objects}")
+run(42 "^$" "${exceptions}")
 run(42 "^$" "${tuples}")
 run(1 "^$" "${failure}")
 run(1 "^$" "${uninitialized}")

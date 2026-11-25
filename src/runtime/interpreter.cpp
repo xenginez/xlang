@@ -2899,6 +2899,8 @@ namespace
 				return {wide->bits, static_cast<std::uint64_t>(wide->type)};
 			if (const auto *floating = std::get_if<floating_value>(&input))
 				return {std::bit_cast<std::uint64_t>(floating->number), static_cast<std::uint64_t>(floating->type)};
+			if (const auto *enumeration = std::get_if<enum_value>(&input))
+				return {std::bit_cast<std::uint32_t>(enumeration->number), jit_enum_type_base + enumeration->type_index};
 			if (const auto *text = std::get_if<string_value>(&input))
 			{
 				const auto view = text->text();
@@ -2930,7 +2932,8 @@ namespace
 				const auto tag = element.array_index ? jit_array_type_base + *element.array_index :
 					element.tuple_index ? jit_tuple_type_base + *element.tuple_index :
 					element.function_index ? jit_closure_type_base + *element.function_index :
-					element.object_index ? jit_object_type_base + *element.object_index : static_cast<std::uint64_t>(element.base);
+					element.object_index ? jit_object_type_base + *element.object_index :
+					element.enum_index ? jit_enum_type_base + *element.enum_index : static_cast<std::uint64_t>(element.base);
 				return aggregate(*array, inputs.arrays, (*array)->elements.view(), jit_array_type_base, tag);
 			}
 			if (const auto *tuple = std::get_if<tuple_ref>(&input))
@@ -2978,6 +2981,9 @@ namespace
 
 		value decode_jit_value(jit_value input, jit_decoded_references &copied)
 		{
+			if (input.type >= jit_enum_type_base)
+				return enum_value{static_cast<std::uint32_t>(input.type - jit_enum_type_base),
+					std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(input.bits))};
 			const auto address = static_cast<std::uintptr_t>(input.bits);
 			if (input.type == static_cast<std::uint64_t>(basetype_t::string_))
 			{
@@ -3112,11 +3118,12 @@ namespace
 				status == jit_status::comparison_limit || status == jit_status::closure_limit || status == jit_status::indirect_target ||
 				status == jit_status::object_limit || status == jit_status::method_target))
 				return false;
-			if (status != jit_status::success)
+			const bool thrown = status == jit_status::language_exception;
+			if (status != jit_status::success && !thrown)
 				write_output();
 			switch (status)
 			{
-			case jit_status::success: break;
+			case jit_status::success: case jit_status::language_exception: break;
 			case jit_status::uninitialized_local: invalid("read of uninitialized local slot");
 			case jit_status::uninitialized_global: invalid("read of uninitialized global variable");
 			case jit_status::const_global: invalid("cannot update a const global variable");
@@ -3150,6 +3157,8 @@ namespace
 			case jit_status::const_field: invalid("cannot overwrite a const field");
 			case jit_status::object_cast: invalid("object does not match the requested cast type");
 			case jit_status::method_target: invalid("instance method target is outside the native call graph");
+			case jit_status::cleanup_continuation: invalid("invalid cleanup return");
+			case jit_status::enum_member: invalid("integer does not correspond to a member of the enum");
 			default:
 			{
 				const auto code = static_cast<std::uint32_t>(status);
@@ -3170,7 +3179,7 @@ namespace
 			{
 				for (const auto item : outputs.globals)
 					decoded.push_back(decode_jit_value(item, copied));
-				if (target.result.base != basetype_t::void_)
+				if (thrown || target.result.base != basetype_t::void_)
 					result = decode_jit_value(outputs.result, copied);
 				const auto stage = [&](const auto &snapshots, auto &writes) {
 					for (const auto &[reference, snapshot] : snapshots)
@@ -3204,7 +3213,9 @@ namespace
 			for (std::size_t i = 0; i < decoded.size(); ++i)
 				_globals[compiled->globals[i]] = decoded[i];
 			_active->stack.resize(base);
-			if (_active->frames.empty())
+			if (thrown)
+				throw_exception(std::move(*result));
+			else if (_active->frames.empty())
 				complete_task(std::move(result), task_status::finished);
 			else if (result)
 				push(*result);

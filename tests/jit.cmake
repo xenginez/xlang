@@ -341,6 +341,47 @@ file(WRITE "${work}/object-boundary.x" "${objects}")
 expect_command(0 "" "^$" "${XC}" object-boundary.x)
 expect_command(42 "" "^$" "${X}" run --jit object-boundary.xmod)
 
+set(exception_fixture [=[
+import "std.io" as io;
+interface Tagged { func value() -> int32; }
+class Failure : Tagged {
+	public func value() -> int32 { return 41; }
+}
+var cleanup = "";
+func fail(data: int32[]) {
+	defer { cleanup += "deferred"; }
+	data[0] += 1;
+	io.println("throw");
+	throw new Failure();
+}
+func main() -> int32 {
+	@boundary_check@
+	var data = [0];
+	try {
+		fail(data);
+		return 2;
+	} catch (error: string) {
+		return 3;
+	} catch (error: Tagged) {
+		if (cleanup != "deferred" || data[0] != 1) { return 4; }
+		return error.value() + data[0];
+	} finally {
+		io.println("finally");
+	}
+}
+]=])
+set(boundary_check "")
+string(CONFIGURE "${exception_fixture}" exceptions @ONLY)
+file(WRITE "${work}/exceptions.x" "${exceptions}")
+expect_command(0 "" "^$" "${XC}" exceptions.x)
+expect_command(42 "throw\nfinally\n" "^$" "${X}" run exceptions.xmod)
+expect_command(42 "throw\nfinally\n" "^$" "${X}" run --jit-only exceptions.xmod)
+set(boundary_check "if (typeof(1) != \"int32\") { return 4; }")
+string(CONFIGURE "${exception_fixture}" exceptions @ONLY)
+file(WRITE "${work}/exception-boundary.x" "${exceptions}")
+expect_command(0 "" "^$" "${XC}" exception-boundary.x)
+expect_command(42 "throw\nfinally\n" "^$" "${X}" run --jit exception-boundary.xmod)
+
 file(WRITE "${work}/strings.x" [=[
 import "std.io" as io;
 var selection = "";
@@ -482,3 +523,4 @@ expect_runtime_error(uint8_cast "var n: int64 = -1; return cast<int32>(cast<uint
 expect_runtime_error(array_index "var items = [42]; return items[-1];" "array index out of bounds")
 expect_runtime_error(array_length "var items = new int32[](-1); return len(items);" "array length cannot be negative")
 expect_runtime_error(array_uninitialized_element "var items = new int32[][](1); return len(items[0]);" "read of uninitialized array element")
+expect_runtime_error(uncaught_exception "throw \"native failure\";" "uncaught exception: native failure")

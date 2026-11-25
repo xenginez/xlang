@@ -50,6 +50,9 @@ namespace x
 		const_field,
 		object_cast,
 		method_target,
+		language_exception,
+		cleanup_continuation,
+		enum_member,
 		integer_overflow_base = 0x100
 	};
 
@@ -73,6 +76,7 @@ namespace x
 	inline constexpr std::uint64_t jit_tuple_type_base = 0x10000000;
 	inline constexpr std::uint64_t jit_closure_type_base = 0x20000000;
 	inline constexpr std::uint64_t jit_object_type_base = 0x30000000;
+	inline constexpr std::uint64_t jit_enum_type_base = 0x40000000;
 
 	struct jit_aggregate_view
 	{
