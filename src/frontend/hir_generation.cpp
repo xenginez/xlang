@@ -1232,8 +1232,9 @@ namespace
 			const auto *object = dynamic_cast<hir_class_decl *>(owner);
 			const bool abstract_method = source.qualifiers & qualified_t::abstract_;
 			const bool is_foreign = source.attributes.size() == 1 && source.attributes.front()->name == "extern";
-			if (source.is_generator && (owner || is_foreign || source.qualifiers != qualified_t::none_))
-				fail(source, "generator functions must be module functions without modifiers");
+			if (source.is_generator && (owner || is_foreign ||
+				(source.qualifiers != qualified_t::none_ && source.qualifiers != qualified_t::async_)))
+				fail(source, "generator functions must be module functions with at most the async modifier");
 			if (contract && (source.body || source.is_constructor || source.qualifiers != qualified_t::none_
 				|| source.access_modifier != access_modifier_t::public_))
 				fail(source, "interface members must be public method signatures");
@@ -1268,7 +1269,7 @@ namespace
 			function->is_virtual = virtual_method || overrides || abstract_method;
 			function->is_override = overrides;
 			function->is_static = static_method;
-			function->is_async = async_function;
+			function->is_async = async_function && !source.is_generator;
 			function->is_external = is_foreign;
 			if (owner)
 			{
@@ -1316,6 +1317,7 @@ namespace
 				body->set_fullname(function->fullname() + "<generator>");
 				body->parameters = function->parameters;
 				body->yield_type = function->return_type;
+				body->is_async = async_function;
 				body->return_type = _module->type_void;
 				function->return_type = generator_type_for(body->yield_type);
 				function->generator_body = body.get();
@@ -2329,6 +2331,8 @@ namespace
 				auto node = at<hir_yield_stmt>(source);
 				if (_function->yield_type)
 				{
+					if (!input.expression && _function->is_async)
+						return node;
 					if (!input.expression || _in_finally || _in_defer)
 						fail(source, "generator yield requires a value and must be outside a cleanup");
 					node->value = expression(*input.expression, _function->yield_type);
@@ -3741,7 +3745,7 @@ namespace
 
 		std::shared_ptr<hir_expression> lower_unary(const unary_expression &input, const std::shared_ptr<hir_type> &expected)
 		{
-			if (input.op == operator_t::await_ && _function && _function->yield_type)
+			if (input.op == operator_t::await_ && _function && _function->yield_type && !_function->is_async)
 				fail(input, "a generator cannot await a task");
 			if (input.op == operator_t::sub_ || input.op == operator_t::add_)
 				if (const auto magnitude = integer_magnitude(*input.operand))

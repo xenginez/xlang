@@ -347,6 +347,7 @@ namespace
 		std::optional<int> close_pc;
 		std::optional<value> current;
 		bool closing = false;
+		bool asynchronous = false;
 	};
 
 	struct task_storage : gc_node
@@ -362,6 +363,7 @@ namespace
 		std::vector<value> stack;
 		std::optional<value> result;
 		task_ref awaiting = nullptr;
+		task_ref producing = nullptr;
 		std::vector<task_ref> waiters;
 		std::optional<generator_state> generator;
 
@@ -388,6 +390,7 @@ namespace
 			if (result)
 				visit(heap_reference(*result));
 			visit(awaiting);
+			visit(producing);
 			for (auto *waiter : waiters)
 				visit(waiter);
 			if (generator)
@@ -617,7 +620,7 @@ namespace
 			case opcode::await_typed_task_:
 				task_layout(mod, arg);
 				break;
-			case opcode::new_generator_:
+			case opcode::new_generator_: case opcode::new_async_generator_:
 				if (arg >= mod._function.entries.size())
 					invalid("invalid generator function");
 				generator_element(mod, extra);
@@ -1272,8 +1275,8 @@ namespace
 				}
 				case opcode::newtuple_: allocate_tuple(arg); break;
 				case opcode::newclosure_: allocate_closure(arg, extra); break;
-				case opcode::spawn_task_: case opcode::new_generator_:
-					create_coroutine(arg, extra, op == opcode::new_generator_);
+				case opcode::spawn_task_: case opcode::new_generator_: case opcode::new_async_generator_:
+					create_coroutine(arg, extra, op != opcode::spawn_task_, op == opcode::new_async_generator_);
 					break;
 				case opcode::next_generator_: resume_generator(false); break;
 				case opcode::close_generator_: resume_generator(true); break;
@@ -1293,7 +1296,7 @@ namespace
 				case opcode::await_task_: await_task(); break;
 				case opcode::await_typed_task_: await_task(arg); break;
 				case opcode::yield_task_:
-					if (_active->generator)
+					if (_active->generator && !_active->generator->asynchronous)
 						invalid("a generator cannot suspend as a task");
 					if (check_task_cancellation())
 						break;
@@ -1502,6 +1505,11 @@ namespace
 						visit(task);
 						// Contexts are mutable on every instruction, so scan them even after promotion.
 						task->trace(visit);
+						for (auto *producer = task->producing; producer; producer = producer->producing)
+						{
+							visit(producer);
+							producer->trace(visit);
+						}
 					}
 					for (auto *task : _failed_tasks)
 						visit(task);
@@ -1965,7 +1973,7 @@ namespace
 				_active->status = task_status::finished;
 				state.current.reset();
 				const bool closing = state.closing;
-				_active = std::exchange(state.caller, nullptr);
+				_active = generator_caller(state);
 				if (status == task_status::failed || status == task_status::cancelled)
 					throw_exception(std::move(*result));
 				else if (!closing)
@@ -1992,10 +2000,13 @@ namespace
 		void request_coroutine_cancel(task_ref task)
 		{
 			task->cancellation_requested = true;
-			if (auto *awaited = std::exchange(task->awaiting, nullptr); awaited && awaited->status == task_status::pending)
+			auto *resuming = task;
+			while (resuming->producing)
+				resuming = resuming->producing;
+			if (auto *awaited = std::exchange(resuming->awaiting, nullptr); awaited && awaited->status == task_status::pending)
 			{
-				std::erase(awaited->waiters, task);
-				_ready_tasks.push_back(task);
+				std::erase(awaited->waiters, resuming);
+				_ready_tasks.push_back(resuming);
 			}
 		}
 
@@ -2631,7 +2642,7 @@ namespace
 
 		void await_task(std::uint32_t expected = no_module_index)
 		{
-			if (_active->generator)
+			if (_active->generator && !_active->generator->asynchronous)
 				invalid("a generator cannot await a task");
 			if (check_task_cancellation())
 				return;
@@ -2645,6 +2656,8 @@ namespace
 			{
 				_active->awaiting = task;
 				task->waiters.push_back(_active);
+				_heap.write_barrier(*_active, task);
+				_heap.write_barrier(*task, _active);
 				_active = nullptr;
 			}
 			else
@@ -2654,7 +2667,7 @@ namespace
 			}
 		}
 
-		void create_coroutine(std::uint32_t function_index, std::uint32_t type_index, bool generator)
+		void create_coroutine(std::uint32_t function_index, std::uint32_t type_index, bool generator, bool asynchronous)
 		{
 			const auto &target = _functions[function_index];
 			if (target.foreign)
@@ -2687,7 +2700,7 @@ namespace
 			_active->stack.resize(base);
 			if (generator)
 			{
-				task->generator.emplace(generator_state{_slot_count});
+				task->generator.emplace(generator_state{.slots = _slot_count, .asynchronous = asynchronous});
 				push(generator_ref{task});
 				return;
 			}
@@ -2721,12 +2734,22 @@ namespace
 				if (++depth > max_inheritance_depth)
 					invalid("generator nesting limit exceeded");
 			state.caller = _active;
+			_active->producing = producer;
+			_heap.write_barrier(*_active, producer);
+			_heap.write_barrier(*producer, _active);
 			state.closing = closing;
 			if (closing)
 				producer->frames.back().pc = *state.close_pc;
 			state.close_pc.reset();
 			state.current.reset();
 			_active = producer;
+		}
+
+		static task_ref generator_caller(generator_state &state)
+		{
+			auto *caller = std::exchange(state.caller, nullptr);
+			caller->producing = nullptr;
+			return caller;
 		}
 
 		void yield_generator(int close_pc)
@@ -2738,7 +2761,7 @@ namespace
 			expect_type(_module, current, read_type(_module, generator_element(_module, _active->type_index)));
 			state.current = std::move(current);
 			state.close_pc = close_pc;
-			auto *caller = std::exchange(state.caller, nullptr);
+			auto *caller = generator_caller(state);
 			// A suspended generator keeps its frame when it is no longer an active GC root.
 			_active->trace([&](gc_node *child) { _heap.write_barrier(*_active, child); });
 			_active = caller;

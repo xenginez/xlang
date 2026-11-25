@@ -781,8 +781,9 @@ namespace
 					const auto &target = static_cast<const mir_function_operand &>(*args[0]);
 					for (std::size_t i = 1; i < args.size(); ++i)
 						load(*args[i]);
-					write(inst.opcode() == instruction::inst_spawn_task ? opcode::spawn_task_ : opcode::new_generator_,
-						_owner.call_target(target.function));
+					const auto operation = inst.opcode() == instruction::inst_spawn_task ? opcode::spawn_task_
+						: target.function->is_async ? opcode::new_async_generator_ : opcode::new_generator_;
+					write(operation, _owner.call_target(target.function));
 					module::write_u32(_code, _owner.type_index(*inst.result_type));
 					break;
 				}

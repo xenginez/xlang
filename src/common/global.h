@@ -505,6 +505,7 @@ namespace x
 		yield_generator_,
 		call_std_,
 		await_typed_task_,
+		new_async_generator_,
 	};
 
 	enum class cast_mode

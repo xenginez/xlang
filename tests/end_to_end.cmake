@@ -2415,3 +2415,58 @@ import "std.async" as tasks;
 func main() { tasks.writeText("async_tail.txt", 42); }
 ]=])
 expect_command(1 "" "expected string, got int32" "${XC}" --check bad_write.x)
+file(WRITE "${work}/async-generators.x" [=[
+import "std.async" as tasks;
+var events = "";
+var blocked = false;
+var cancelledCleanup = false;
+
+func async generator values() -> int32 {
+	defer { await tasks.sleep(1); events += "closed"; }
+	events += "start ";
+	await tasks.sleep(5);
+	yield 20;
+	yield;
+	yield 22;
+	throw "generator was not closed";
+}
+func async generator nested() -> int32 {
+	foreach (value : values()) { yield value; }
+}
+func async observe() {
+	while (events == "") { yield; }
+	events += "observer ";
+}
+func async generator waitForCancellation() -> int32 {
+	var delay = tasks.sleep(60000);
+	defer {
+		tasks.cancel(delay);
+		cancelledCleanup = true;
+	}
+	blocked = true;
+	await delay;
+	yield 1;
+}
+func async consume() {
+	foreach (value : waitForCancellation()) { return; }
+}
+func async main() -> int32 {
+	var observer = observe();
+	var result = 0;
+	foreach (value : nested()) {
+		result += value;
+		if (result == 42) { break; }
+	}
+	await observer;
+	if (events != "start observer closed") { return 1; }
+	var consumer = consume();
+	while (!blocked) { yield; }
+	if (!tasks.cancel(consumer)) { return 2; }
+	try { await consumer; return 3; } catch (error: string) {
+		if (error != "task cancelled" || !cancelledCleanup) { return 4; }
+	}
+	return result;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" async-generators.x)
+expect_command(42 "" "^$" "${X}" run async-generators.xmod)

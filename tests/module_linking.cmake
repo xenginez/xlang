@@ -555,7 +555,9 @@ expect_command(1 "" "no compatible struct export for 'Counter'" "${X}" run struc
 
 file(MAKE_DIRECTORY "${work}/generators")
 file(WRITE "${work}/generators/lib.x" [=[
+import "std.async" as tasks;
 public func generator numbers(n: int32) -> int32 { yield n; yield n + 2; }
+public func async generator delayed(n: int32) -> int32 { await tasks.sleep(1); yield n; }
 ]=])
 file(WRITE "${work}/generators/app.x" [=[
 import "./lib.xmod", type=module as lib;
@@ -569,6 +571,16 @@ func main() -> int32 {
 expect_command(0 "" "^$" "${XC}" --library generators/lib.x)
 expect_command(0 "" "^$" "${XC}" generators/app.x)
 expect_command(42 "" "^$" "${X}" run generators/app.xmod)
+file(WRITE "${work}/generators/async.x" [=[
+import "./lib.xmod", type=module as lib;
+func main() -> int32 {
+	var result = 0;
+	foreach (value : lib.delayed(42)) { result += value; }
+	return result;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" generators/async.x)
+expect_command(42 "" "^$" "${X}" run generators/async.xmod)
 
 file(MAKE_DIRECTORY "${work}/versions")
 file(WRITE "${work}/versions/lib.x" "public func answer() -> int32 { return 42; }")

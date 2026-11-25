@@ -166,6 +166,7 @@ namespace
 		OPCODE(newclosure, two_words)
 		OPCODE(spawn_task, two_words)
 		OPCODE(new_generator, two_words)
+		OPCODE(new_async_generator, two_words)
 		OPCODE(call_std, two_words)
 		OPCODE(ldc_wide_integer, word_and_bits)
 		OPCODE(ldc_floating, word_and_bits)

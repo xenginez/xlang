@@ -123,6 +123,8 @@ AOT 和 JIT 支持类实例、字段访问、类与接口类型检查和转换�
 
 `func generator numbers(n: int32) -> int32 { yield n; yield n + 1; }` 声明同步生成器。调用返回 `generator<int32>`，函数体在 `foreach` 请求下一个值时运行，每次 `yield value;` 后暂停。循环提前退出会关闭生成器并执行已注册的 `defer` 和 `finally`。生成器抛出的异常传给迭代者，结束后的生成器再次遍历为空。用 `public func generator` 可从编译后的库导出。
 
+`func async generator` 同样返回 `generator<T>`，生成器可在两次产出之间 `await` 任务，或用 `yield;` 让出执行权。等待期间其他任务可以继续运行。提前退出时，异步生成器中的清理代码也可以等待任务。取消迭代任务会中断其正在等待的生成过程。
+
 `do { ... } while (condition);` 在第一次检查条件之前执行循环体。`continue` 跳到条件检查，`break` 直接退出循环。
 
 `defer { ... }` 在当前作用域退出时执行。作用域内已到达的多个 `defer` 按逆序执行，包括通过 `return`、`break` 或 `continue` 退出的情况。返回值在执行清理前求值，清理代码读取局部变量当时的值。
