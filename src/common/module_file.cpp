@@ -78,3 +78,12 @@ void x::write_module_file(const std::filesystem::path &path, const module &mod)
 {
 	write_file_atomically(path, module::save_to_memory(mod));
 }
+
+void x::require_path_within(const std::filesystem::path &path, const std::filesystem::path &directory)
+{
+	if (directory.empty())
+		return;
+	const auto relative = std::filesystem::weakly_canonical(path).lexically_relative(directory);
+	if (relative.empty() || *relative.begin() == "..")
+		throw std::runtime_error("Git dependency path escapes its checkout");
+}

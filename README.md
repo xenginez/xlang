@@ -35,6 +35,8 @@ output = "build/hello.xmod"
 
 本地依赖可写成 `[dependencies]` 下的 `math = { path = "../math/math.xproj", version = "1.2.3" }`，源码用 `import "math", type=package as math;` 导入。`xb` 会先编译依赖库，共用的项目只编译一次。也可直接依赖预编译的 `.xmod` 库。`version` 可选，用于精确匹配 `.xproj` 的 `project.version`。
 
+构建 `xb` 时检测到 Git 后，项目依赖也可写成 `math = { git = "https://example.com/math.git", tag = "v1.2.3", version = "1.2.3" }`。可用完整的 `rev` 固定提交，也可同时写 `tag` 和 `rev` 来校验标签指向。`manifest` 默认为仓库根目录的 `xlang.xproj`。检出的仓库缓存在项目输出目录下的 `.xlang-git`，构建的库与应用按相对路径一起发布。
+
 `xb check` 在内存中编译整条本地依赖链。`xb build` 在编译检查通过后写出产物，各模块的导入路径相对于模块的输出目录。发布时可以将应用和库输出到同一棵目录树，再按原布局一起复制。
 
 `xc` 和 `xb build` 会复用指纹匹配的已有 `.xmod`，保留其修改时间。编译器仍解析源码以发现导入，按项目对源码、库依赖和编译选项做内容校验，跳过未变化项目的类型检查和代码生成。删除产物后会完整重编译。

@@ -24,6 +24,7 @@ namespace x
 		std::filesystem::path directory;
 		std::map<std::string, package_module> packages;
 		std::map<std::filesystem::path, const module *> artifacts;
+		std::filesystem::path source_boundary;
 	};
 
 	struct compilation

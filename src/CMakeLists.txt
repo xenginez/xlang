@@ -5,6 +5,11 @@ target_compile_features(xlang_module PUBLIC cxx_std_20)
 target_compile_options(xlang_module PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_link_libraries(xlang_module PRIVATE ZLIB::ZLIBSTATIC)
 
+find_package(Threads REQUIRED)
+add_library(xlang_process STATIC runtime/standard_process.cpp)
+target_link_libraries(xlang_process PUBLIC xlang_module PRIVATE Threads::Threads)
+find_package(Git QUIET)
+
 add_subdirectory(x)
 add_subdirectory(xc)
 add_subdirectory(xb)
@@ -30,6 +35,7 @@ if(BUILD_TESTING)
 	add_test(NAME xlang.project_build
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXB=$<TARGET_FILE:xb> -DX=$<TARGET_FILE:x>
+		"-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
 		-P ${PROJECT_SOURCE_DIR}/tests/project_build.cmake)
 	add_executable(xlang_process_fixture ../tests/process_fixture.c)
 	add_test(NAME xlang.standard_library

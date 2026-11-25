@@ -124,6 +124,8 @@ namespace
 			std::string_view constraint = {}, std::string_view project_constraint = {})
 		{
 			const auto key = std::filesystem::weakly_canonical(path);
+			if (_environment)
+				require_path_within(key, _environment->source_boundary);
 			if (!artifact && _environment)
 				if (const auto found = _environment->artifacts.find(key); found != _environment->artifacts.end())
 					artifact = found->second;
@@ -337,9 +339,12 @@ namespace
 			_sources[index].binary_libraries.emplace("", source_module::binary_import{runtime_path, library.exports});
 		}
 
-		std::size_t load_file(const std::filesystem::path &file, std::string_view name, std::size_t depth)
+		std::size_t load_file(const std::filesystem::path &file, std::string_view name, std::size_t depth, bool standard = false)
 		{
-			return load_source(std::filesystem::canonical(file), {}, std::string(name), depth);
+			const auto canonical = std::filesystem::canonical(file);
+			if (_environment && !standard)
+				require_path_within(canonical, _environment->source_boundary);
+			return load_source(canonical, {}, std::string(name), depth);
 		}
 
 		std::size_t load_url(std::string_view reference, std::string_view base, std::size_t depth)
@@ -466,6 +471,8 @@ namespace
 						const auto extension = path.extension();
 						if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
 							throw std::runtime_error("expected a relative .dll, .so or .dylib path");
+						if (_environment)
+							require_path_within(_module_directory / path, _environment->source_boundary);
 						_sources[index].foreign_libraries.emplace(import->alias, foreign_library_import{import->source, false});
 						continue;
 					}
@@ -484,7 +491,7 @@ namespace
 					{
 						const auto resolved = standard_source(import->source);
 						const auto utf8 = resolved.generic_u8string();
-						const auto dependency = load_file(resolved, std::string(utf8.begin(), utf8.end()), depth + 1);
+						const auto dependency = load_file(resolved, std::string(utf8.begin(), utf8.end()), depth + 1, true);
 						_sources[index].dependencies.emplace(import->alias, dependency);
 						continue;
 					}

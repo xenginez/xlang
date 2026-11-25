@@ -98,8 +98,32 @@ x::project_config x::load_project(const std::filesystem::path &manifest, const s
 		if (!is_package_name(key) || !value.is_table())
 			throw std::runtime_error("expected a dependency table for '" + setting + "'");
 		const auto &fields = value.as_table();
-		check_keys(fields, setting + ".", {"path", "version", "url", "hash"});
+		check_keys(fields, setting + ".", {"path", "version", "url", "hash", "git", "tag", "rev", "manifest"});
 		const auto version = read_string(fields, "version", setting + ".version");
+		if (const auto git = read_string(fields, "git", setting + ".git"); !git.empty())
+		{
+			check_keys(fields, setting + ".", {"git", "tag", "rev", "manifest", "version"});
+			if (!git.starts_with("https://") && !git.starts_with("http://") && !git.starts_with("file://"))
+				throw std::runtime_error("Git dependency must use an HTTP, HTTPS or file URL for '" + setting + "'");
+			const auto tag = read_string(fields, "tag", setting + ".tag");
+			auto revision = read_string(fields, "rev", setting + ".rev");
+			if (tag.empty() && revision.empty())
+				throw std::runtime_error("Git dependency requires a tag or a full commit revision for '" + setting + "'");
+			if (!revision.empty() && ((revision.size() != 40 && revision.size() != 64) ||
+				revision.find_first_not_of("0123456789abcdefABCDEF") != revision.npos))
+				throw std::runtime_error("expected a full hexadecimal Git commit revision for '" + setting + "'");
+			for (auto &unit : revision)
+				if (unit >= 'A' && unit <= 'F')
+					unit = static_cast<char>(unit + ('a' - 'A'));
+			const auto path = relative_path(read_string(fields, "manifest", setting + ".manifest", "xlang.xproj"),
+				setting + ".manifest");
+			if (path.extension() != ".xproj")
+				throw std::runtime_error("expected a .xproj manifest for '" + setting + "'");
+			config.dependencies.emplace(key, project_dependency{
+				.version = version, .git = git, .tag = tag, .revision = std::move(revision), .manifest = path});
+			continue;
+		}
+		check_keys(fields, setting + ".", {"path", "version", "url", "hash"});
 		if (const auto url = read_string(fields, "url", setting + ".url"); !url.empty())
 		{
 			if (fields.contains("path"))

@@ -12,6 +12,10 @@ namespace x
 		std::string version;
 		std::string url;
 		std::string hash;
+		std::string git;
+		std::string tag;
+		std::string revision;
+		std::filesystem::path manifest;
 	};
 
 	struct project_config

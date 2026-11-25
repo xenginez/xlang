@@ -196,3 +196,70 @@ file(WRITE "${work}/graph/dry/cycle.xproj"
 file(WRITE "${work}/graph/core/cycle.xproj"
 	"[project]\nname='cycle-core'\n[build]\ntype='library'\n[dependencies]\nother={path='../dry/cycle.xproj'}\n")
 expect_command(1 "" "cyclic project dependency" "${XB}" check graph/dry/cycle.xproj)
+if(GIT_EXECUTABLE AND EXISTS "${GIT_EXECUTABLE}")
+	set(repository "${work}/git-library")
+	file(MAKE_DIRECTORY "${repository}/src" "${work}/git-app/src")
+	file(WRITE "${repository}/src/lib.x" "public func value() -> int32 { return 42; }")
+	file(WRITE "${repository}/xlang.xproj" [=[
+[project]
+name = "git-library"
+version = "1.2.3"
+[build]
+type = "library"
+]=])
+	file(WRITE "${repository}/escape.xproj" [=[
+[project]
+name = "git-library"
+version = "1.2.3"
+[build]
+type = "library"
+output = "../escape.xmod"
+]=])
+	function(fixture_git)
+		execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${repository}" ${ARGN}
+			RESULT_VARIABLE code OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 10)
+		if(NOT code STREQUAL "0")
+			message(FATAL_ERROR "Git fixture failed: ${ARGN}: ${error}")
+		endif()
+	endfunction()
+	fixture_git(init --quiet)
+	fixture_git(add -- xlang.xproj escape.xproj src/lib.x)
+	fixture_git(-c user.name=Fixture -c user.email=fixture@localhost -c commit.gpgsign=false
+		commit --quiet --allow-empty -m fixture)
+	fixture_git(tag -f xlang-1.2.3)
+	execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${repository}" rev-parse HEAD
+		RESULT_VARIABLE resolved OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE)
+	if(NOT resolved STREQUAL "0")
+		message(FATAL_ERROR "Could not resolve the Git fixture commit")
+	endif()
+	if(WIN32)
+		set(git_url "file:///${repository}")
+	else()
+		set(git_url "file://${repository}")
+	endif()
+	file(WRITE "${work}/git-app/src/main.x" "import \"math\", type=package as math; func main() -> int32 { return math.value(); }")
+	set(git_manifest [=[
+[project]
+name = "git-app"
+[build]
+output = "out/git-app.xmod"
+[dependencies]
+math = { git = "@git_url@", tag = "xlang-1.2.3", rev = "@revision@", manifest = "@selected@", version = ">=1.2.0,<2.0.0" }
+]=])
+	set(selected xlang.xproj)
+	string(CONFIGURE "${git_manifest}" document @ONLY)
+	file(WRITE "${work}/git-app/xlang.xproj" "${document}")
+	expect_command(0 "" "^$" "${XB}" check git-app/xlang.xproj)
+	expect_command(0 "Built git-app -> ${work}/git-app/out/git-app.xmod\n" "^$" "${XB}" build git-app/xlang.xproj)
+	expect_command(42 "" "^$" "${X}" run git-app/out/git-app.xmod)
+	set(selected escape.xproj)
+	string(CONFIGURE "${git_manifest}" document @ONLY)
+	file(WRITE "${work}/git-app/escape.xproj" "${document}")
+	expect_command(1 "" "Git dependency path escapes its checkout" "${XB}" check git-app/escape.xproj)
+	set(selected xlang.xproj)
+	string(LENGTH "${revision}" revision_length)
+	string(REPEAT "0" "${revision_length}" revision)
+	string(CONFIGURE "${git_manifest}" document @ONLY)
+	file(WRITE "${work}/git-app/wrong-revision.xproj" "${document}")
+	expect_command(1 "" "Git dependency revision mismatch" "${XB}" check git-app/wrong-revision.xproj)
+endif()

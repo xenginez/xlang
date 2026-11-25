@@ -1,4 +1,5 @@
 #include "project.h"
+#include "git_dependency.h"
 
 #include <stdexcept>
 #include <set>
@@ -67,9 +68,10 @@ namespace
 		}
 
 		const project_node &compile_project(const path &file, bool is_dependency, std::string_view version, unsigned depth,
-			bool check_only)
+			bool check_only, const path &checkout = {})
 		{
 			const auto manifest = std::filesystem::canonical(file);
+			require_path_within(manifest, checkout);
 			const auto [record, fresh] = _projects.try_emplace(manifest);
 			auto &node = record->second;
 			if (!fresh && !node.artifact)
@@ -85,13 +87,14 @@ namespace
 			if (!library_version_matches(node.config.version, version))
 				throw std::runtime_error("dependency '" + display(manifest) + "' requires version '" + std::string(version) +
 					"', found '" + node.config.version + "'");
+			const auto &config = node.config;
+			require_path_within(config.input, checkout);
+			require_path_within(config.output, checkout);
 			if (!fresh)
 				return node;
-
-			const auto &config = node.config;
 			if (!_outputs.insert(std::filesystem::weakly_canonical(config.output)).second)
 				throw std::runtime_error("multiple projects write the same output '" + display(config.output) + "'");
-			module_environment environment{config.output.parent_path(), {}};
+			module_environment environment{.directory = config.output.parent_path(), .source_boundary = checkout};
 			for (const auto &[name, dependency] : config.dependencies)
 			{
 				try
@@ -99,13 +102,23 @@ namespace
 					if (!dependency.url.empty())
 						environment.packages.emplace(name, package_module{
 							.version = dependency.version, .url = dependency.url, .hash = dependency.hash});
+					else if (!dependency.git.empty())
+					{
+						const auto cache = config.output.parent_path() / ".xlang-git";
+						require_path_within(cache, checkout);
+						const auto repository = checkout_git_dependency(dependency, cache);
+						const auto &lib = compile_project(repository / dependency.manifest, true,
+							dependency.version, depth + 1, check_only, repository);
+						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode, dependency.version});
+					}
 					else if (dependency.file.extension() == ".xproj")
 					{
-						const auto &lib = compile_project(dependency.file, true, dependency.version, depth + 1, check_only);
+						const auto &lib = compile_project(dependency.file, true, dependency.version, depth + 1, check_only, checkout);
 						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode, dependency.version});
 					}
 					else
 					{
+						require_path_within(dependency.file, checkout);
 						const auto *prebuilt = read_prebuilt(dependency.file);
 						const auto version = read_library_version(*prebuilt);
 						if (!library_version_matches(version, dependency.version))
