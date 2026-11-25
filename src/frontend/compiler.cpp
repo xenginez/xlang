@@ -93,7 +93,8 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 			result.bytecode._custom.entries.push_back({std::string(fingerprint_section), std::move(key)});
 	}
 	for (const auto &source : sources)
-		result.sources.push_back(utf8_path(source.program->path()));
+		if (!source.remote)
+			result.sources.push_back(utf8_path(source.program->path()));
 	for (const auto &dependency : result.bytecode._import.modules)
 		result.libraries.push_back(directory / relative_module_path(result.bytecode._string.strings.at(dependency.name)));
 	return result;

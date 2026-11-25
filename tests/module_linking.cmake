@@ -584,3 +584,84 @@ expect_command(1 "" "requires version .*found '1.4.0'" "${XC}" --check versions/
 expect_command(1 "" "requires version .*found '1.4.0'" "${X}" run versions/app.xmod)
 expect_command(0 "" "^$" "${XC}" --library versions/lib.x)
 expect_command(1 "" "found 'unversioned'" "${X}" run versions/app.xmod)
+
+if(HTTP)
+	file(REMOVE "${work}/remote.port")
+	file(WRITE "${work}/remote-server.x" [=[
+import "std.net" as net;
+import "std.fs" as fs;
+import "std.encoding" as encoding;
+import "std.text" as text;
+func reply(listener: net.TcpSocket, expected: string, status: string, headers: string, body: string) {
+	var client = await listener.acceptAsync();
+	defer { client.close(); }
+	var request = "";
+	while (text.find(request, "\r\n\r\n") < 0) {
+		var part = await client.receiveAsync(4096);
+		if (len(part) == 0) { throw "remote request ended early"; }
+		request += encoding.decodeUtf8(part);
+	}
+	if (!text.startsWith(request, expected)) { throw $"unexpected remote request: {request}"; }
+	var data = encoding.encodeUtf8(body);
+	await client.sendAllAsync(encoding.encodeUtf8($"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len(data)}\r\n{headers}\r\n"));
+	if (len(data) != 0) { await client.sendAllAsync(data); }
+}
+func main() {
+	var listener = net.listen("127.0.0.1", 0);
+	defer { listener.close(); }
+	fs.writeText("remote.port", $"{listener.localPort()}");
+	reply(listener, "GET /redirect.x HTTP/", "302 Found", "Location: /nested/library.x\r\n", "");
+	reply(listener, "GET /nested/library.x HTTP/", "200 OK", "",
+		"import \"./detail.x\" as data; var calls = 0; public func next() -> int32 { calls++; return data.initial() + calls; }");
+	reply(listener, "GET /nested/detail.x HTTP/", "200 OK", "", "public func initial() -> int32 { return 40; }");
+	reply(listener, "GET /missing.x HTTP/", "404 Not Found", "", "");
+}
+]=])
+	expect_command(0 "" "^$" "${XC}" remote-server.x)
+	file(WRITE "${work}/remote-client.cmake" [=[
+foreach(attempt RANGE 0 300)
+	if(EXISTS "${WORK}/remote.port")
+		file(READ "${WORK}/remote.port" port)
+		if(port MATCHES "^[0-9]+$")
+			break()
+		endif()
+	endif()
+	execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 0.02)
+endforeach()
+if(NOT port MATCHES "^[0-9]+$")
+	message(FATAL_ERROR "No port for remote import fixture")
+endif()
+set(ENV{NO_PROXY} "127.0.0.1")
+file(WRITE "${WORK}/remote-app.x" "
+import \"http://127.0.0.1:${port}/redirect.x\" as first;
+import \"http://127.0.0.1:${port}/nested/library.x\" as second;
+func main() -> int32 {
+	if (first.next() != 41) { return 1; }
+	return second.next();
+}")
+execute_process(COMMAND "${XC}" remote-app.x WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE compiled)
+if(NOT compiled STREQUAL "0")
+	message(FATAL_ERROR "Remote source failed to compile")
+endif()
+execute_process(COMMAND "${X}" run remote-app.xmod WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE code)
+if(NOT code STREQUAL "42")
+	message(FATAL_ERROR "Remote source result was ${code}")
+endif()
+file(WRITE "${WORK}/remote-missing.x" "import \"http://127.0.0.1:${port}/missing.x\" as missing; func main() {}")
+execute_process(COMMAND "${XC}" --check remote-missing.x WORKING_DIRECTORY "${WORK}"
+	RESULT_VARIABLE missing ERROR_VARIABLE diagnostic)
+if(NOT missing STREQUAL "1" OR NOT diagnostic MATCHES "remote source returned HTTP 404")
+	message(FATAL_ERROR "Unexpected missing source result: ${missing}: ${diagnostic}")
+endif()
+]=])
+	execute_process(
+		COMMAND "${X}" run remote-server.xmod
+		COMMAND "${CMAKE_COMMAND}" "-DWORK=${work}" "-DXC=${XC}" "-DX=${X}" -P "${work}/remote-client.cmake"
+		WORKING_DIRECTORY "${work}" RESULTS_VARIABLE remote_results ERROR_VARIABLE errors TIMEOUT 30)
+	if(NOT remote_results STREQUAL "0;0")
+		message(FATAL_ERROR "Remote import fixture failed: ${remote_results}\n${errors}")
+	endif()
+else()
+	file(WRITE "${work}/remote-disabled.x" "import \"http://127.0.0.1/source.x\" as lib; func main() {}")
+	expect_command(1 "" "remote source imports require a build with XLANG_ENABLE_HTTP" "${XC}" --check remote-disabled.x)
+endif()

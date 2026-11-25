@@ -33,6 +33,7 @@ namespace x
 			std::vector<std::string> version_requirements;
 		};
 		std::map<std::string, binary_import> binary_libraries;
+		bool remote = false;
 	};
 
 	// Module zero is the root source. Dependencies are resolved relative to the importer.

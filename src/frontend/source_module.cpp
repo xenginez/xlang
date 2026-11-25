@@ -17,6 +17,7 @@
 #include "compiler.h"
 #include "logger.h"
 #include "parser.h"
+#include "remote_source.h"
 #include "scanner.h"
 
 namespace
@@ -108,12 +109,6 @@ namespace
 		}
 
 	private:
-		struct file_record
-		{
-			std::size_t index;
-			bool visiting;
-		};
-
 		struct library_record
 		{
 			std::shared_ptr<const module_library_interface> exports;
@@ -201,36 +196,72 @@ namespace
 
 		std::size_t load_file(const std::filesystem::path &file, std::string_view name, std::size_t depth)
 		{
+			return load_source(std::filesystem::canonical(file), {}, std::string(name), depth);
+		}
+
+		std::size_t load_url(std::string_view reference, std::string_view base, std::size_t depth)
+		{
+			auto address = source_url(reference, base);
+			return load_source({}, address, address, depth);
+		}
+
+		std::size_t loaded_source(std::size_t index) const
+		{
+			if (_visiting.contains(index))
+				throw std::runtime_error("cyclic source import");
+			return index;
+		}
+
+		std::size_t load_source(const std::filesystem::path &path, std::string url, std::string name, std::size_t depth)
+		{
 			if (depth >= 128)
 				throw std::runtime_error("source import nesting limit exceeded");
-			const auto path = std::filesystem::canonical(file);
-			if (const auto known = _files.find(path); known != _files.end())
-			{
-				if (known->second.visiting)
-					throw std::runtime_error("cyclic source import");
-				return known->second.index;
-			}
+			const bool remote = !url.empty();
+			const auto local_name = path.generic_u8string();
+			const auto identity = remote ? url : std::string(local_name.begin(), local_name.end());
+			if (const auto known = _locations.find(identity); known != _locations.end())
+				return loaded_source(known->second);
 
-			const auto bytes = read_file(path);
+			std::vector<std::byte> bytes;
+			if (remote)
+			{
+				auto downloaded = fetch_source(url, module::max_file_size - _source_bytes);
+				url = std::move(downloaded.url);
+				name = url;
+				if (const auto known = _locations.find(url); known != _locations.end())
+				{
+					_locations.emplace(identity, known->second);
+					return loaded_source(known->second);
+				}
+				bytes = std::move(downloaded.bytes);
+			}
+			else
+				bytes = read_file(path);
 			if (bytes.size() > module::max_file_size - _source_bytes)
 				throw std::runtime_error("source files exceed 16 MiB in total");
 			_source_bytes += bytes.size();
 			if (_fingerprint)
 			{
-				_fingerprint->add("source");
-				_fingerprint->add_path(path);
+				_fingerprint->add(remote ? "remote source" : "source");
+				if (remote)
+					_fingerprint->add(url);
+				else
+					_fingerprint->add_path(path);
 				_fingerprint->add(name);
 				_fingerprint->add(bytes);
 			}
 
 			const auto index = _sources.size();
-			const auto record = _files.emplace(path, file_record{index, true}).first;
+			_locations.emplace(identity, index);
+			if (remote)
+				_locations.emplace(url, index);
+			_visiting.insert(index);
 			const auto program = parse(bytes, name);
 			std::erase_if(program->nodes, [](const auto &node) {
 				const auto *import = dynamic_cast<const import_node *>(node.get());
 				return import && !matches_target(*import);
 			});
-			_sources.push_back({program, {}, {}, {}});
+			_sources.push_back({program, {}, {}, {}, remote});
 			std::set<std::string> aliases;
 			for (const auto &node : program->nodes)
 			{
@@ -245,6 +276,8 @@ namespace
 						throw std::runtime_error("version constraints require a binary module or package import");
 					if (import->import_type == import_t::module_)
 					{
+						if (remote || import->source.find("://") != std::string::npos)
+							throw std::runtime_error("binary module imports require a local path");
 						const auto library = (path.parent_path() / relative_module_path(import->source)).lexically_normal();
 						_sources[index].binary_libraries.emplace(import->alias, load_library(library, nullptr, import->version));
 						continue;
@@ -256,6 +289,8 @@ namespace
 					}
 					if (import->import_type == import_t::dynamic_)
 					{
+						if (remote)
+							throw std::runtime_error("dynamic library imports require a local source file");
 						if (import->source.find('\0') != std::string::npos)
 							throw std::runtime_error("import paths cannot contain NUL bytes");
 						const auto path = utf8_path(import->source);
@@ -284,6 +319,12 @@ namespace
 						_sources[index].dependencies.emplace(import->alias, dependency);
 						continue;
 					}
+					if (remote || import->source.find("://") != std::string::npos)
+					{
+						const auto dependency = load_url(import->source, url, depth + 1);
+						_sources[index].dependencies.emplace(import->alias, dependency);
+						continue;
+					}
 					if (import->source.find('\0') != std::string::npos)
 						throw std::runtime_error("import paths cannot contain NUL bytes");
 					const auto target = utf8_path(import->source);
@@ -301,11 +342,12 @@ namespace
 				}
 			}
 
-			record->second.visiting = false;
+			_visiting.erase(index);
 			return index;
 		}
 
-		std::map<std::filesystem::path, file_record> _files;
+		std::map<std::string, std::size_t> _locations;
+		std::set<std::size_t> _visiting;
 		const module_environment *_environment;
 		build_fingerprint *_fingerprint;
 		std::filesystem::path _module_directory;

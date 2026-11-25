@@ -25,7 +25,7 @@ if(BUILD_TESTING)
 		-P ${PROJECT_SOURCE_DIR}/tests/end_to_end.cmake)
 	add_test(NAME xlang.module_linking
 		COMMAND ${CMAKE_COMMAND}
-		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x>
+		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> -DHTTP=${XLANG_ENABLE_HTTP}
 		-P ${PROJECT_SOURCE_DIR}/tests/module_linking.cmake)
 	add_test(NAME xlang.project_build
 		COMMAND ${CMAKE_COMMAND}

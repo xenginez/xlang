@@ -23,6 +23,7 @@ add_library(xlang_compiler STATIC
 	../frontend/parser.cpp
 	../frontend/scanner.cpp
 	../frontend/source_module.cpp
+	../frontend/remote_source.cpp
 	../frontend/semantic_analysis.cpp
 	../frontend/symbol_resolution.cpp
 	../frontend/type_checker.cpp
@@ -34,6 +35,11 @@ target_include_directories(xlang_compiler PRIVATE ../common ../frontend "${CMAKE
 set_source_files_properties(../frontend/source_module.cpp PROPERTIES COMPILE_DEFINITIONS
 	"XLANG_STDLIB_SOURCE=\"${PROJECT_SOURCE_DIR}/lib\";XLANG_STDLIB_INSTALLED=\"${INSTALL_LIB_DIR}/xlang\"")
 target_link_libraries(xlang_compiler PUBLIC xlang_module)
+if(XLANG_ENABLE_HTTP)
+	find_package(CURL 7.85 REQUIRED COMPONENTS HTTPS)
+	target_compile_definitions(xlang_compiler PRIVATE XLANG_ENABLE_HTTP)
+	target_link_libraries(xlang_compiler PRIVATE CURL::libcurl)
+endif()
 
 add_executable(xc main.cpp)
 target_link_libraries(xc PRIVATE xlang_compiler xlang_native xlang_loader CLI11::CLI11)

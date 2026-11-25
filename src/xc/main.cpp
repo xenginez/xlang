@@ -10,7 +10,7 @@
 
 int main(int argc, char **argv)
 {
-	CLI::App app{"Compile an xlang source file and its local imports"};
+	CLI::App app{"Compile an xlang source file and its imports"};
 	std::string input_name;
 	std::string output_name;
 	std::string entry;
