@@ -30,6 +30,56 @@ namespace
 	{
 		return reinterpret_cast<std::uintptr_t>(value.operator->());
 	}
+
+	int check_incremental_marking()
+	{
+		std::size_t live = 0;
+		x::gc_heap heap;
+		const auto root = heap.make_movable<payload>(live, 1, payload{42, {}});
+		const auto leaf = heap.make_movable<payload>(live, 1, payload{43, {}});
+		const auto branch = heap.make_movable<payload>(live, 1, payload{44, leaf});
+		const auto replacement = heap.make_movable<payload>(live, 1, payload{45, {}});
+		const auto new_root = heap.make_movable<payload>(live, 1, payload{46, {}});
+		heap.make_movable<payload>(live, 1, payload{0, {}});
+		root->child = branch;
+		x::gc_ref<payload> exposed;
+		const auto roots = [&](const x::gc_visitor &visit) { visit(root.node()); visit(exposed.node()); };
+		const auto original_address = address(root);
+		if (heap.collect_slice(roots, 1) || !heap.collecting() || address(root) != original_address)
+			return 7;
+		const auto newborn = heap.make_movable<payload>(live, 1, payload{47, {}});
+		root->child = replacement;
+		heap.write_barrier(*root.node(), replacement.node());
+		replacement->child = newborn;
+		heap.write_barrier(*replacement.node(), newborn.node());
+		exposed = new_root; // Stack and global references are rescanned even without a barrier.
+		while (!heap.collect_slice(roots, 1)) {}
+		if (live != 6 || root->child->child != newborn || exposed->value != 46 || heap.collecting() ||
+			address(root) == original_address || heap.statistics().mark_slices < 5)
+			return 8;
+		heap.collect(roots, false);
+		if (heap.statistics().old_nodes != 4)
+			return 9;
+
+		const auto delayed = heap.make_movable<payload>(live, 1, payload{48, {}});
+		const auto temporary = heap.make_movable<payload>(live, 1, payload{49, delayed});
+		const auto remembered = heap.make_movable<payload>(live, 1, payload{50, {}});
+		exposed = temporary;
+		if (heap.collect_slice(roots, 1))
+			return 10;
+		root->child = remembered;
+		heap.write_barrier(*root.node(), remembered.node());
+		while (!heap.collect_slice(roots, 1)) {}
+		if (root->child != remembered || root->child->value != 50)
+			return 11;
+
+		const auto none = [](const x::gc_visitor &) {};
+		exposed = heap.make_movable<payload>(live, 1, payload{51, temporary});
+		if (heap.collect_slice(roots, 1))
+			return 12;
+		heap.collect(none, true);
+		return live == 0 && !heap.collecting() ? 0 : 13;
+	}
 }
 
 int main()
@@ -68,7 +118,9 @@ int main()
 	if (live != sample.size() || text->text != sample || reinterpret_cast<std::uintptr_t>(text->text.data()) == before)
 		return 5;
 	const auto stats = heap.statistics();
-	return stats.minor_collections == 3 && stats.full_collections == 3 && stats.young_nodes == 1 && stats.old_nodes == 0 &&
-		stats.reclaimed_nodes == 3 && stats.relocated_nodes == 6 && stats.relocated_bytes >= sample.size() &&
-		stats.mark_slices == 6 && stats.max_pause_nanoseconds >= stats.last_pause_nanoseconds ? 0 : 6;
+	if (stats.minor_collections != 3 || stats.full_collections != 3 || stats.young_nodes != 1 || stats.old_nodes != 0 ||
+		stats.reclaimed_nodes != 3 || stats.relocated_nodes != 6 || stats.relocated_bytes < sample.size() ||
+		stats.mark_slices != 6 || stats.max_pause_nanoseconds < stats.last_pause_nanoseconds)
+		return 6;
+	return check_incremental_marking();
 }

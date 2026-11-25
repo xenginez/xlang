@@ -1145,6 +1145,7 @@ namespace
 		void run_loop(task_ref callback = nullptr)
 		{
 			std::uint32_t executed = 0;
+			std::uint32_t gc_instructions = 0;
 			for (;;)
 			{
 				if (callback && callback->status != task_status::pending)
@@ -1190,6 +1191,11 @@ namespace
 					}
 					else
 						++executed;
+				}
+				if (_heap.collecting() && ++gc_instructions == 256)
+				{
+					gc_instructions = 0;
+					advance_heap();
 				}
 				auto &frame = _active->frames.back();
 				const auto offset = frame.pc;
@@ -1686,12 +1692,24 @@ namespace
 				visit(task);
 		}
 
-		void collect_heap(bool full, std::span<const value> extra_roots = {})
+		void reset_collection_pressure()
 		{
-			_heap.collect([&](const gc_visitor &visit) { trace_heap_roots(visit, extra_roots); }, full);
 			const auto live = _object_slots + _array_slots + _tuple_slots + _closure_slots + _string_bytes + _task_slots;
 			_collection_threshold = std::max(std::size_t{1024}, live / 2);
 			_allocation_debt = 0;
+		}
+
+		void collect_heap(bool full, std::span<const value> extra_roots = {})
+		{
+			_heap.collect([&](const gc_visitor &visit) { trace_heap_roots(visit, extra_roots); }, full);
+			reset_collection_pressure();
+		}
+
+		void advance_heap(std::span<const value> extra_roots = {})
+		{
+			constexpr std::size_t nodes_per_slice = 64;
+			if (_heap.collect_slice([&](const gc_visitor &visit) { trace_heap_roots(visit, extra_roots); }, nodes_per_slice))
+				reset_collection_pressure();
 		}
 
 		void prepare_allocation(std::size_t cost, const std::size_t &used, std::size_t limit,
@@ -1700,8 +1718,10 @@ namespace
 			if (cost > limit)
 				throw allocation_limit_error(failure);
 			const bool near_limit = cost > limit - used;
-			if (near_limit || _allocation_debt >= _collection_threshold)
-				collect_heap(near_limit, extra_roots);
+			if (near_limit)
+				collect_heap(true, extra_roots);
+			else if (_heap.collecting() || _allocation_debt >= _collection_threshold)
+				advance_heap(extra_roots);
 			if (cost > limit - used)
 				throw allocation_limit_error(failure);
 			_allocation_debt += cost;

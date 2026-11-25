@@ -204,6 +204,8 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 
 `std.runtime.collectionStats()` 返回当前 VM 的 GC 指标，包括新生代和老年代节点数、各类收集次数、回收和移动的节点数、移动字节数，以及最近和最长的停顿时长。停顿时长以纳秒计。
 
+GC 把标记工作分批安排在分配点和解释器安全点。每批会重新扫描根，写屏障会记录执行期间新增的引用。标记结束后，运行时在安全点完成回收和移动压缩。达到分配上限时会立即尝试一次完整收集。`markSlices` 记录标记批次数。
+
 `class Derived : Base` 使用单继承并可赋给基类变量。`protected` 成员可在本类和派生类内访问。`func virtual` 声明虚方法，`func override` 必须匹配基类签名。执行时按对象的实际类型选择实现，`base.method()` 显式调用基类实现。`final class` 禁止继承，`func final override` 禁止再次重写。
 
 构造器先执行基类构造器，再初始化本类字段并执行构造器主体。基类需要参数时，将 `super(...)` 或 `base(...)` 写为第一条语句。可访问的无参基类构造器可省略调用。

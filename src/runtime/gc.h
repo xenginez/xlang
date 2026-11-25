@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -14,6 +15,7 @@ namespace x
 {
 	class gc_node;
 	using gc_visitor = std::function<void(gc_node *)>;
+	using gc_roots = std::function<void(const gc_visitor &)>;
 
 	class gc_space
 	{
@@ -198,7 +200,9 @@ namespace x
 			}
 		}
 		void write_barrier(gc_node &owner, gc_node *child);
-		void collect(const std::function<void(const gc_visitor &)> &roots, bool force_full);
+		void collect(const gc_roots &roots, bool force_full);
+		bool collecting() const { return _marking.has_value(); }
+		bool collect_slice(const gc_roots &roots, std::size_t budget);
 		gc_statistics statistics() const
 		{
 			auto result = _statistics;
@@ -209,6 +213,15 @@ namespace x
 
 	private:
 		void remember_young_edges(gc_node &owner);
+		void mark(gc_node *node);
+		bool collect_slice(const gc_roots &roots, std::size_t budget, bool force_full);
+		void compact(bool full);
+		struct marking_state
+		{
+			bool full;
+			std::size_t remembered_offset = 0;
+			std::vector<gc_node *> pending;
+		};
 
 		gc_space _young_space;
 		gc_space _old_space;
@@ -217,5 +230,6 @@ namespace x
 		std::vector<gc_node *> _remembered;
 		unsigned _minor_collections = 0;
 		gc_statistics _statistics;
+		std::optional<marking_state> _marking;
 	};
 }
