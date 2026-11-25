@@ -10,6 +10,7 @@
 #include "standard_file.h"
 #include "standard_process.h"
 #include "standard_socket.h"
+#include "standard_watch.h"
 
 namespace x
 {
@@ -33,5 +34,6 @@ namespace x
 		std::ostream &_output;
 		file_streams _files;
 		socket_network _network;
+		directory_watches _watches;
 	};
 }

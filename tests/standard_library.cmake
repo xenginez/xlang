@@ -1182,6 +1182,52 @@ func main() -> int32 {
 expect_command(0 "^$" "^$" "${XC}" time_zones.x)
 expect_command(42 "^$" "^$" "${X}" run time_zones.xmod)
 
+file(MAKE_DIRECTORY "${work}/watch-native")
+file(REMOVE "${work}/watch-native/文.tmp" "${work}/watch-native/generator.tmp")
+file(WRITE "${work}/native_watch.x" [=[
+import "std.fs" as fs;
+import "std.async" as tasks;
+
+func async createLater() {
+	await tasks.sleep(100);
+	fs.writeText("watch-native/generator.tmp", "ready");
+}
+
+func async main() -> int32 {
+	if (!fs.directoryWatchAvailable()) { return 42; }
+	var watcher = fs.openDirectoryWatcher("watch-native");
+	defer { watcher.close(); }
+	var path = fs.join("watch-native", "文.tmp");
+	fs.writeText(path, "created and deleted between polls");
+	if (!fs.remove(path)) { return 1; }
+	var created = false;
+	var deleted = false;
+	foreach (attempt : 0..200) {
+		foreach (event : watcher.poll()) {
+			if (event.path != path) { continue; }
+			if (event.kind == fs.ChangeKind.Created) { created = true; }
+			if (event.kind == fs.ChangeKind.Deleted) { deleted = true; }
+		}
+		if (created && deleted) { break; }
+		await tasks.sleep(5);
+	}
+	if (!created || !deleted) { return 2; }
+	watcher.close();
+	if (!watcher.closed()) { return 3; }
+	try { watcher.poll(); return 4; }
+	catch (error: string) { if (error != "directory watcher is closed or invalid") { return 5; } }
+	var producer = createLater();
+	foreach (event : fs.watchDirectory("watch-native", 5)) {
+		if (event.kind != fs.ChangeKind.Created || fs.name(event.path) != "generator.tmp") { continue; }
+		await producer;
+		return 42;
+	}
+	return 6;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" native_watch.x)
+expect_command(42 "^$" "^$" "${X}" run native_watch.xmod)
+
 if(DEFINED PROCESS_FIXTURE)
 	file(TO_CMAKE_PATH "${PROCESS_FIXTURE}" executable)
 	set(process_fixture [=[

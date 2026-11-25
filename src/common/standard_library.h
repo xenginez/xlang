@@ -39,6 +39,7 @@ namespace x
 		capture_process, tls_connect, tls_read, tls_write, tls_close, gc_stats, random_bytes, slice_bytes,
 		tls_server_available, tls_listen, tls_accept, tls_server_read, tls_server_write, tls_server_open,
 		time_zone_available, time_zone_offset, time_zone_resolve,
+		fs_watch_available, fs_watch_open, fs_watch_poll, fs_watch_close,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -194,6 +195,10 @@ namespace x
 		{"timeZoneAvailable", standard_type::bool_, {}},
 		{"timeZoneOffset", standard_type::int32_, {standard_type::int64_, standard_type::string_}},
 		{"timeZoneResolve", standard_type::int64_, {standard_type::int64_, standard_type::string_, standard_type::int32_}},
+		{"fsWatchAvailable", standard_type::bool_, {}},
+		{"fsWatchOpen", standard_type::int32_, {standard_type::string_}},
+		{"fsWatchPoll", standard_type::strings, {standard_type::int32_}},
+		{"fsWatchClose", standard_type::void_, {standard_type::int32_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

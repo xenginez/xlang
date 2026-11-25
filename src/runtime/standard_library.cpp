@@ -314,6 +314,10 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::time_zone_available: return time_zone_database_available();
 	case fn::time_zone_offset: return time_zone_offset(std::get<std::int64_t>(arguments[0]), text(1));
 	case fn::time_zone_resolve: return resolve_local_time(std::get<std::int64_t>(arguments[0]), text(1), integer(2));
+	case fn::fs_watch_available: return directory_watches::available();
+	case fn::fs_watch_open: return _watches.open(text(0));
+	case fn::fs_watch_poll: return _watches.poll(integer(0));
+	case fn::fs_watch_close: _watches.close(integer(0)); return {};
 	case fn::thread_id: return thread_id();
 	case fn::cpu_count: return static_cast<std::int32_t>(std::max(1u, std::thread::hardware_concurrency()));
 	case fn::process_id: return current_process_id();

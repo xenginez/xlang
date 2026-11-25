@@ -68,6 +68,54 @@ public func openAppend(path: string) -> FileWriter { return FileWriter.open(path
 public enum ChangeKind { Created, Modified, Deleted }
 public struct FileChange { path: string; kind: ChangeKind; }
 
+public class DirectoryWatcher {
+	var handle: int32;
+	var root: string;
+
+	private construct(path: string) {
+		this.root = path;
+		this.handle = host.fsWatchOpen(path);
+	}
+
+	public func static open(path: string) -> DirectoryWatcher { return DirectoryWatcher(path); }
+	public func closed() -> bool { return this.handle == 0; }
+	public func close() {
+		host.fsWatchClose(this.handle);
+		this.handle = 0;
+	}
+
+	public func poll() -> FileChange[] {
+		var events = host.fsWatchPoll(this.handle);
+		var changes = new FileChange[](len(events) / 2);
+		foreach (index : 0..len(changes)) {
+			var event = events[index * 2];
+			var kind = event == "create" ? ChangeKind.Created :
+				(event == "delete" ? ChangeKind.Deleted : ChangeKind.Modified);
+			changes[index] = FileChange(join(this.root, events[index * 2 + 1]), kind);
+		}
+		return changes;
+	}
+}
+
+public func directoryWatchAvailable() -> bool { return host.fsWatchAvailable(); }
+public func openDirectoryWatcher(path: string) -> DirectoryWatcher { return DirectoryWatcher.open(path); }
+
+public func async generator watchDirectory(path: string, intervalMilliseconds: int32) -> FileChange {
+	if (intervalMilliseconds <= 0) { throw "directory watch interval must be positive"; }
+	var watcher = openDirectoryWatcher(path);
+	defer { watcher.close(); }
+	while (true) {
+		var events = watcher.poll();
+		if (len(events) != 0) {
+			foreach (event : events) { yield event; }
+			continue;
+		}
+		var pause = tasks.sleep(intervalMilliseconds);
+		defer { tasks.cancel(pause); }
+		await pause;
+	}
+}
+
 public func async generator watch(path: string, intervalMilliseconds: int32) -> FileChange {
 	if (intervalMilliseconds <= 0) { throw "file watch interval must be positive"; }
 	var previous = await host.fsStampAsync(path);
