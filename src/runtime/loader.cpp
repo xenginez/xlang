@@ -157,7 +157,8 @@ namespace
 			case opcode::ldfield_: case opcode::stfield_:
 				replace_word(code, position, indices.members(inst.operand));
 				break;
-			case opcode::spawn_task_: case opcode::newclosure_: case opcode::new_generator_: case opcode::new_async_generator_:
+			case opcode::spawn_task_: case opcode::spawn_method_: case opcode::newclosure_:
+			case opcode::new_generator_: case opcode::new_async_generator_:
 				replace_word(code, position + sizeof(inst.operand), indices.types(inst.extra));
 				[[fallthrough]];
 			case opcode::call_: case opcode::callvirt_: case opcode::callinterface_:

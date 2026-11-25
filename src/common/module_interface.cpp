@@ -481,7 +481,8 @@ void x::module_interface_reader::read_object_contracts(const std::filesystem::pa
 		for (std::uint32_t slot = 0; slot < methods; ++slot)
 		{
 			object_record::method method{name(), word(), word()};
-			if (interface && (method.index != interface->function_indices[slot] || method.flags != 0))
+			if (interface && (method.index != interface->function_indices[slot] ||
+				(method.flags & ~static_cast<std::uint32_t>(qualified_t::async_))))
 				throw std::runtime_error("invalid module interface method");
 			contract.methods.push_back(std::move(method));
 		}
@@ -549,8 +550,6 @@ x::module_object_contract x::module_interface_reader::object_contract(std::uint3
 		if ((method.flags & ~valid_flags) || member.access() > access_modifier_t::protected_ ||
 			(!(qualifiers & qualified_t::static_) && (member.signature.parameters.empty() || member.signature.parameters.front() != record.type)) ||
 			(member.is_constructor() && (qualifiers != qualified_t::none_ || member.signature.result)) ||
-			((qualifiers & qualified_t::async_) && (record.type->kind != module_type_kind::class_ ||
-				(qualifiers & (qualified_t::abstract_ | qualified_t::virtual_ | qualified_t::override_)))) ||
 			!method_indices.insert(method.index).second || !signatures.emplace(method.name, member.signature.parameters).second)
 			throw std::runtime_error("invalid or duplicate module method '" + record.name + "." + method.name + "'");
 		result.methods.push_back(std::move(member));

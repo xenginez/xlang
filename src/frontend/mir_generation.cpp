@@ -912,8 +912,13 @@ namespace
 				if (receiver)
 					arguments.insert(arguments.begin(), receiver);
 				if (call.resolved_function && call.resolved_function->is_async)
-					return _builder.create_coroutine(mirnode_t::inst_spawn_task, _functions.at(call.resolved_function),
+				{
+					const auto &target = *call.resolved_function;
+					const bool dispatch = receiver && !call.direct_dispatch &&
+						(target.is_virtual || target.receiver->type->kind == type_kind_t::interface_);
+					return _builder.create_coroutine(dispatch ? mirnode_t::inst_spawn_method : mirnode_t::inst_spawn_task, _functions.at(&target),
 						_target.parent()->find_type(call.result_type->fullname), arguments);
+				}
 				if (call.resolved_function)
 					return _builder.create_call(_functions.at(call.resolved_function), arguments)->result;
 				const auto &native = static_cast<const hir_identifier_expr &>(*call.callee);

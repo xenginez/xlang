@@ -1237,7 +1237,8 @@ namespace
 			if (source.is_generator && (owner || is_foreign ||
 				(source.qualifiers != qualified_t::none_ && source.qualifiers != qualified_t::async_)))
 				fail(source, "generator functions must be module functions with at most the async modifier");
-			if (contract && (source.body || source.is_constructor || source.qualifiers != qualified_t::none_
+			if (contract && (source.body || source.is_constructor ||
+				(source.qualifiers != qualified_t::none_ && source.qualifiers != qualified_t::async_)
 				|| source.access_modifier != access_modifier_t::public_))
 				fail(source, "interface members must be public method signatures");
 			if (abstract_method && (!object || !object->is_abstract || source.body ||
@@ -1261,8 +1262,6 @@ namespace
 				fail(source, "this function modifier is not supported");
 			if (static_method && (virtual_method || overrides))
 				fail(source, "static methods cannot be virtual or override an instance method");
-			if (async_function && (virtual_method || overrides || abstract_method))
-				fail(source, "async methods require direct dispatch");
 			auto function = std::make_shared<hir_function>(source.name);
 			function->source_path = _sources[_source_index].program->path();
 			function->set_location(source.line(), source.column());
@@ -1471,6 +1470,9 @@ namespace
 				contract.methods.push_back(signature);
 			else if ((*inherited)->return_type != signature->return_type)
 				fail(source, std::format("conflicting return types for inherited interface method '{}.{}'",
+					contract.fullname(), signature->name()));
+			else if ((*inherited)->is_async != signature->is_async)
+				fail(source, std::format("conflicting async modifiers for inherited interface method '{}.{}'",
 					contract.fullname(), signature->name()));
 			else if (signature->parent == &contract)
 				*inherited = signature;

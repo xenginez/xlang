@@ -507,6 +507,7 @@ namespace x
 		call_std_,
 		await_typed_task_,
 		new_async_generator_,
+		spawn_method_,
 	};
 
 	enum class cast_mode
@@ -714,6 +715,7 @@ namespace x
 		inst_ld_dynamic_field,
 		inst_st_dynamic_field,
 		inst_spawn_task,
+		inst_spawn_method,
 		inst_await_task,
 		inst_yield_task,
 		inst_new_generator,

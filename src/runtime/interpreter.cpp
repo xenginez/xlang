@@ -641,7 +641,7 @@ namespace
 					invalid("invalid closure target");
 				function_signature(mod, extra);
 				break;
-			case opcode::spawn_task_:
+			case opcode::spawn_task_: case opcode::spawn_method_:
 				if (arg >= mod._function.entries.size())
 					invalid("invalid task function");
 				task_result(mod, extra);
@@ -1256,7 +1256,7 @@ namespace
 					break;
 				case opcode::call_: call(_functions[arg]); break;
 				case opcode::halt_: invalid("cannot execute an abstract method");
-				case opcode::callvirt_: case opcode::callinterface_:
+				case opcode::callvirt_: case opcode::callinterface_: case opcode::spawn_method_:
 				{
 					const auto &target = _functions[arg];
 					const auto count = target.parameters.size();
@@ -1265,7 +1265,14 @@ namespace
 					const auto *object = std::get_if<object_ref>(&_active->stack[_active->stack.size() - count]);
 					if (!object || !*object)
 						invalid("method call requires a non-null object");
-					call(op == opcode::callvirt_ ? dispatch_method(arg, **object) : dispatch_interface(arg, **object));
+					const bool interface = op == opcode::callinterface_ || (op == opcode::spawn_method_ &&
+						std::holds_alternative<module::type_section::interface_type>(
+							_module._type.entries[*target.parameters[0].object_index].info));
+					const auto &resolved = interface ? dispatch_interface(arg, **object) : dispatch_method(arg, **object);
+					if (op == opcode::spawn_method_)
+						create_coroutine(static_cast<std::uint32_t>(&resolved - _functions.data()), extra, false, false);
+					else
+						call(resolved);
 					break;
 				}
 				case opcode::callnative_:

@@ -639,6 +639,50 @@ func main() -> int32 { return lib.api.partner<int32>(42); }
 ]=])
 expect_command(1 "" "private to its source module" "${XC}" --check template-deploy/private.x)
 
+file(WRITE "${work}/async-methods-lib.x" [=[
+public interface Service {
+	func async compute(input: int32) -> int32;
+}
+public abstract class BaseService : Service {
+	public func async abstract compute(input: int32) -> int32;
+	public func async virtual adjust(input: int32) -> int32 {
+		yield;
+		return input + 1;
+	}
+}
+]=])
+expect_command(0 "" "^$" "${XC}" --library async-methods-lib.x)
+file(WRITE "${work}/async-methods.x" [=[
+import "./async-methods-lib.xmod", type=module as library;
+class Worker : library.BaseService {
+	public func async override compute(input: int32) -> int32 {
+		var preliminary = await base.adjust(input);
+		return await this.adjust(preliminary);
+	}
+	public func async override adjust(input: int32) -> int32 { return input + 2; }
+}
+func async main() -> int32 {
+	var worker = Worker();
+	var baseService: library.BaseService = worker;
+	var service: library.Service = worker;
+	var interfaceResult = service.compute(17);
+	var virtualResult = baseService.compute(19);
+	var directResult = worker.adjust(1);
+	if (await directResult != 3) { return 1; }
+	return await interfaceResult + await virtualResult;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" async-methods.x)
+expect_command(42 "" "^$" "${X}" run async-methods.xmod)
+file(WRITE "${work}/wrong-async-method.x" [=[
+import "./async-methods-lib.xmod", type=module as library;
+class Worker : library.Service {
+	public func compute(input: int32) -> int32 { return input; }
+}
+func main() {}
+]=])
+expect_command(1 "" "must implement public method" "${XC}" --check wrong-async-method.x)
+
 if(HTTP)
 	file(REMOVE "${work}/remote.port")
 	file(WRITE "${work}/remote-binary-lib.x" [=[
