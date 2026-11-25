@@ -197,6 +197,8 @@ file(WRITE "${work}/graph/core/cycle.xproj"
 	"[project]\nname='cycle-core'\n[build]\ntype='library'\n[dependencies]\nother={path='../dry/cycle.xproj'}\n")
 expect_command(1 "" "cyclic project dependency" "${XB}" check graph/dry/cycle.xproj)
 if(GIT_EXECUTABLE AND EXISTS "${GIT_EXECUTABLE}")
+	# The local fixture supplies its own Git configuration.
+	set(ENV{GIT_CONFIG_COUNT} "0")
 	set(repository "${work}/git-library")
 	file(MAKE_DIRECTORY "${repository}/src" "${work}/git-app/src")
 	file(WRITE "${repository}/src/lib.x" "public func value() -> int32 { return 42; }")
