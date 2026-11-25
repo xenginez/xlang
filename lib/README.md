@@ -115,3 +115,7 @@ ctest --test-dir build -C Debug -R xlang.standard_library --output-on-failure
 - `readBytesAsync`、`writeBytesAsync`、`readTextAsync` 和 `writeTextAsync` 返回任务。异步写入在提交时复制字节。已排队的操作可以通过 `std.async.cancel` 取消。
 - `FileReader` 提供 `readAsync` 和 `seekAsync`，`FileWriter` 提供 `writeAsync` 和 `flushAsync`。同一 VM 中，异步流操作与同步关闭按提交顺序执行。
 - `foreach (change : fs.watch(path, intervalMilliseconds))` 读取路径的创建、修改和删除事件。监听在首次迭代时建立基线，按间隔检查指定路径的元数据。两次检查之间的多次变更可能合并为一次事件。
+
+## 日历
+
+`std.time.DateTime` 保存公历日期、本地时分秒和毫秒，以及显式的 UTC 偏移分钟数。`fromUnixMilliseconds` 和 `toUnixMilliseconds` 在日期与有符号的 Unix 毫秒之间转换。`addDays` 保留一天内的时间与偏移，`daysInMonth` 和 `isLeapYear` 适用公历闰年规则。`weekday` 从周一的 1 到周日的 7。

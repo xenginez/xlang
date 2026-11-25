@@ -991,3 +991,30 @@ func async main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" async-files.x)
 expect_command(42 "^$" "^$" "${X}" run async-files.xmod)
+
+file(WRITE "${work}/calendar.x" [=[
+import "std.time" as time;
+func main() -> int32 {
+	var epoch = time.fromUnixMilliseconds(0, 0);
+	if (epoch != time.DateTime(1970, 1, 1, 0, 0, 0, 0, 0) || time.weekday(epoch) != 4) { return 1; }
+	var previous = time.fromUnixMilliseconds(-1, 0);
+	if (previous != time.DateTime(1969, 12, 31, 23, 59, 59, 999, 0) || time.weekday(previous) != 3) { return 2; }
+	var east = time.fromUnixMilliseconds(-1, 480);
+	if (east != time.DateTime(1970, 1, 1, 7, 59, 59, 999, 480) || time.toUnixMilliseconds(east) != -1) { return 3; }
+	var leap = time.DateTime(2000, 2, 28, 12, 30, 0, 0, -300);
+	if (time.addDays(leap, 1).day != 29 || time.addDays(leap, 2).month != 3 ||
+		time.isLeapYear(1900) || !time.isLeapYear(2000) || time.daysInMonth(2100, 2) != 28) { return 4; }
+	var youngest: int64 = -9223372036854775808;
+	var oldest: int64 = 9223372036854775807;
+	if (time.toUnixMilliseconds(time.fromUnixMilliseconds(youngest, -1439)) != youngest ||
+		time.toUnixMilliseconds(time.fromUnixMilliseconds(oldest, 1439)) != oldest) { return 5; }
+	try { time.toUnixMilliseconds(time.DateTime(1900, 2, 29, 0, 0, 0, 0, 0)); return 6; }
+	catch (error: string) { if (error != "invalid calendar day") { return 7; } }
+	try { time.fromUnixMilliseconds(0, 1440); return 8; } catch (error: string) {}
+	try { time.toUnixMilliseconds(time.DateTime(2147483647, 1, 1, 0, 0, 0, 0, 0)); return 9; }
+	catch (error: string) { if (error != "calendar time exceeds Unix timestamp range") { return 10; } }
+	return 42;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" calendar.x)
+expect_command(42 "^$" "^$" "${X}" run calendar.xmod)
