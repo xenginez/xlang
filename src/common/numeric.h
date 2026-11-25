@@ -86,6 +86,8 @@ namespace x
 		return type != basetype_t::string_ && foreign_scalar(type);
 	}
 
+	inline constexpr std::size_t max_foreign_layout_nodes = 4096;
+
 	inline std::optional<double> round_floating(const floating_format &format, double value)
 	{
 		if (!std::isfinite(value))

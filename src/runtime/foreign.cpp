@@ -171,9 +171,10 @@ namespace
 		{
 			if (!type.struct_index)
 				return;
+			_fields.reserve(type.fields.size());
 			_elements.reserve(type.fields.size() + 1);
-			for (const auto field : type.fields)
-				_elements.push_back(abi_type(field));
+			for (const auto &field : type.fields)
+				_elements.push_back(_fields.emplace_back(field).type());
 			_elements.push_back(nullptr);
 			_structure.type = FFI_TYPE_STRUCT;
 			_structure.elements = _elements.data();
@@ -196,15 +197,27 @@ namespace
 			if (!_type.struct_index)
 				return abi_argument(_type.scalar, value);
 			std::vector<std::byte> bytes(_structure.size);
+			encode_struct(bytes, value);
+			return bytes;
+		}
+
+		void encode_struct(std::span<std::byte> bytes, const foreign_value &value) const
+		{
 			for (std::size_t i = 0; i < _offsets.size(); ++i)
 			{
-				const auto argument = abi_argument(_type.fields[i], value.fields[i]);
+				const auto &layout = _fields[i];
+				auto target = bytes.subspan(_offsets[i]);
+				if (layout._type.struct_index)
+				{
+					layout.encode_struct(target, value.fields[i]);
+					continue;
+				}
+				const auto argument = abi_argument(layout._type.scalar, value.fields[i]);
 				std::visit([&](const auto &field) {
 					if constexpr (std::is_arithmetic_v<std::decay_t<decltype(field)>>)
-						std::memcpy(bytes.data() + _offsets[i], &field, sizeof(field));
+						std::memcpy(target.data(), &field, sizeof(field));
 				}, argument);
 			}
-			return bytes;
 		}
 
 		foreign_value decode_struct(std::span<const std::byte> bytes) const
@@ -213,12 +226,19 @@ namespace
 			result.fields.reserve(_offsets.size());
 			for (std::size_t i = 0; i < _offsets.size(); ++i)
 			{
-				auto slot = abi_argument(_type.fields[i], {});
+				const auto &layout = _fields[i];
+				const auto source = bytes.subspan(_offsets[i]);
+				if (layout._type.struct_index)
+				{
+					result.fields.push_back(layout.decode_struct(source));
+					continue;
+				}
+				auto slot = abi_argument(layout._type.scalar, {});
 				result.fields.push_back(std::visit([&](auto &field) -> foreign_value {
 					using field_type = std::decay_t<decltype(field)>;
 					if constexpr (std::is_arithmetic_v<field_type>)
 					{
-						std::memcpy(&field, bytes.data() + _offsets[i], sizeof(field));
+						std::memcpy(&field, source.data(), sizeof(field));
 						if constexpr (std::is_floating_point_v<field_type>)
 							return {.number = static_cast<double>(field)};
 						else
@@ -234,6 +254,7 @@ namespace
 	private:
 		const foreign_type &_type;
 		ffi_type _structure{};
+		std::vector<abi_layout> _fields;
 		std::vector<ffi_type *> _elements;
 		std::vector<std::size_t> _offsets;
 	};

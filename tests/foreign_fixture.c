@@ -62,3 +62,27 @@ EXPORT struct measurement update_measurement(struct measurement item, int32_t in
 	item.change *= 2;
 	return item;
 }
+
+struct pair
+{
+	int16_t left;
+	float right;
+};
+
+struct nested_measurement
+{
+	uint8_t tag;
+	struct measurement sample;
+	struct pair pair;
+	struct pair second;
+};
+
+EXPORT struct nested_measurement update_nested(struct nested_measurement item)
+{
+	item.sample = update_measurement(item.sample, item.tag);
+	struct pair previous = item.pair;
+	item.pair = item.second;
+	item.second = previous;
+	item.tag = 99;
+	return item;
+}

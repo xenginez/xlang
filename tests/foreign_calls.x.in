@@ -16,6 +16,10 @@ func edit(first: byte[], second: byte[], count: int32) -> int32;
 struct Measurement { tag: uint8; number: float64; change: int16; valid: bool; }
 [extern = "ffi.update_measurement"]
 func update(input: Measurement, increment: int32) -> Measurement;
+struct Pair { left: int16; right: float32; }
+struct NestedMeasurement { tag: uint8; sample: Measurement; first: Pair; second: Pair; }
+[extern = "ffi.update_nested"]
+func updateNested(input: NestedMeasurement) -> NestedMeasurement;
 
 func main() -> int32 {
 	var callback = read;
@@ -30,6 +34,13 @@ func main() -> int32 {
 	var original = Measurement(17, 4.5, -5, true);
 	var measured = update(original, 5);
 	if (measured.tag != 42 || measured.number != 9.5 || measured.change != -10 || !measured.valid || original.tag != 17) { return 4; }
+	var nested = NestedMeasurement(6, original, Pair(-7, 2.5), Pair(11, 6.0));
+	for (var i = 0; i < 300; i++) {
+		var updated = updateNested(nested);
+		if (updated.tag != 99 || !updated.sample.valid || updated.sample.number != 10.5 || updated.sample.tag != 42 ||
+			updated.first.left != 11 || updated.first.right != 6.0 || updated.second.left != -7 ||
+			updated.second.right != 2.5 || nested.tag != 6 || nested.first.left != -7) { return 5; }
+	}
 	io.println(echo("x" + "lang"));
 	return callback() + 1;
 }

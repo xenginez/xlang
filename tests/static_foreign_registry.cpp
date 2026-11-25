@@ -16,6 +16,19 @@ struct measurement
 	std::uint8_t valid;
 };
 extern "C" measurement update_measurement(measurement, std::int32_t);
+struct pair
+{
+	std::int16_t left;
+	float right;
+};
+struct nested_measurement
+{
+	std::uint8_t tag;
+	measurement sample;
+	pair first;
+	pair second;
+};
+extern "C" nested_measurement update_nested(nested_measurement);
 
 std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 {
@@ -27,6 +40,7 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 		{"math", "echo_text", reinterpret_cast<native_function>(echo_text)},
 		{"math", "edit_bytes", reinterpret_cast<native_function>(edit_bytes)},
 		{"math", "update_measurement", reinterpret_cast<native_function>(update_measurement)},
+		{"math", "update_nested", reinterpret_cast<native_function>(update_nested)},
 	};
 	return symbols;
 }

@@ -17,7 +17,7 @@ namespace x
 		basetype_t scalar = basetype_t::void_;
 		bool byte_buffer = false;
 		std::optional<std::uint32_t> struct_index;
-		std::vector<basetype_t> fields;
+		std::vector<foreign_type> fields;
 	};
 
 	struct foreign_signature

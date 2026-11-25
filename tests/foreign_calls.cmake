@@ -67,7 +67,7 @@ expect_command(1 "" "could not load native library" "${X}" run modules/missing_l
 file(WRITE "${work}/invalid_ffi_type.x" "import \"${library}\", type=dynamic as ffi; [extern=\"ffi.record_value\"] func bad(items: int32[]); func main() {}")
 expect_command(1 "" "extern parameters require C-compatible scalar types" "${XC}" invalid_ffi_type.x)
 
-file(WRITE "${work}/invalid_ffi_struct.x" "import \"${library}\", type=${library_type} as ffi; struct Invalid { field: string; } [extern=\"ffi.update_measurement\"] func bad(item: Invalid); func main() {}")
+file(WRITE "${work}/invalid_ffi_struct.x" "import \"${library}\", type=${library_type} as ffi; struct Inner { field: string; } struct Invalid { inner: Inner; } [extern=\"ffi.update_measurement\"] func bad(item: Invalid); func main() {}")
 expect_command(1 "" "extern parameters require C-compatible scalar types" "${XC}" --check invalid_ffi_struct.x)
 
 file(MAKE_DIRECTORY "${module_directory}/deps")

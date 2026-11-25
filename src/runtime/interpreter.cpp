@@ -1399,11 +1399,16 @@ namespace
 				invalid("cannot write instruction trace");
 		}
 
-		std::optional<foreign_type> foreign_abi_type(const value_type &type, bool parameter) const
+		std::optional<foreign_type> foreign_abi_type(const value_type &type, bool parameter,
+			std::size_t &remaining, std::size_t depth = 0) const
 		{
-			if (type == value_type{type.base} && (foreign_scalar(type.base) || (!parameter && type.base == basetype_t::void_)))
+			if (remaining == 0 || depth > max_inheritance_depth)
+				return {};
+			--remaining;
+			if (type == value_type{type.base} && (depth ? foreign_struct_field(type.base) :
+				foreign_scalar(type.base) || (!parameter && type.base == basetype_t::void_)))
 				return foreign_type{.scalar = type.base};
-			if (parameter && type.array_index && standard_array(_module, *type.array_index, standard_type::bytes))
+			if (!depth && parameter && type.array_index && standard_array(_module, *type.array_index, standard_type::bytes))
 				return foreign_type{.byte_buffer = true};
 			if (type.tuple_index)
 			{
@@ -1414,10 +1419,10 @@ namespace
 				result.fields.reserve(structure->element_types.size());
 				for (const auto index : structure->element_types)
 				{
-					const auto field = read_type(_module, index);
-					if (field != value_type{field.base} || !foreign_struct_field(field.base))
+					auto field = foreign_abi_type(read_type(_module, index), parameter, remaining, depth + 1);
+					if (!field)
 						return {};
-					result.fields.push_back(field.base);
+					result.fields.push_back(std::move(*field));
 				}
 				return result;
 			}
@@ -1463,13 +1468,15 @@ namespace
 						if (path.has_root_path() || (extension != ".dll" && extension != ".so" && extension != ".dylib"))
 							invalid("invalid foreign library path");
 					}
-					auto result = foreign_abi_type(function.result, false);
+					auto remaining = max_foreign_layout_nodes;
+					auto result = foreign_abi_type(function.result, false, remaining);
 					if (!result)
 						invalid("unsupported foreign result type");
 					foreign_signature signature{library, symbol, {}, std::move(*result), is_static};
 					for (const auto &parameter : function.parameters)
 					{
-						auto type = foreign_abi_type(parameter, true);
+						remaining = max_foreign_layout_nodes;
+						auto type = foreign_abi_type(parameter, true, remaining);
 						if (!type)
 							invalid("unsupported foreign parameter type");
 						signature.parameters.push_back(std::move(*type));
@@ -3312,6 +3319,31 @@ namespace
 			return string_value{allocate_string(returned.text)};
 		}
 
+		static foreign_value encode_foreign_value(const value &input, const foreign_type &type)
+		{
+			if (!type.struct_index)
+				return encode_foreign_scalar(input);
+			const auto &elements = std::get<tuple_ref>(input)->elements;
+			foreign_value result;
+			result.fields.reserve(type.fields.size());
+			for (std::size_t i = 0; i < type.fields.size(); ++i)
+				result.fields.push_back(encode_foreign_value(elements[i], type.fields[i]));
+			return result;
+		}
+
+		value decode_foreign_value(const foreign_value &input, const foreign_type &type, std::vector<value> &roots)
+		{
+			if (!type.struct_index)
+				return decode_foreign_scalar(input, type.scalar);
+			std::vector<value> fields;
+			fields.reserve(type.fields.size());
+			for (std::size_t i = 0; i < type.fields.size(); ++i)
+				fields.push_back(decode_foreign_value(input.fields[i], type.fields[i], roots));
+			const auto tuple = make_tuple(*type.struct_index, fields, roots);
+			roots.push_back(tuple);
+			return tuple;
+		}
+
 		void call_foreign(const foreign_signature &signature, std::size_t base)
 		{
 			std::vector<foreign_value> arguments;
@@ -3333,32 +3365,19 @@ namespace
 					}
 					arguments.push_back({.bytes = buffer->second});
 				}
-				else if (type.struct_index)
-				{
-					const auto &elements = std::get<tuple_ref>(input)->elements;
-					auto &fields = arguments.emplace_back().fields;
-					fields.reserve(elements.size());
-					for (const auto &field : elements)
-						fields.push_back(encode_foreign_scalar(field));
-				}
 				else
-					arguments.push_back(encode_foreign_scalar(input));
+					arguments.push_back(encode_foreign_value(input, type));
 			}
 			const auto returned = _foreign.call(signature, arguments);
 			for (const auto &[array, bytes] : buffers)
 				for (std::size_t i = 0; i < bytes.size(); ++i)
 					array->elements[i] = wide_integer{basetype_t::byte_, std::to_integer<std::uint64_t>(bytes[i])};
 			_active->stack.resize(base);
-			if (signature.result.struct_index)
+			if (signature.result.struct_index || signature.result.scalar != basetype_t::void_)
 			{
-				std::vector<value> fields;
-				fields.reserve(returned.fields.size());
-				for (std::size_t i = 0; i < returned.fields.size(); ++i)
-					fields.push_back(decode_foreign_scalar(returned.fields[i], signature.result.fields[i]));
-				push(make_tuple(*signature.result.struct_index, fields));
+				std::vector<value> roots;
+				push(decode_foreign_value(returned, signature.result, roots));
 			}
-			else if (signature.result.scalar != basetype_t::void_)
-				push(decode_foreign_scalar(returned, signature.result.scalar));
 		}
 
 		void push(value input)

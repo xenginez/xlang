@@ -1347,10 +1347,18 @@ namespace
 				fail(source, std::format("unknown native library alias '{}'", alias));
 			const auto compatible = [](const auto &type) { return type->is_base() && foreign_scalar(type->base_type); };
 			const auto c_structure = [](const auto &type) {
-				return type->kind == type_kind_t::struct_ && !type->element_types.empty() &&
-					std::ranges::all_of(type->element_types, [](const auto &field) {
-						return field->is_base() && foreign_struct_field(field->base_type);
-					});
+				std::size_t remaining = max_foreign_layout_nodes;
+				const auto check = [&](auto &&self, const hir_type &field, std::size_t depth) -> bool {
+					if (remaining == 0 || depth > max_inheritance_depth)
+						return false;
+					--remaining;
+					if (field.is_base())
+						return foreign_struct_field(field.base_type);
+					return field.kind == type_kind_t::struct_ && !field.element_types.empty() &&
+						std::ranges::all_of(field.element_types,
+							[&](const auto &nested) { return self(self, *nested, depth + 1); });
+				};
+				return type->kind == type_kind_t::struct_ && check(check, *type, 0);
 			};
 			for (const auto &parameter : function.parameters)
 			{
