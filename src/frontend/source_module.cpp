@@ -194,6 +194,100 @@ namespace
 			std::shared_ptr<module> artifact;
 		};
 
+		struct remote_bundle
+		{
+			std::string_view url;
+			std::string_view digest;
+			std::map<std::filesystem::path, std::vector<std::byte>> mounted;
+			std::map<std::filesystem::path, remote_library> resolved;
+			std::set<std::filesystem::path> visiting;
+		};
+
+		const remote_library &resolve_bundled_library(remote_bundle &bundle, const std::filesystem::path &path,
+			const std::vector<std::byte> &bytes, std::size_t depth)
+		{
+			if (const auto known = bundle.resolved.find(path); known != bundle.resolved.end())
+				return known->second;
+			if (!bundle.visiting.insert(path).second)
+				throw std::runtime_error("cyclic embedded binary module import");
+			auto library = embed_remote_library(bytes, sha256(bytes), bundle, path, depth);
+			const auto result = bundle.resolved.emplace(path, std::move(library)).first;
+			bundle.visiting.erase(path);
+			return result->second;
+		}
+
+		remote_library embed_remote_library(const std::vector<std::byte> &bytes, const std::string &digest,
+			remote_bundle &bundle, const std::filesystem::path &path, std::size_t depth)
+		{
+			if (depth >= 128 || _embedded_artifacts.size() >= 512)
+				throw std::runtime_error("remote binary module dependency limit exceeded");
+			std::size_t decoded_size;
+			auto artifact = module::load_from_memory(bytes, &decoded_size);
+			if (!artifact || artifact->_version != module_version || module_function_record(*artifact, entry_section_name) ||
+				!module_function_record(*artifact, module_initializer_section_name))
+				throw std::runtime_error("invalid or unsupported remote xlang library module");
+			if (decoded_size > 4 * module::max_file_size - _remote_decoded_size)
+				throw std::runtime_error("remote binary module graph exceeds 64 MiB");
+			_remote_decoded_size += decoded_size;
+			for (const auto &entry : artifact->_custom.entries)
+				if (entry.name == foreign_functions_section_name || entry.name == static_foreign_functions_section_name)
+					throw std::runtime_error("remote binary modules cannot bind native libraries");
+
+			auto published = read_embedded_libraries(*artifact);
+			for (auto &[name, payload] : published)
+			{
+				const auto location = (path.parent_path() / utf8_path(name)).lexically_normal();
+				const auto [existing, added] = bundle.mounted.try_emplace(location, std::move(payload));
+				if (!added && existing->second != payload)
+					throw std::runtime_error("conflicting bundled remote library '" + name + "'");
+			}
+			const auto original_paths = read_embedded_import_paths(*artifact);
+			const auto requirements = read_version_requirements(*artifact);
+			auto identity = std::string(bundle.url) + "\n" + digest;
+			if (!path.empty())
+			{
+				const auto name = path.generic_u8string();
+				identity += "\n" + std::string(bundle.digest) + "\n";
+				identity.append(name.begin(), name.end());
+			}
+			embedded_import_paths paths;
+			for (const auto &entry : artifact->_import.modules)
+			{
+				const auto &dependency = artifact->_string.strings.at(entry.name);
+				const auto redirect = original_paths.find(dependency);
+				const auto relative = relative_module_path(dependency);
+				const auto location = (path.parent_path() /
+					(redirect == original_paths.end() ? relative : relative_module_path(redirect->second))).lexically_normal();
+				const auto bundled = bundle.mounted.find(location);
+				if (bundled == bundle.mounted.end() && (!path.empty() || redirect != original_paths.end()))
+					throw std::runtime_error("missing bundled remote library '" + dependency + "'");
+				const auto &child = bundled == bundle.mounted.end()
+					? download_library(dependency, bundle.url, depth + 1)
+					: resolve_bundled_library(bundle, location, bundled->second, depth + 1);
+				const auto version = read_library_version(*child.artifact);
+				const auto [first, last] = requirements.equal_range(dependency);
+				for (auto required = first; required != last; ++required)
+					if (!library_version_matches(version, required->second))
+						throw std::runtime_error("remote binary dependency '" + dependency + "' requires version '" +
+							required->second + "', found '" + (version.empty() ? "unversioned" : version) + "'");
+				const auto basename = child.name.substr(child.name.rfind('/') + 1);
+				paths.emplace(dependency, basename);
+				identity += "\n" + basename;
+			}
+			write_embedded_libraries(*artifact, {});
+			write_embedded_import_paths(*artifact, paths);
+			auto payload = paths.empty() && published.empty() ? bytes : module::save_to_memory(*artifact);
+			if (payload.size() > module::max_file_size - _embedded_size)
+				throw std::runtime_error("embedded remote binary modules exceed 16 MiB");
+			if (_embedded_artifacts.size() >= 512)
+				throw std::runtime_error("remote binary module dependency limit exceeded");
+			auto name = ".xlang-embedded/" + sha256(std::as_bytes(std::span(identity))) + ".xmod";
+			_embedded_size += payload.size();
+			_embedded.emplace(name, std::move(payload));
+			_embedded_artifacts.emplace((_module_directory / utf8_path(name)).lexically_normal(), artifact);
+			return {std::move(name), digest, std::move(artifact)};
+		}
+
 		const remote_library &download_library(std::string_view reference, std::string_view base, std::size_t depth,
 			std::string_view expected = {}, std::string_view package_hash = {})
 		{
@@ -220,46 +314,9 @@ namespace
 				}
 				else
 				{
-					std::size_t decoded_size;
-					auto artifact = module::load_from_memory(downloaded.bytes, &decoded_size);
-					if (!artifact || artifact->_version != module_version || module_function_record(*artifact, entry_section_name) ||
-						!module_function_record(*artifact, module_initializer_section_name))
-						throw std::runtime_error("invalid or unsupported remote xlang library module");
-					if (decoded_size > 4 * module::max_file_size - _remote_decoded_size)
-						throw std::runtime_error("remote binary module graph exceeds 64 MiB");
-					_remote_decoded_size += decoded_size;
-					for (const auto &entry : artifact->_custom.entries)
-						if (entry.name == foreign_functions_section_name || entry.name == static_foreign_functions_section_name)
-							throw std::runtime_error("remote binary modules cannot bind native libraries");
-					if (!read_embedded_import_paths(*artifact).empty() || !read_embedded_libraries(*artifact).empty())
-						throw std::runtime_error("remote binary modules must publish their library dependency files separately");
-					auto identity = downloaded.url + "\n" + digest;
-					embedded_import_paths paths;
-					const auto requirements = read_version_requirements(*artifact);
-					for (const auto &entry : artifact->_import.modules)
-					{
-						const auto &dependency = artifact->_string.strings.at(entry.name);
-						relative_module_path(dependency);
-						const auto &child = download_library(dependency, downloaded.url, depth + 1);
-						const auto version = read_library_version(*child.artifact);
-						const auto [first, last] = requirements.equal_range(dependency);
-						for (auto required = first; required != last; ++required)
-							if (!library_version_matches(version, required->second))
-								throw std::runtime_error("remote binary dependency '" + dependency + "' requires version '" +
-									required->second + "', found '" + (version.empty() ? "unversioned" : version) + "'");
-						const auto basename = child.name.substr(child.name.rfind('/') + 1);
-						paths.emplace(dependency, basename);
-						identity += "\n" + basename;
-					}
-					write_embedded_import_paths(*artifact, paths);
-					auto payload = paths.empty() ? std::move(downloaded.bytes) : module::save_to_memory(*artifact);
-					if (payload.size() > module::max_file_size - _embedded_size)
-						throw std::runtime_error("embedded remote binary modules exceed 16 MiB");
-					const auto name = ".xlang-embedded/" + sha256(std::as_bytes(std::span(identity))) + ".xmod";
-					_embedded_size += payload.size();
-					_embedded.emplace(name, std::move(payload));
-					_embedded_artifacts.emplace((_module_directory / utf8_path(name)).lexically_normal(), artifact);
-					known = _remote_libraries.emplace(address, remote_library{name, digest, std::move(artifact)}).first;
+					remote_bundle bundle{downloaded.url, digest};
+					auto library = embed_remote_library(downloaded.bytes, digest, bundle, {}, depth);
+					known = _remote_libraries.emplace(address, std::move(library)).first;
 					_remote_libraries.try_emplace(downloaded.url, known->second);
 				}
 				_remote_visiting.erase(address);

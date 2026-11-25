@@ -54,6 +54,7 @@ x::embedded_libraries x::read_embedded_libraries(const module &source)
 
 void x::write_embedded_libraries(module &target, const embedded_libraries &libraries)
 {
+	std::erase_if(target._custom.entries, [](const auto &section) { return section.name == section_name; });
 	if (libraries.empty())
 		return;
 	module::custom_section::entry section{std::string(section_name), {}};
@@ -97,6 +98,7 @@ x::embedded_import_paths x::read_embedded_import_paths(const module &source)
 
 void x::write_embedded_import_paths(module &target, const embedded_import_paths &paths)
 {
+	std::erase_if(target._custom.entries, [](const auto &section) { return section.name == paths_section; });
 	if (paths.empty())
 		return;
 	module::custom_section::entry section{std::string(paths_section), {}};

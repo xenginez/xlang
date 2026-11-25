@@ -95,7 +95,7 @@ AOT 和 JIT 支持类实例、字段访问、类与接口类型检查和转换�
 
 启用 `XLANG_ENABLE_HTTP` 的构建可以直接导入 HTTP 或 HTTPS 上的 `.x` 源文件。远程源码中的相对导入以下载后的 URL 为基准。编译器将远程源码与应用一起编译，运行时无需重新下载。
 
-远程库可用 `import "https://example.com/math.xmod", type=module, version=">=1.2.0,<2.0.0" as math;` 导入。也可在项目依赖中声明 `math = { url = "https://example.com/math.xmod", version = "1.2.3" }`，再用 `type=package` 导入。两种写法都接受可选的 `hash="sha256:<64 位十六进制摘要>"`，校验指定库文件。部署远程库时，按各模块记录的相对路径提供其 `.xmod` 依赖。编译器从重定向后的 URL 解析依赖并嵌入整条依赖链。远程二进制库使用 xlang 模块依赖，原生库经本地导入。
+远程库可用 `import "https://example.com/math.xmod", type=module, version=">=1.2.0,<2.0.0" as math;` 导入。也可在项目依赖中声明 `math = { url = "https://example.com/math.xmod", version = "1.2.3" }`，再用 `type=package` 导入。两种写法都接受可选的 `hash="sha256:<64 位十六进制摘要>"`，校验指定库文件。编译器读取远程库自带的依赖，从重定向后的 URL 下载其余相对路径依赖，并把整条依赖链嵌入输出。远程二进制库使用 xlang 模块依赖，原生库经本地导入。
 
 `xc --library helper.x -o helper.xmod` 可单独编译库模块。库模块包含全局初始化代码，并且无需声明 `main`。
 

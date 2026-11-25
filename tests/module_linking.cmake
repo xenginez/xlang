@@ -732,7 +732,7 @@ import "std.net" as net;
 import "std.fs" as fs;
 import "std.encoding" as encoding;
 import "std.text" as text;
-func respond(listener: net.TcpSocket, expected: string, status: string, headers: string, data: byte[]) {
+func serve(listener: net.TcpSocket, expected: string, status: string, headers: string, data: byte[], pendingFile: string) {
 	var client = await listener.acceptAsync();
 	defer { client.close(); }
 	var request = "";
@@ -742,8 +742,12 @@ func respond(listener: net.TcpSocket, expected: string, status: string, headers:
 		request += encoding.decodeUtf8(part);
 	}
 	if (!text.startsWith(request, expected)) { throw $"unexpected remote request: {request}"; }
+	if (pendingFile != "") { data = fs.readBytes(pendingFile); }
 	await client.sendAllAsync(encoding.encodeUtf8($"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len(data)}\r\n{headers}\r\n"));
 	if (len(data) != 0) { await client.sendAllAsync(data); }
+}
+func respond(listener: net.TcpSocket, expected: string, status: string, headers: string, data: byte[]) {
+	serve(listener, expected, status, headers, data, "");
 }
 func reply(listener: net.TcpSocket, expected: string, status: string, headers: string, body: string) {
 	respond(listener, expected, status, headers, encoding.encodeUtf8(body));
@@ -766,6 +770,9 @@ func main() {
 	respond(listener, "GET /graph.xmod HTTP/", "302 Found", "Location: /moved/remote-binary-parent.xmod\r\n", []);
 	respond(listener, "GET /moved/remote-binary-parent.xmod HTTP/", "200 OK", "", fs.readBytes("remote-binary-parent.xmod"));
 	respond(listener, "GET /moved/remote-binary-lib.xmod HTTP/", "200 OK", "", binary);
+	respond(listener, "GET /moved/remote-binary-parent.xmod HTTP/", "200 OK", "", fs.readBytes("remote-binary-parent.xmod"));
+	respond(listener, "GET /moved/remote-binary-lib.xmod HTTP/", "200 OK", "", binary);
+	serve(listener, "GET /packaged.xmod HTTP/", "200 OK", "", [], "remote-binary-package.xmod");
 }
 ]=])
 	expect_command(0 "" "^$" "${XC}" remote-server.x)
@@ -860,9 +867,31 @@ execute_process(COMMAND "${XC}" remote-graph.x WORKING_DIRECTORY "${WORK}" RESUL
 if(NOT compiled STREQUAL "0")
 	message(FATAL_ERROR "Remote transitive modules failed to compile")
 endif()
+
+file(WRITE "${WORK}/remote-binary-package.x" "
+import \"http://127.0.0.1:${port}/moved/remote-binary-parent.xmod\", type=module as parent;
+public func next() -> int32 { return parent.forward().value; }
+public template<T> func forward(value: T) -> T { return parent.relay(value); }
+")
+execute_process(COMMAND "${XC}" --library --library-version 2.0.0 remote-binary-package.x
+	WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE compiled)
+if(NOT compiled STREQUAL "0")
+	message(FATAL_ERROR "Remote library package failed to compile")
+endif()
+file(SHA256 "${WORK}/remote-binary-package.xmod" packaged_hash)
+file(WRITE "${WORK}/remote-bundled.x" "
+import \"http://127.0.0.1:${port}/packaged.xmod\", type=module, version=\"2.0.0\", hash=\"${packaged_hash}\" as bundled;
+func main() -> int32 {
+	if (bundled.next() != 41) { return 1; }
+	return bundled.forward(bundled.next());
+}")
+execute_process(COMMAND "${XC}" remote-bundled.x WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE compiled)
+if(NOT compiled STREQUAL "0")
+	message(FATAL_ERROR "Published library with its own embedded graph failed to compile")
+endif()
 file(MAKE_DIRECTORY "${WORK}/published")
-file(COPY "${WORK}/remote-binary-app.xmod" "${WORK}/remote-graph.xmod" DESTINATION "${WORK}/published")
-foreach(app IN ITEMS remote-binary-app remote-package remote-graph)
+file(COPY "${WORK}/remote-binary-app.xmod" "${WORK}/remote-graph.xmod" "${WORK}/remote-bundled.xmod" DESTINATION "${WORK}/published")
+foreach(app IN ITEMS remote-binary-app remote-package remote-graph remote-bundled)
 	execute_process(COMMAND "${X}" run "${app}.xmod" WORKING_DIRECTORY "${WORK}/published" RESULT_VARIABLE code)
 	if(NOT code STREQUAL "42")
 		message(FATAL_ERROR "Embedded binary application ${app} returned ${code}")
