@@ -5,8 +5,11 @@
 #include <stdexcept>
 #include <utility>
 
-x::parallel_workers::parallel_workers()
+x::parallel_workers::parallel_workers(std::shared_ptr<parallel_worker_budget> inherited)
+	: _budget(inherited ? inherited : std::make_shared<parallel_worker_budget>()), _nested(inherited != nullptr)
 {
+	if (_nested)
+		return;
 	const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
 	_queues.resize(count);
 	_threads.reserve(count);
@@ -32,6 +35,27 @@ std::uint64_t x::parallel_workers::submit(job run)
 	if (_queued + _running.size() + _completed.size() >= 32)
 		throw std::runtime_error("parallel task limit exceeded");
 	const auto id = _next_id++;
+	if (_nested)
+	{
+		reap_nested_threads();
+		// A suspended parent occupies a pool thread while its child runs.
+		if (!_budget->nested_slots.try_acquire())
+			throw std::runtime_error("parallel nested worker limit exceeded");
+		try
+		{
+			const auto token = _running.try_emplace(id).first->second.get_token();
+			_nested_threads.try_emplace(id, [this, item = request{id, std::move(run)}, token]() mutable {
+				run_request(std::move(item), token);
+			});
+		}
+		catch (...)
+		{
+			_running.erase(id);
+			_budget->nested_slots.release();
+			throw;
+		}
+		return id;
+	}
 	_queues[id % _queues.size()].push_back({id, std::move(run)});
 	++_queued;
 	_changed.notify_all();
@@ -41,12 +65,15 @@ std::uint64_t x::parallel_workers::submit(job run)
 bool x::parallel_workers::cancel(std::uint64_t id)
 {
 	std::lock_guard lock(_mutex);
-	auto &queue = _queues[id % _queues.size()];
-	if (const auto pending = std::ranges::find(queue, id, &request::id); pending != queue.end())
+	if (!_nested)
 	{
-		queue.erase(pending);
-		--_queued;
-		return true;
+		auto &queue = _queues[id % _queues.size()];
+		if (const auto pending = std::ranges::find(queue, id, &request::id); pending != queue.end())
+		{
+			queue.erase(pending);
+			--_queued;
+			return true;
+		}
 	}
 	const auto running = _running.find(id);
 	return running != _running.end() && running->second.request_stop();
@@ -55,9 +82,15 @@ bool x::parallel_workers::cancel(std::uint64_t id)
 std::deque<x::parallel_workers::completion> x::parallel_workers::take_completed()
 {
 	std::lock_guard lock(_mutex);
+	reap_nested_threads();
 	std::deque<completion> completed;
 	completed.swap(_completed);
 	return completed;
+}
+
+void x::parallel_workers::reap_nested_threads()
+{
+	std::erase_if(_nested_threads, [this](const auto &entry) { return !_running.contains(entry.first); });
 }
 
 void x::parallel_workers::wait(std::optional<std::chrono::steady_clock::time_point> deadline)
@@ -84,25 +117,30 @@ void x::parallel_workers::work(std::stop_token stop, std::size_t worker)
 		auto item = std::move(_queues[queue].front());
 		_queues[queue].pop_front();
 		--_queued;
-		const auto running = _running.try_emplace(item.id).first;
-		const auto token = running->second.get_token();
+		const auto token = _running.try_emplace(item.id).first->second.get_token();
 		lock.unlock();
+		run_request(std::move(item), token);
+	}
+}
 
-		worker_result result;
-		try
-		{
-			result = item.run(token);
-		}
-		catch (const std::exception &error)
-		{
-			result = {std::string(error.what()), true, {}};
-		}
-
-		lock.lock();
-		_running.erase(running);
+void x::parallel_workers::run_request(request item, std::stop_token token)
+{
+	worker_result result;
+	try
+	{
+		result = item.run(token);
+	}
+	catch (const std::exception &error)
+	{
+		result = {{std::string(error.what()), {}}, true, {}};
+	}
+	{
+		std::lock_guard lock(_mutex);
+		_running.erase(item.id);
+		if (_nested)
+			_budget->nested_slots.release();
 		if (!token.stop_requested())
 			_completed.push_back({item.id, std::move(result)});
-		lock.unlock();
-		_changed.notify_all();
 	}
+	_changed.notify_all();
 }

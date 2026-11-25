@@ -12,7 +12,7 @@ namespace x
 		struct completion
 		{
 			std::uint64_t id;
-			worker_value payload;
+			worker_payload payload;
 			bool failed = false;
 		};
 
@@ -30,7 +30,7 @@ namespace x
 	{
 	public:
 		explicit parallel_channel(std::int32_t capacity);
-		void send(const std::shared_ptr<parallel_mailbox> &owner, std::uint64_t id, worker_value message);
+		void send(const std::shared_ptr<parallel_mailbox> &owner, std::uint64_t id, worker_payload message);
 		void receive(const std::shared_ptr<parallel_mailbox> &owner, std::uint64_t id);
 		void close();
 		bool cancel(const parallel_mailbox *owner, std::uint64_t id);
@@ -40,13 +40,13 @@ namespace x
 		{
 			std::shared_ptr<parallel_mailbox> owner;
 			std::uint64_t id;
-			worker_value message;
+			worker_payload message;
 		};
 
 		std::mutex _mutex;
 		std::size_t _capacity;
 		bool _closed = false;
-		std::deque<worker_value> _messages;
+		std::deque<worker_payload> _messages;
 		std::deque<request> _senders;
 		std::deque<request> _receivers;
 	};

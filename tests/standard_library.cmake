@@ -512,7 +512,16 @@ import "std.fs" as fs;
 
 var visits = dependency.next();
 enum Failure { Example }
-class State {}
+class State {
+	public var links: object[];
+	public var number: int32;
+	construct(number: int32) { this.number = number; }
+	public func virtual read() -> int32 { return this.number; }
+}
+class AdjustedState : State {
+	construct(number: int32) { super(number); }
+	public func override read() -> int32 { return this.number + 1; }
+}
 struct Packet {
 	thread: int64;
 	copied: int32[];
@@ -522,6 +531,7 @@ struct Packet {
 }
 
 func raiseFailure() -> int32 { throw Failure.Example; }
+func callbackPlaceholder() -> bool { return false; }
 
 func untilCancelled() {
 	defer { fs.writeText("parallel-cleaned", "done"); }
@@ -570,24 +580,44 @@ func async main() -> int32 {
 	try { await threading.spawn<int32>(raiseFailure); return 3; } catch (error: Failure) {
 		if (error != Failure.Example) { return 4; }
 	}
-	var state = State();
-	try {
-		threading.spawn<bool>(func([state]) -> bool { return state != null; });
-		return 5;
-	} catch (error: string) {
-		if (error != "parallel values cannot contain class instances") { return 6; }
-	}
-	var cycle: object[] = [null];
+	var state: State = new AdjustedState(39);
+	var cycle: object[] = [null, null, null];
 	cycle[0] = cycle;
+	cycle[1] = state;
+	state.links = cycle;
+	var callback = func([cycle]) -> bool { return cast<object[]>(cycle[0]) == cycle; };
+	cycle[2] = (state, callback);
+	var copied = await threading.spawn<State>(func([state, cycle]) -> State {
+		if (state.links != cycle || cast<State>(cycle[1]) != state) { throw "worker lost its captured graph"; }
+		return await threading.spawn<State>(func([state]) -> State {
+			var links = state.links;
+			if (cast<object[]>(links[0]) != links || cast<State>(links[1]) != state) { throw "child lost its captured graph"; }
+			var pair = cast<(State, func() -> bool)>(links[2]);
+			var original: State = null;
+			var check: func() -> bool = callbackPlaceholder;
+			tuple(original, check) = pair;
+			if (original != state || !check()) { throw "child lost its tuple or closure cycle"; }
+			state.number += 2;
+			return state;
+		});
+	});
+	if (state.number != 39 || copied == state || copied.read() != 42 ||
+		cast<State>(copied.links[1]) != copied || cast<object[]>(copied.links[0]) != copied.links) { return 5; }
+	var channel = threading.openChannel(1);
+	await threading.send(channel, copied);
+	var received = cast<State>(await threading.receive(channel));
+	if (received == copied || received.read() != 42 || cast<State>(received.links[1]) != received) { return 8; }
 	try {
-		threading.spawn<int32>(func([cycle]) -> int32 { return len(cycle); });
-		return 7;
-	} catch (error: string) {
-		if (error != "parallel values cannot contain cycles") { return 8; }
+		await threading.spawn<int32>(func([copied]) -> int32 { throw copied; });
+		return 6;
+	} catch (error: State) {
+		if (error == copied || error.read() != 42 || cast<State>(error.links[1]) != error) { return 7; }
 	}
 
 	var mapped = await concurrent.parallelMapOrdered<int32, int32>([1, 2, 3, 4, 5, 6, 7, 8, 9],
-		func(n: int32) -> int32 { return n * n; });
+		func(n: int32) -> int32 {
+			return await threading.spawn<int32>(func([n]) -> int32 { return n * n; });
+		});
 	foreach (number, index : mapped) {
 		if (number != (index + 1) * (index + 1)) { return 9; }
 	}
@@ -687,9 +717,11 @@ func async main() -> int32 {
 	var entered = threading.openChannel(1);
 	var finished = threading.openChannel(1);
 	var waiting = threading.spawn(func([outbox, entered, finished]) {
-		defer { await threading.send(finished, true); }
-		await threading.send(entered, true);
-		await threading.receive(outbox);
+		await threading.spawn(func([outbox, entered, finished]) {
+			defer { await threading.send(finished, true); }
+			await threading.send(entered, true);
+			await threading.receive(outbox);
+		});
 	});
 	await threading.receive(entered);
 	if (!tasks.cancel(waiting)) { return 14; }

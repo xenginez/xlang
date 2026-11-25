@@ -136,6 +136,7 @@ namespace
 		std::uint32_t type_index;
 		managed_slots elements;
 
+		tuple_storage(std::span<std::byte> bytes, std::uint32_t type) : type_index(type), elements(bytes, value{}) {}
 		tuple_storage(std::span<std::byte> bytes, std::uint32_t type, std::span<const value> values)
 			: type_index(type), elements(bytes, values) {}
 		tuple_storage(std::span<std::byte> bytes, tuple_storage &&old) noexcept
@@ -149,6 +150,8 @@ namespace
 		std::uint32_t target_index;
 		managed_slots captures;
 
+		closure_storage(std::span<std::byte> bytes, std::uint32_t type, std::uint32_t target)
+			: type_index(type), target_index(target), captures(bytes, value{}) {}
 		closure_storage(std::span<std::byte> bytes, std::uint32_t type, std::uint32_t target, std::span<const value> values)
 			: type_index(type), target_index(target), captures(bytes, values) {}
 		closure_storage(std::span<std::byte> bytes, closure_storage &&old) noexcept
@@ -936,9 +939,11 @@ namespace
 	{
 	public:
 		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
-			std::ostream *trace = nullptr, std::stop_token worker_stop = {})
+			std::ostream *trace = nullptr, std::stop_token worker_stop = {},
+			std::shared_ptr<parallel_worker_budget> worker_budget = {})
 			: _module(mod), _module_directory(module_directory), _output(output), _trace(trace),
-			  _foreign(module_directory), _standard_library(output), _worker_stop(std::move(worker_stop))
+			  _foreign(module_directory), _standard_library(output), _worker_stop(std::move(worker_stop)),
+			  _worker_budget(std::move(worker_budget))
 		{
 			if (mod._version != module_version)
 				invalid("unsupported bytecode module version");
@@ -1917,13 +1922,13 @@ namespace
 			return implementation;
 		}
 
-		object_ref allocate_object(std::uint32_t index)
+		object_ref allocate_object(std::uint32_t index, std::span<const value> extra_roots = {})
 		{
 			if (_abstract_classes[index])
 				invalid("cannot instantiate abstract class");
 			const auto &layout = class_type(_module, index).member_indices;
 			const auto slots = layout.size() + 1;
-			prepare_allocation(slots, _object_slots, max_values, "object allocation limit exceeded");
+			prepare_allocation(slots, _object_slots, max_values, "object allocation limit exceeded", extra_roots);
 			const auto object = _heap.make_movable_with_tail<object_storage>(_object_slots, slots, managed_slots::bytes_for(layout.size()), index);
 			for (std::size_t i = 0; i < layout.size(); ++i)
 			{
@@ -2313,43 +2318,44 @@ namespace
 		struct worker_snapshot
 		{
 			std::map<const gc_node *, worker_aggregate_ref> copies;
-			std::set<const gc_node *> visiting;
+			std::vector<worker_aggregate> aggregates;
+			std::vector<std::span<const value>> pending;
 			std::size_t values = 0;
 			std::size_t text_bytes = 0;
 			bool channel_message = false;
 		};
 
-		static worker_value snapshot(const value &input, worker_snapshot &state, std::size_t depth = 0)
+		static worker_value snapshot(const value &input, worker_snapshot &state)
 		{
-			if (++state.values > max_values || depth > max_inheritance_depth)
-				invalid("parallel value size or nesting limit exceeded");
+			if (++state.values > max_values)
+				invalid("parallel value size limit exceeded");
 			return std::visit([&](const auto &item) -> worker_value {
 				using T = std::decay_t<decltype(item)>;
-				if constexpr (std::is_same_v<T, array_ref> || std::is_same_v<T, tuple_ref> || std::is_same_v<T, closure_ref>)
+				if constexpr (std::is_same_v<T, array_ref> || std::is_same_v<T, tuple_ref> ||
+					std::is_same_v<T, closure_ref> || std::is_same_v<T, object_ref>)
 				{
-					if (const auto found = state.copies.find(item.node()); found != state.copies.end())
-						return found->second;
-					if (!state.visiting.insert(item.node()).second)
-						invalid("parallel values cannot contain cycles");
-					auto copied = std::make_shared<worker_aggregate>();
-					copied->type_index = item->type_index;
-					std::span<const value> elements;
+					if (!item)
+						return worker_null{};
+					const auto [position, inserted] = state.copies.try_emplace(item.node(), worker_aggregate_ref{state.aggregates.size()});
+					if (!inserted)
+						return position->second;
 					if constexpr (std::is_same_v<T, closure_ref>)
 					{
-						copied->storage = worker_aggregate::kind::closure;
-						copied->target_index = item->target_index;
-						elements = item->captures.view();
+						state.aggregates.push_back({worker_aggregate::kind::closure, item->type_index, item->target_index, {}});
+						state.pending.push_back(item->captures.view());
+					}
+					else if constexpr (std::is_same_v<T, object_ref>)
+					{
+						state.aggregates.push_back({worker_aggregate::kind::object, item->type_index, 0, {}});
+						state.pending.push_back(item->fields.view());
 					}
 					else
 					{
-						copied->storage = std::is_same_v<T, array_ref> ? worker_aggregate::kind::array : worker_aggregate::kind::tuple;
-						elements = item->elements.view();
+						const auto kind = std::is_same_v<T, array_ref> ? worker_aggregate::kind::array : worker_aggregate::kind::tuple;
+						state.aggregates.push_back({kind, item->type_index, 0, {}});
+						state.pending.push_back(item->elements.view());
 					}
-					copied->elements.reserve(elements.size());
-					for (const auto &element : elements)
-						copied->elements.push_back(snapshot(element, state, depth + 1));
-					state.visiting.erase(item.node());
-					return state.copies.emplace(item.node(), std::move(copied)).first->second;
+					return position->second;
 				}
 				else if constexpr (std::is_same_v<T, string_value>)
 				{
@@ -2358,12 +2364,6 @@ namespace
 						invalid("parallel value text exceeds 16 MiB");
 					state.text_bytes += text.size();
 					return std::string(text);
-				}
-				else if constexpr (std::is_same_v<T, object_ref>)
-				{
-					if (!item)
-						return worker_null{};
-					invalid("parallel values cannot contain class instances");
 				}
 				else if constexpr (std::is_same_v<T, task_ref> || std::is_same_v<T, generator_ref>)
 					invalid("parallel values cannot contain tasks or generators");
@@ -2379,66 +2379,97 @@ namespace
 			}, input);
 		}
 
-		struct worker_restore
+		static std::vector<worker_aggregate> finish_snapshot(worker_snapshot &state)
 		{
-			std::map<const worker_aggregate *, value> copies;
-			std::vector<value> roots;
-		};
+			// Discover edges iteratively. Node indices preserve aliases without owning each other.
+			for (std::size_t index = 0; index < state.pending.size(); ++index)
+			{
+				const auto fields = state.pending[index];
+				if (fields.size() > max_values - state.values)
+					invalid("parallel value size limit exceeded");
+				std::vector<worker_value> elements;
+				elements.reserve(fields.size());
+				for (const auto &field : fields)
+					elements.push_back(snapshot(field, state));
+				state.aggregates[index].elements = std::move(elements);
+			}
+			return std::move(state.aggregates);
+		}
 
-		value restore(const worker_value &input, worker_restore &state)
+		value restore(const worker_value &input, std::span<const value> roots)
 		{
 			return std::visit([&](const auto &item) -> value {
 				using T = std::decay_t<decltype(item)>;
 				if constexpr (std::is_same_v<T, std::string>)
 				{
-					const auto restored = standard_string(item, state.roots);
-					if (restored.storage)
-						state.roots.emplace_back(restored);
-					return restored;
+					return standard_string(item, roots);
 				}
 				else if constexpr (std::is_same_v<T, worker_null>)
 					return static_cast<object_ref>(nullptr);
 				else if constexpr (std::is_same_v<T, worker_aggregate_ref>)
-				{
-					if (const auto found = state.copies.find(item.get()); found != state.copies.end())
-						return found->second;
-					value copied;
-					if (item->storage == worker_aggregate::kind::array)
-					{
-						const auto count = item->elements.size();
-						prepare_allocation(std::max(std::size_t{1}, count), _array_slots, max_values,
-							"array allocation limit exceeded", state.roots);
-						const auto array = make_array(item->type_index, count);
-						state.roots.emplace_back(array);
-						for (std::size_t i = 0; i < count; ++i)
-						{
-							auto element = restore(item->elements[i], state);
-							write_managed(*array.node(), array->elements[i], std::move(element));
-						}
-						copied = array;
-					}
-					else
-					{
-						std::vector<value> elements;
-						elements.reserve(item->elements.size());
-						for (const auto &element : item->elements)
-							elements.push_back(restore(element, state));
-						if (item->storage == worker_aggregate::kind::tuple)
-							copied = make_tuple(item->type_index, elements, state.roots);
-						else
-						{
-							prepare_allocation(elements.size() + 1, _closure_slots, max_values,
-								"closure allocation limit exceeded", state.roots);
-							copied = _heap.make_movable_with_tail<closure_storage>(_closure_slots, elements.size() + 1,
-								managed_slots::bytes_for(elements.size()), item->type_index, item->target_index, elements);
-						}
-						state.roots.push_back(copied);
-					}
-					return state.copies.emplace(item.get(), copied).first->second;
-				}
+					return roots[item.index];
 				else
 					return item;
 			}, input);
+		}
+
+		std::vector<value> restore_aggregates(std::span<const worker_aggregate> aggregates)
+		{
+			std::vector<value> roots;
+			roots.reserve(aggregates.size());
+			// Publish every handle before restoring fields that may point back to it.
+			for (const auto &entry : aggregates)
+			{
+				const auto count = entry.elements.size();
+				const auto slots = std::max(std::size_t{1}, count);
+				const auto bytes = managed_slots::bytes_for(count);
+				switch (entry.storage)
+				{
+				case worker_aggregate::kind::array:
+					prepare_allocation(slots, _array_slots, max_values, "array allocation limit exceeded", roots);
+					roots.emplace_back(make_array(entry.type_index, count));
+					break;
+				case worker_aggregate::kind::tuple:
+					prepare_allocation(slots, _tuple_slots, max_values, "tuple allocation limit exceeded", roots);
+					roots.emplace_back(_heap.make_movable_with_tail<tuple_storage>(_tuple_slots, slots, bytes, entry.type_index));
+					break;
+				case worker_aggregate::kind::closure:
+					prepare_allocation(count + 1, _closure_slots, max_values, "closure allocation limit exceeded", roots);
+					roots.emplace_back(_heap.make_movable_with_tail<closure_storage>(_closure_slots, count + 1, bytes,
+						entry.type_index, entry.target_index));
+					break;
+				case worker_aggregate::kind::object:
+					roots.emplace_back(allocate_object(entry.type_index, roots));
+					break;
+				}
+			}
+			for (std::size_t index = 0; index < aggregates.size(); ++index)
+			{
+				const auto &entry = aggregates[index];
+				const auto fill = [&](auto destination, auto member) {
+					for (std::size_t i = 0; i < entry.elements.size(); ++i)
+					{
+						auto element = restore(entry.elements[i], roots);
+						write_managed(*destination.node(), (destination.operator->()->*member)[i], std::move(element));
+					}
+				};
+				switch (entry.storage)
+				{
+				case worker_aggregate::kind::array: fill(std::get<array_ref>(roots[index]), &array_storage::elements); break;
+				case worker_aggregate::kind::tuple: fill(std::get<tuple_ref>(roots[index]), &tuple_storage::elements); break;
+				case worker_aggregate::kind::closure: fill(std::get<closure_ref>(roots[index]), &closure_storage::captures); break;
+				case worker_aggregate::kind::object: fill(std::get<object_ref>(roots[index]), &object_storage::fields); break;
+				}
+			}
+			return roots;
+		}
+
+		std::optional<value> restore_payload(const worker_payload &payload)
+		{
+			if (std::holds_alternative<std::monostate>(payload.root))
+				return std::nullopt;
+			const auto roots = restore_aggregates(payload.aggregates);
+			return restore(payload.root, roots);
 		}
 
 		worker_result worker_outcome()
@@ -2447,23 +2478,27 @@ namespace
 			const bool failed = _root->status != task_status::finished;
 			try
 			{
-				return {_root->result ? snapshot(*_root->result, state) : worker_value{}, failed, {}};
+				auto root = _root->result ? snapshot(*_root->result, state) : worker_value{};
+				return {{std::move(root), finish_snapshot(state)}, failed, {}};
 			}
 			catch (const std::runtime_error &error)
 			{
-				return {std::string("parallel worker could not transfer its ") + (failed ? "exception: " : "result: ") + error.what(),
-					true, {}};
+				return {{std::string("parallel worker could not transfer its ") +
+					(failed ? "exception: " : "result: ") + error.what(), {}}, true, {}};
 			}
 		}
 
-		worker_result run_worker(std::uint32_t target, const std::vector<worker_value> &captures)
+		worker_result run_worker(std::uint32_t target, std::span<const worker_value> captures,
+			std::span<const worker_aggregate> aggregates)
 		{
 			if (_worker_stop.stop_requested())
-				return {std::string(cancellation_message), true, {}};
+				return {{std::string(cancellation_message), {}}, true, {}};
 			begin_root();
-			worker_restore state;
-			for (const auto &capture : captures)
-				push(restore(capture, state));
+			{
+				const auto roots = restore_aggregates(aggregates);
+				for (const auto &capture : captures)
+					push(restore(capture, roots));
+			}
 			call(_functions[target]);
 			if (const auto startup = module_function_record(_module, worker_initializer_section_name))
 			{
@@ -2479,8 +2514,8 @@ namespace
 
 		void submit_parallel_task(std::uint32_t type_index, closure_ref operation)
 		{
-			if (_worker_stop.stop_possible())
-				invalid("a parallel worker cannot spawn another parallel worker");
+			if (_worker_stop.stop_requested())
+				invalid(cancellation_message);
 			const auto index = operation->target_index;
 			const auto &target = _functions[index];
 			if (target.foreign || function_signature(_module, operation->type_index).params.size() != 0 ||
@@ -2491,23 +2526,26 @@ namespace
 			captures.reserve(operation->captures.size());
 			for (const auto &value : operation->captures)
 				captures.push_back(snapshot(value, state));
+			auto aggregates = finish_snapshot(state);
 
 			if (!_workers)
-				_workers = std::make_unique<parallel_workers>();
+				_workers = std::make_unique<parallel_workers>(_worker_budget);
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			const auto id = _workers->submit([original = &_module, image = _replacement, directory = _module_directory,
-				index, captures = std::move(captures)](std::stop_token stop) {
+				budget = _workers->budget(), index, captures = std::move(captures),
+				aggregates = std::move(aggregates)](std::stop_token stop) {
 				worker_output buffer;
 				std::ostream output(&buffer);
 				worker_result result;
 				try
 				{
-					result = interpreter(image ? *image : *original, output, directory, nullptr, std::move(stop)).run_worker(index, captures);
+					result = interpreter(image ? *image : *original, output, directory, nullptr, std::move(stop), budget)
+						.run_worker(index, captures, aggregates);
 				}
 				catch (const std::runtime_error &error)
 				{
-					result = {std::string(error.what()), true, {}};
+					result = {{std::string(error.what()), {}}, true, {}};
 				}
 				result.output = buffer.take();
 				return result;
@@ -2532,10 +2570,7 @@ namespace
 					if (!_output)
 						invalid("cannot write parallel worker output");
 				}
-				worker_restore state;
-				std::optional<value> payload;
-				if (!std::holds_alternative<std::monostate>(result.payload))
-					payload = restore(result.payload, state);
+				auto payload = restore_payload(result.payload);
 				if (!result.failed)
 				{
 					const auto expected = task_result(_module, task->type_index);
@@ -2549,7 +2584,7 @@ namespace
 			}
 		}
 
-		void submit_channel_task(std::uint32_t type_index, parallel_channel_ref channel, std::optional<worker_value> message)
+		void submit_channel_task(std::uint32_t type_index, parallel_channel_ref channel, std::optional<worker_payload> message)
 		{
 			if (_shared_tasks.size() >= 1024)
 				invalid("parallel channel task limit exceeded");
@@ -2574,11 +2609,7 @@ namespace
 			for (const auto &completed : _mailbox->take_completed())
 			{
 				const auto pending = _shared_tasks.find(completed.id);
-				worker_restore state;
-				std::optional<value> payload;
-				if (!std::holds_alternative<std::monostate>(completed.payload))
-					payload = restore(completed.payload, state);
-				finish_task(pending->second.task, std::move(payload),
+				finish_task(pending->second.task, restore_payload(completed.payload),
 					completed.failed ? task_status::failed : task_status::finished);
 				_shared_tasks.erase(pending);
 			}
@@ -2609,7 +2640,8 @@ namespace
 				const auto channel = pop_as<parallel_channel_ref>();
 				worker_snapshot state;
 				state.channel_message = true;
-				submit_channel_task(type_index, channel, snapshot(message, state));
+				auto root = snapshot(message, state);
+				submit_channel_task(type_index, channel, worker_payload{std::move(root), finish_snapshot(state)});
 				break;
 			}
 			case fn::parallel_channel_receive: submit_channel_task(type_index, pop_as<parallel_channel_ref>(), {}); break;
@@ -3746,6 +3778,7 @@ namespace
 		http_client _http;
 		std::map<std::uint64_t, task_ref> _http_tasks;
 		std::stop_token _worker_stop;
+		std::shared_ptr<parallel_worker_budget> _worker_budget;
 		bool _worker_interrupted = false;
 		std::map<std::uint64_t, task_ref> _parallel_tasks;
 		std::unique_ptr<parallel_workers> _workers;

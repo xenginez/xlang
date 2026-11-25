@@ -39,12 +39,12 @@ x::parallel_channel::parallel_channel(std::int32_t capacity)
 	_capacity = static_cast<std::size_t>(capacity);
 }
 
-void x::parallel_channel::send(const std::shared_ptr<parallel_mailbox> &owner, std::uint64_t id, worker_value message)
+void x::parallel_channel::send(const std::shared_ptr<parallel_mailbox> &owner, std::uint64_t id, worker_payload message)
 {
 	std::lock_guard lock(_mutex);
 	if (_closed)
 	{
-		owner->post({id, std::string("parallel channel is closed"), true});
+		owner->post({id, {std::string("parallel channel is closed"), {}}, true});
 		return;
 	}
 	if (!_receivers.empty())
@@ -80,7 +80,7 @@ void x::parallel_channel::receive(const std::shared_ptr<parallel_mailbox> &owner
 		owner->post({id, std::move(message)});
 	}
 	else if (_closed)
-		owner->post({id, std::string("parallel channel is closed"), true});
+		owner->post({id, {std::string("parallel channel is closed"), {}}, true});
 	else
 		_receivers.push_back({owner, id, {}});
 }
@@ -92,7 +92,7 @@ void x::parallel_channel::close()
 	for (auto *requests : {&_senders, &_receivers})
 	{
 		for (const auto &pending : *requests)
-			pending.owner->post({pending.id, std::string("parallel channel is closed"), true});
+			pending.owner->post({pending.id, {std::string("parallel channel is closed"), {}}, true});
 		requests->clear();
 	}
 }

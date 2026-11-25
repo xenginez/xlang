@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -40,30 +41,40 @@ namespace x
 		bool operator==(const floating_value &) const = default;
 	};
 
-	struct worker_aggregate;
 	struct worker_null {};
+	struct worker_aggregate_ref { std::size_t index; };
 	class parallel_channel;
 	class parallel_atomic;
 	using parallel_channel_ref = std::shared_ptr<parallel_channel>;
 	using parallel_atomic_ref = std::shared_ptr<parallel_atomic>;
-	using worker_aggregate_ref = std::shared_ptr<const worker_aggregate>;
 	using worker_value = std::variant<std::monostate, std::int32_t, bool, std::string, enum_value,
 		worker_aggregate_ref, wide_integer, floating_value, worker_null, parallel_channel_ref, parallel_atomic_ref>;
 
 	struct worker_aggregate
 	{
-		enum class kind { array, tuple, closure };
+		enum class kind { array, tuple, closure, object };
 		kind storage;
 		std::uint32_t type_index;
-		std::uint32_t target_index;
+		std::uint32_t target_index = 0;
 		std::vector<worker_value> elements;
+	};
+
+	struct worker_payload
+	{
+		worker_value root;
+		std::vector<worker_aggregate> aggregates;
 	};
 
 	struct worker_result
 	{
-		worker_value payload;
+		worker_payload payload;
 		bool failed = false;
 		std::string output;
+	};
+
+	struct parallel_worker_budget
+	{
+		std::counting_semaphore<32> nested_slots{32};
 	};
 
 	class parallel_workers
@@ -77,8 +88,9 @@ namespace x
 			worker_result result;
 		};
 
-		parallel_workers();
+		explicit parallel_workers(std::shared_ptr<parallel_worker_budget> inherited = {});
 		~parallel_workers();
+		const std::shared_ptr<parallel_worker_budget> &budget() const { return _budget; }
 		std::uint64_t submit(job run);
 		bool cancel(std::uint64_t id);
 		std::deque<completion> take_completed();
@@ -92,6 +104,11 @@ namespace x
 		};
 
 		void work(std::stop_token stop, std::size_t worker);
+		void run_request(request item, std::stop_token stop);
+		void reap_nested_threads();
+
+		std::shared_ptr<parallel_worker_budget> _budget;
+		bool _nested;
 
 		std::mutex _mutex;
 		std::condition_variable_any _changed;
@@ -100,6 +117,7 @@ namespace x
 		std::map<std::uint64_t, std::stop_source> _running;
 		std::deque<completion> _completed;
 		std::uint64_t _next_id = 0;
+		std::map<std::uint64_t, std::jthread> _nested_threads;
 		std::vector<std::jthread> _threads;
 	};
 }
