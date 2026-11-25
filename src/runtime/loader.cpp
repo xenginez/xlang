@@ -646,6 +646,26 @@ std::vector<std::byte> x::reload_module_signature(const module &image)
 				}
 			}
 		}
+		else if (name == enum_contracts_section_name)
+		{
+			for (int offset = 0; offset < static_cast<int>(section.data.size());)
+			{
+				std::uint32_t index, count;
+				offset += module::read_u32(section.data, offset, index);
+				offset += module::read_u32(section.data, offset, index);
+				include_string(index);
+				offset += module::read_u32(section.data, offset, index);
+				include_string(index);
+				offset += module::read_u32(section.data, offset, count);
+				count &= ~hidden_enum_contract;
+				while (count-- != 0)
+				{
+					offset += module::read_u32(section.data, offset, index);
+					include_string(index);
+					offset += module::read_u32(section.data, offset, index);
+				}
+			}
+		}
 		else if (name != entry_section_name && name != module_initializer_section_name && name != worker_initializer_section_name &&
 			name != abstract_classes_section_name && name != public_fields_section_name && name != foreign_variadic_section_name)
 			shape._string = image._string;

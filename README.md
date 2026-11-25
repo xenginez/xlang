@@ -198,6 +198,8 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 
 程序可用 `std.runtime.reload(path)` 在安全点加载兼容的 `.xmod`。相对路径以当前应用模块的目录为基准。成功替换返回 `true`，字节码和字符串表无变化时返回 `false`。已有全局变量、堆对象和暂停任务继续有效。正在运行或暂停的栈帧保留原函数体，后续调用使用更新后的函数体。类型和全局布局、函数签名、符号及依赖契约须保持兼容。读取、校验或兼容性检查失败时抛出字符串异常。
 
+`std.runtime.watchReload(path, intervalMilliseconds, onEvent)` 启动可取消的后台任务。它从进程当前目录解析相对路径，在替换文件创建或修改后尝试重载。每次尝试都会向回调传递 `ReloadEvent`，其中包含是否应用了新版本以及失败时的错误消息。
+
 `class Derived : Base` 使用单继承并可赋给基类变量。`protected` 成员可在本类和派生类内访问。`func virtual` 声明虚方法，`func override` 必须匹配基类签名。执行时按对象的实际类型选择实现，`base.method()` 显式调用基类实现。`final class` 禁止继承，`func final override` 禁止再次重写。
 
 构造器先执行基类构造器，再初始化本类字段并执行构造器主体。基类需要参数时，将 `super(...)` 或 `base(...)` 写为第一条语句。可访问的无参基类构造器可省略调用。

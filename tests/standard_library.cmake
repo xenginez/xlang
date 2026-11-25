@@ -261,6 +261,52 @@ if(JIT)
 	expect_command(42 "^$" "^$" "${X}" run --jit reload-original.xmod)
 endif()
 
+set(watched_reload_fixture [=[
+import "std.runtime" as runtime;
+import "std.fs" as fs;
+import "std.async" as tasks;
+
+var events = 0;
+var applied = false;
+var failure = "";
+func code() -> int32 { return @CODE@; }
+func notify(event: runtime.ReloadEvent) {
+	events++;
+	applied = event.changed;
+	failure = event.error;
+}
+func async waitForEvent(count: int32) -> bool {
+	for (var attempt = 0; attempt < 200 && events < count; attempt++) { await tasks.sleep(5); }
+	return events >= count;
+}
+func async main() -> int32 {
+	var path = "watched-target.xmod";
+	if (fs.exists(path)) { fs.remove(path); }
+	defer { if (fs.exists(path)) { fs.remove(path); } }
+	var watching = runtime.watchReload(path, 3, notify);
+	defer { tasks.cancel(watching); }
+	await tasks.sleep(30);
+	await fs.writeTextAsync(path, "damaged image");
+	if (!await waitForEvent(1) || applied || failure == "" || code() != 2) { return 1; }
+	await fs.writeBytesAsync(path, await fs.readBytesAsync("watched-new.xmod"));
+	if (!await waitForEvent(2) || !applied || failure != "" || code() != 42) { return 3; }
+	if (!tasks.cancel(watching)) { return 4; }
+	try { await watching; return 5; }
+	catch (error: string) { if (error != "task cancelled") { return 6; } }
+	return 42;
+}
+]=])
+set(CODE 2)
+string(CONFIGURE "${watched_reload_fixture}" watched_old @ONLY)
+file(WRITE "${work}/watched-old.x" "${watched_old}")
+set(CODE 42)
+string(CONFIGURE "${watched_reload_fixture}" watched_new @ONLY)
+file(WRITE "${work}/watched-new.x" "${watched_new}")
+foreach(image IN ITEMS old new)
+	expect_command(0 "^$" "^$" "${XC}" "watched-${image}.x")
+endforeach()
+expect_command(42 "^$" "^$" "${X}" run watched-old.xmod)
+
 file(WRITE "${work}/read_line.x" [=[
 import "std.io" as io;
 func main() -> int32 {
