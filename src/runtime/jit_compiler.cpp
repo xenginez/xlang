@@ -6,6 +6,7 @@
 #include "native_tasks.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -123,6 +124,35 @@ namespace
 		return {};
 	}
 
+	struct math_function
+	{
+		const char *symbol;
+		void *host;
+		int arguments;
+		bool checked;
+	};
+	using unary_math = double (*)(double);
+	using binary_math = double (*)(double, double);
+	const math_function math_functions[] = {
+		{"sqrt", reinterpret_cast<void *>(static_cast<unary_math>(&std::sqrt)), 1, true},
+		{"pow", reinterpret_cast<void *>(static_cast<binary_math>(&std::pow)), 2, true},
+		{"floor", reinterpret_cast<void *>(static_cast<unary_math>(&std::floor)), 1, false},
+		{"ceil", reinterpret_cast<void *>(static_cast<unary_math>(&std::ceil)), 1, false},
+		{"round", reinterpret_cast<void *>(static_cast<unary_math>(&std::round)), 1, false},
+		{"exp", reinterpret_cast<void *>(static_cast<unary_math>(&std::exp)), 1, true},
+		{"log", reinterpret_cast<void *>(static_cast<unary_math>(&std::log)), 1, true},
+	};
+	static_assert(std::size(math_functions) == static_cast<unsigned>(standard_function::log) -
+		static_cast<unsigned>(standard_function::sqrt) + 1);
+
+	std::optional<std::size_t> math_index(const jit_instruction &inst)
+	{
+		const auto first = static_cast<std::uint32_t>(standard_function::sqrt);
+		if (inst.opcode == op::call_std_ && inst.extra == no_module_index && inst.operand >= first &&
+			inst.operand - first < std::size(math_functions)) return inst.operand - first;
+		return {};
+	}
+
 	std::optional<stack_effect> effect(const jit_instruction &inst, basetype_t result,
 		std::span<const call_target> calls, std::span<const global_slot> globals)
 	{
@@ -182,6 +212,7 @@ namespace
 				return stack_effect{calls[inst.operand].parameters, calls[inst.operand].result == basetype_t::void_ ? 0 : 1};
 			return {};
 		case op::call_std_: case op::callnative_:
+			if (const auto math = math_index(inst)) return stack_effect{math_functions[*math].arguments, 1};
 			return output_newline(inst) ? std::optional(stack_effect{1, 0}) : std::nullopt;
 		case op::neg_i32_: case op::not_: return stack_effect{1, 1};
 		case op::add_i32_: case op::sub_i32_: case op::mul_i32_: case op::div_i32_: case op::mod_i32_:
@@ -284,7 +315,7 @@ namespace
 			if (before.handler >= 0 && (inst.opcode == op::throw_ || inst.opcode == op::call_ ||
 				inst.opcode == op::call_indirect_ || inst.opcode == op::callvirt_ || inst.opcode == op::callinterface_ ||
 				inst.opcode == op::await_typed_task_ || inst.opcode == op::next_generator_ ||
-				inst.opcode == op::close_generator_) &&
+				inst.opcode == op::close_generator_ || math_index(inst)) &&
 				before.depth - pop < layout.states[before.handler].depth)
 				return {};
 			switch (inst.opcode)
@@ -388,6 +419,8 @@ namespace
 		LLVMValueRef allocate_owned = nullptr;
 		LLVMValueRef release_arena = nullptr;
 		LLVMValueRef print = nullptr;
+		std::array<LLVMValueRef, std::size(math_functions)> math{};
+		LLVMValueRef numeric_error = nullptr;
 		LLVMTypeRef aggregate_descriptor = nullptr;
 		LLVMValueRef make_aggregate = nullptr;
 		LLVMValueRef tuple_equals = nullptr;
@@ -1442,6 +1475,11 @@ namespace
 			}
 			case op::call_std_: case op::callnative_:
 			{
+				if (const auto math = math_index(_instructions[index]))
+				{
+					call_math(index, top, *math);
+					break;
+				}
 				const auto text = load(top - 1);
 				require_tag(text, basetype_t::string_, jit_status::operand_type);
 				LLVMValueRef args[] = {LLVMGetParam(_function, 6), payload(text), constant(_i32, *output_newline(_instructions[index]))};
@@ -1513,6 +1551,36 @@ namespace
 			LLVMValueRef args[] = {memory_usage(), _calls[target].function, base, constant(_i32, count), constant(_i32, tag), base};
 			const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(function), function, args, 6, "");
 			guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+		}
+
+		void call_math(std::size_t instruction, std::uint32_t top, std::size_t index) const
+		{
+			const auto &operation = math_functions[index];
+			const auto count = static_cast<std::uint32_t>(operation.arguments);
+			const auto first = top - count;
+			LLVMValueRef arguments[2];
+			for (std::uint32_t i = 0; i < count; ++i)
+			{
+				const auto argument = load(first + i);
+				require_tag(argument, basetype_t::float64_, jit_status::operand_type);
+				arguments[i] = floating_number(argument);
+			}
+			const auto function = _support.math[index];
+			const auto result = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(function), function, arguments, count, "");
+			const auto bits = LLVMBuildBitCast(builder(), result, _i64, "");
+			if (operation.checked)
+			{
+				constexpr std::uint64_t exponent = 0x7ff0000000000000;
+				const auto masked = LLVMBuildAnd(builder(), bits, constant(_i64, exponent), "");
+				const auto valid = block("math.finite");
+				const auto invalid = block("math.error");
+				LLVMBuildCondBr(builder(), compare(LLVMIntNE, masked, constant(_i64, exponent)), valid, invalid);
+				at(invalid);
+				const auto text = LLVMBuildPtrToInt(builder(), _support.numeric_error, _i64, "");
+				route_exception(instruction, top, pack(text, basetype_t::string_));
+				at(valid);
+			}
+			store(first, pack(bits, basetype_t::float64_));
 		}
 
 		void invoke(std::size_t index, std::uint32_t top, LLVMValueRef target, LLVMValueRef arguments,
@@ -2647,6 +2715,20 @@ namespace
 		const auto equals = LLVMAddFunction(module, "xlang_native_string_equal", type);
 		LLVMSetLinkage(equals, LLVMInternalLinkage);
 		native_support strings{type, equals, std::vector<LLVMValueRef>(source._string.strings.size())};
+		const auto literal = [&](const std::string &name, std::string_view text) {
+			const auto bytes = LLVMConstStringInContext2(context, text.data(), text.size(), true);
+			const auto data = LLVMAddGlobal(module, LLVMTypeOf(bytes), (name + "_bytes").c_str());
+			LLVMSetInitializer(data, bytes);
+			LLVMSetLinkage(data, LLVMPrivateLinkage);
+			LLVMSetGlobalConstant(data, true);
+			const auto view = LLVMAddGlobal(module, descriptor, name.c_str());
+			LLVMValueRef values[] = {LLVMConstInt(i64, text.size(), false), data,
+				LLVMConstInt(i64, jit_string_view::borrowed, false), LLVMConstNull(pointer)};
+			LLVMSetInitializer(view, LLVMConstNamedStruct(descriptor, values, 4));
+			LLVMSetLinkage(view, LLVMPrivateLinkage);
+			LLVMSetGlobalConstant(view, true);
+			return view;
+		};
 		strings.methods = std::move(methods);
 		LLVMTypeRef aggregate_fields[] = {i64, pointer, i64, i64, i64, pointer};
 		strings.aggregate_descriptor = LLVMStructTypeInContext(context, aggregate_fields, 6, false);
@@ -2734,24 +2816,29 @@ namespace
 						const auto type = native_global_type(types, source._global.entries[instruction.operand]);
 						uses_tuples |= type && is_native_tuple(*type);
 					}
+					else if (const auto index = math_index(instruction))
+					{
+						const auto &operation = math_functions[*index];
+						if (!strings.math[*index])
+						{
+							const auto f64 = LLVMDoubleTypeInContext(context);
+							LLVMTypeRef parameters[] = {f64, f64};
+							const auto signature = LLVMFunctionType(f64, parameters, operation.arguments, false);
+							const auto symbol = jit ? std::string("xlang_jit_math_") + operation.symbol : operation.symbol;
+							strings.math[*index] = LLVMAddFunction(module, symbol.c_str(), signature);
+						}
+						if (operation.checked && !strings.numeric_error)
+						{
+							strings.numeric_error = literal("xlang_math_error", "numeric result is outside the finite float64 domain");
+							strings.throws = true;
+						}
+					}
 					else if (output_newline(instruction))
 						uses_output = true;
 					else if (instruction.opcode == op::ldc_str_ && !strings.literals.at(instruction.operand))
 					{
 						const auto index = instruction.operand;
-						const auto &text = source._string.strings[index];
-						const auto bytes = LLVMConstStringInContext2(context, text.data(), text.size(), true);
-						const auto data = LLVMAddGlobal(module, LLVMTypeOf(bytes), ("xlang_string_bytes_" + std::to_string(index)).c_str());
-						LLVMSetInitializer(data, bytes);
-						LLVMSetLinkage(data, LLVMPrivateLinkage);
-						LLVMSetGlobalConstant(data, true);
-						const auto view = LLVMAddGlobal(module, descriptor, ("xlang_string_" + std::to_string(index)).c_str());
-						LLVMValueRef values[] = {LLVMConstInt(i64, text.size(), false), data,
-							LLVMConstInt(i64, jit_string_view::borrowed, false), LLVMConstNull(pointer)};
-						LLVMSetInitializer(view, LLVMConstNamedStruct(descriptor, values, 4));
-						LLVMSetLinkage(view, LLVMPrivateLinkage);
-						LLVMSetGlobalConstant(view, true);
-						strings.literals[index] = view;
+						strings.literals[index] = literal("xlang_string_" + std::to_string(index), source._string.strings[index]);
 					}
 			}
 
@@ -2990,6 +3077,8 @@ struct x::jit_compiler::state
 	LLVMExecutionEngineRef engine = nullptr;
 	bool memory_symbols_mapped = false;
 	bool task_symbols_mapped = false;
+	bool generator_symbols_mapped = false;
+	std::array<bool, std::size(math_functions)> math_symbols_mapped{};
 	bool output_symbols_mapped = false;
 
 	~state()
@@ -3107,6 +3196,12 @@ x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 		LLVMAddGlobalMapping(_state->engine, strings.print, reinterpret_cast<void *>(&append_native_output));
 		_state->output_symbols_mapped = true;
 	}
+	for (std::size_t index = 0; index < strings.math.size(); ++index)
+		if (strings.math[index] && !_state->math_symbols_mapped[index])
+		{
+			LLVMAddGlobalMapping(_state->engine, strings.math[index], math_functions[index].host);
+			_state->math_symbols_mapped[index] = true;
+		}
 	if (strings.run_tasks && !_state->task_symbols_mapped)
 	{
 		LLVMAddGlobalMapping(_state->engine, strings.run_tasks, reinterpret_cast<void *>(&xlang_native_run_tasks));
@@ -3114,14 +3209,15 @@ x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 		LLVMAddGlobalMapping(_state->engine, strings.sleep_task, reinterpret_cast<void *>(&xlang_native_sleep_task));
 		LLVMAddGlobalMapping(_state->engine, strings.await_task, reinterpret_cast<void *>(&xlang_native_await_task));
 		LLVMAddGlobalMapping(_state->engine, strings.yield_task, reinterpret_cast<void *>(&xlang_native_yield_task));
-		if (strings.create_generator)
-		{
-			LLVMAddGlobalMapping(_state->engine, strings.create_generator, reinterpret_cast<void *>(&xlang_native_create_generator));
-			LLVMAddGlobalMapping(_state->engine, strings.resume_generator, reinterpret_cast<void *>(&xlang_native_resume_generator));
-			LLVMAddGlobalMapping(_state->engine, strings.generator_current, reinterpret_cast<void *>(&xlang_native_generator_current));
-			LLVMAddGlobalMapping(_state->engine, strings.yield_generator, reinterpret_cast<void *>(&xlang_native_yield_generator));
-		}
 		_state->task_symbols_mapped = true;
+	}
+	if (strings.create_generator && !_state->generator_symbols_mapped)
+	{
+		LLVMAddGlobalMapping(_state->engine, strings.create_generator, reinterpret_cast<void *>(&xlang_native_create_generator));
+		LLVMAddGlobalMapping(_state->engine, strings.resume_generator, reinterpret_cast<void *>(&xlang_native_resume_generator));
+		LLVMAddGlobalMapping(_state->engine, strings.generator_current, reinterpret_cast<void *>(&xlang_native_generator_current));
+		LLVMAddGlobalMapping(_state->engine, strings.yield_generator, reinterpret_cast<void *>(&xlang_native_yield_generator));
+		_state->generator_symbols_mapped = true;
 	}
 	const auto address = LLVMGetFunctionAddress(_state->engine, name.c_str());
 	if (address == 0)
