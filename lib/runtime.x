@@ -62,6 +62,8 @@ public struct CollectionStats {
 	maxPauseNanoseconds: int64;
 }
 
+public func compactionSlices() -> int64 { return host.gcCompactionSlices(); }
+
 public func collectionStats() -> CollectionStats {
 	var minor: int64 = 0;
 	var full: int64 = 0;

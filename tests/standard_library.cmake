@@ -443,6 +443,7 @@ file(WRITE "${work}/gc-stats.x" [=[
 import "std.runtime" as runtime;
 func main() -> int32 {
 	var before = runtime.collectionStats();
+	var slices = runtime.compactionSlices();
 	var kept = new byte[](700);
 	kept[699] = 42;
 	for (var i = 0; i < 100; i++) {
@@ -453,7 +454,8 @@ func main() -> int32 {
 	if (after.minorCollections <= before.minorCollections || after.fullCollections <= before.fullCollections ||
 		after.reclaimedNodes <= before.reclaimedNodes || after.relocatedNodes <= before.relocatedNodes ||
 		after.relocatedBytes <= before.relocatedBytes || after.markSlices < after.minorCollections + after.fullCollections ||
-		after.oldNodes < 1 || after.maxPauseNanoseconds < after.lastPauseNanoseconds) { return 1; }
+		after.oldNodes < 1 || after.maxPauseNanoseconds < after.lastPauseNanoseconds ||
+		runtime.compactionSlices() <= slices) { return 1; }
 	return cast<int32>(kept[699]);
 }
 ]=])

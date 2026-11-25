@@ -141,6 +141,7 @@ namespace x
 		std::uint64_t relocated_nodes = 0;
 		std::uint64_t relocated_bytes = 0;
 		std::uint64_t mark_slices = 0;
+		std::uint64_t compaction_slices = 0;
 		std::uint64_t last_pause_nanoseconds = 0;
 		std::uint64_t max_pause_nanoseconds = 0;
 	};
@@ -165,10 +166,18 @@ namespace x
 		template<class T, class Visitor>
 		void visit_movable(Visitor visit)
 		{
-			for (const auto *generation : {&_young, &_old})
-				for (const auto &node : *generation)
+			const auto visit_generation = [&](const auto &generation) {
+				for (const auto &node : generation)
 					if (auto *object = dynamic_cast<gc_movable_node<T> *>(node.get()))
 						visit(gc_ref<T>(object));
+			};
+			visit_generation(_young);
+			visit_generation(_old);
+			if (_compacting)
+			{
+				visit_generation(_compacting->young);
+				visit_generation(_compacting->old);
+			}
 		}
 
 		template<class T, class Data>
@@ -201,13 +210,18 @@ namespace x
 		}
 		void write_barrier(gc_node &owner, gc_node *child);
 		void collect(const gc_roots &roots, bool force_full);
-		bool collecting() const { return _marking.has_value(); }
+		bool collecting() const { return _marking.has_value() || _compacting.has_value(); }
 		bool collect_slice(const gc_roots &roots, std::size_t budget);
 		gc_statistics statistics() const
 		{
 			auto result = _statistics;
 			result.young_nodes = _young.size();
 			result.old_nodes = _old.size();
+			if (_compacting)
+			{
+				result.young_nodes += _compacting->young.size() - _compacting->next_young;
+				result.old_nodes += _compacting->old.size() - _compacting->next_old;
+			}
 			return result;
 		}
 
@@ -215,12 +229,20 @@ namespace x
 		void remember_young_edges(gc_node &owner);
 		void mark(gc_node *node);
 		bool collect_slice(const gc_roots &roots, std::size_t budget, bool force_full);
-		void compact(bool full);
+		void begin_compaction(bool full);
+		bool compact_slice(std::size_t budget);
 		struct marking_state
 		{
 			bool full;
 			std::size_t remembered_offset = 0;
 			std::vector<gc_node *> pending;
+		};
+		struct compaction_state
+		{
+			bool full = false;
+			gc_space young_space, old_space;
+			std::vector<std::unique_ptr<gc_node>> young, old;
+			std::size_t next_young = 0, next_old = 0;
 		};
 
 		gc_space _young_space;
@@ -231,5 +253,6 @@ namespace x
 		unsigned _minor_collections = 0;
 		gc_statistics _statistics;
 		std::optional<marking_state> _marking;
+		std::optional<compaction_state> _compacting;
 	};
 }

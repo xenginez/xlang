@@ -68,7 +68,10 @@ void x::gc_heap::mark(gc_node *node)
 
 void x::gc_heap::collect(const gc_roots &roots, bool force_full)
 {
-	while (!collect_slice(roots, std::numeric_limits<std::size_t>::max(), force_full)) {}
+	const auto unlimited = std::numeric_limits<std::size_t>::max();
+	if (force_full && _compacting)
+		collect_slice(roots, unlimited, false);
+	while (!collect_slice(roots, unlimited, force_full)) {}
 }
 
 bool x::gc_heap::collect_slice(const gc_roots &roots, std::size_t budget)
@@ -79,6 +82,17 @@ bool x::gc_heap::collect_slice(const gc_roots &roots, std::size_t budget)
 bool x::gc_heap::collect_slice(const gc_roots &roots, std::size_t budget, bool force_full)
 {
 	const auto started = std::chrono::steady_clock::now();
+	const auto finish_slice = [&](bool finished) {
+		const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started);
+		_statistics.last_pause_nanoseconds = static_cast<std::uint64_t>(elapsed.count());
+		_statistics.max_pause_nanoseconds = std::max(_statistics.max_pause_nanoseconds, _statistics.last_pause_nanoseconds);
+		return finished;
+	};
+	if (_compacting)
+	{
+		++_statistics.compaction_slices;
+		return finish_slice(compact_slice(budget));
+	}
 	if (force_full && _marking && !_marking->full)
 	{
 		for (const auto &node : _young)
@@ -109,110 +123,93 @@ bool x::gc_heap::collect_slice(const gc_roots &roots, std::size_t budget, bool f
 	{
 		const bool full = marking.full;
 		_marking.reset();
-		try { compact(full); }
-		catch (...)
-		{
-			for (const auto *generation : {&_young, &_old})
-				for (const auto &node : *generation)
-					node->_marked = false;
-			throw;
-		}
+		begin_compaction(full);
 	}
 	++_statistics.mark_slices;
-	const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started);
-	_statistics.last_pause_nanoseconds = static_cast<std::uint64_t>(elapsed.count());
-	_statistics.max_pause_nanoseconds = std::max(_statistics.max_pause_nanoseconds, _statistics.last_pause_nanoseconds);
-	return finished;
+	return finish_slice(false);
 }
 
-void x::gc_heap::compact(bool full)
+void x::gc_heap::begin_compaction(bool full)
 {
-	const auto count = _young.size() + _old.size();
-	std::size_t young_bytes = 0;
-	std::size_t old_bytes = 0;
-	std::size_t promotions = 0;
-	std::size_t relocations = 0;
-	for (const auto &node : _young)
-		if (node->_marked)
-		{
-			relocations += node->relocation_size() != 0;
-			if (node->_survivals == 0)
-				young_bytes += node->relocation_size();
-			else
-			{
-				old_bytes += node->relocation_size();
-				++promotions;
-			}
-		}
-	if (full)
-		for (const auto &node : _old)
-			if (node->_marked)
-			{
-				old_bytes += node->relocation_size();
-				relocations += node->relocation_size() != 0;
-			}
-	gc_space compacted_young;
-	gc_space compacted_old;
-	auto &old_target = full ? compacted_old : _old_space;
-	// Reserve destinations before moving any survivor. Anchors stay in place during compaction.
-	compacted_young.reserve(young_bytes);
-	old_target.reserve(old_bytes);
-	if (_old.size() + promotions > _old.capacity())
-		_old.reserve(std::max(_old.size() + promotions, _old.capacity() + _old.capacity() / 2));
-	if (full)
-		_remembered.reserve(_old.size() + promotions);
-	else
-		_remembered.reserve(_remembered.size() + promotions);
-
+	auto &state = _compacting.emplace();
+	state.full = full;
+	state.young = std::move(_young);
+	state.young_space = std::move(_young_space);
 	if (full)
 	{
+		state.old = std::move(_old);
+		state.old_space = std::move(_old_space);
 		_remembered.clear();
-		std::erase_if(_old, [](const auto &node) { return !node->_marked; });
-		for (const auto &node : _old)
-		{
-			node->relocate(old_target);
-			node->_marked = false;
-			node->_remembered = false;
-		}
-		_minor_collections = 0;
 	}
-	else
-		++_minor_collections;
+}
 
-	const auto previously_old = _old.size();
-	std::size_t kept = 0;
-	for (std::size_t i = 0; i < _young.size(); ++i)
+bool x::gc_heap::compact_slice(std::size_t budget)
+{
+	auto &state = *_compacting;
+	constexpr std::size_t slice_bytes = 256 * 1024;
+	const bool unlimited = budget == std::numeric_limits<std::size_t>::max();
+	std::size_t copied = 0;
+	const auto reserve_entry = [](auto &entries) {
+		if (entries.size() == entries.capacity())
+			entries.reserve(entries.size() + std::max(std::size_t{16}, entries.size() / 2));
+	};
+	for (std::size_t processed = 0; processed < std::max(std::size_t{1}, budget); ++processed)
 	{
-		auto &node = _young[i];
+		const bool old = state.next_old < state.old.size();
+		if (!old && state.next_young == state.young.size()) break;
+		auto &index = old ? state.next_old : state.next_young;
+		auto &node = (old ? state.old : state.young)[index];
 		if (!node->_marked)
+		{
+			node.reset();
+			++index;
+			++_statistics.reclaimed_nodes;
 			continue;
-		node->_marked = false;
-		if (++node->_survivals >= 2)
-		{
-			node->relocate(old_target);
-			node->_old = true;
-			_old.push_back(std::move(node));
 		}
-		else
+
+		const auto bytes = node->relocation_size();
+		if (!unlimited && processed != 0 && bytes > slice_bytes - copied) break;
+		const bool promote = !old && node->_survivals >= 1;
+		const bool tenured = old || promote;
+		auto &target = tenured ? _old : _young;
+		auto &space = tenured ? _old_space : _young_space;
+		space.reserve(bytes);
+		reserve_entry(target);
+		bool remembered = false;
+		if (tenured)
 		{
-			node->relocate(compacted_young);
-			if (kept != i)
-				_young[kept] = std::move(node);
-			++kept;
+			// Rebuild remembered edges after observing the latest payload, including mutations between slices.
+			node->trace([&](gc_node *child) { remembered |= child && child != node.get() && !child->_old; });
+			if (remembered) reserve_entry(_remembered);
+		}
+
+		node->relocate(space);
+		node->_marked = false;
+		node->_remembered = remembered;
+		if (!old) ++node->_survivals;
+		node->_old = tenured;
+		if (remembered) _remembered.push_back(node.get());
+		target.push_back(std::move(node));
+		++index;
+		if (bytes != 0)
+		{
+			++_statistics.relocated_nodes;
+			_statistics.relocated_bytes += bytes;
+			copied += bytes;
+			if (!unlimited && copied >= slice_bytes) break;
 		}
 	}
-	_young.resize(kept);
-	_young_space = std::move(compacted_young);
-	if (full)
-		_old_space = std::move(compacted_old);
-
-	for (std::size_t i = full ? 0 : previously_old; i < _old.size(); ++i)
-		remember_young_edges(*_old[i]);
-	if (full)
+	if (state.next_old != state.old.size() || state.next_young != state.young.size()) return false;
+	if (state.full)
+	{
+		_minor_collections = 0;
 		++_statistics.full_collections;
+	}
 	else
+	{
+		++_minor_collections;
 		++_statistics.minor_collections;
-	_statistics.reclaimed_nodes += count - _young.size() - _old.size();
-	_statistics.relocated_nodes += relocations;
-	_statistics.relocated_bytes += young_bytes + old_bytes;
+	}
+	_compacting.reset();
+	return true;
 }

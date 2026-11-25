@@ -80,6 +80,36 @@ namespace
 		heap.collect(none, true);
 		return live == 0 && !heap.collecting() ? 0 : 13;
 	}
+
+	int check_incremental_compaction()
+	{
+		std::size_t live = 0;
+		x::gc_heap heap;
+		const auto first = heap.make_movable<payload>(live, 1, payload{42, {}});
+		const auto second = heap.make_movable<payload>(live, 1, payload{43, {}});
+		first->child = second;
+		const auto roots = [&](const x::gc_visitor &visit) { visit(first.node()); };
+		heap.collect(roots, false);
+		const auto first_before = address(first);
+		const auto second_before = address(second);
+		const auto initial = heap.statistics();
+		heap.make_movable<payload>(live, 1, payload{0, {}});
+		for (int step = 0; step < 10 && heap.statistics().compaction_slices == initial.compaction_slices; ++step)
+			if (heap.collect_slice(roots, 1)) return 14;
+		const auto partial = heap.statistics();
+		if (!heap.collecting() || partial.compaction_slices != initial.compaction_slices + 1 ||
+			partial.relocated_nodes != initial.relocated_nodes + 1 || partial.young_nodes + partial.old_nodes != 3 ||
+			address(first) == first_before || address(second) != second_before || first->child->value != 43) return 15;
+		const auto newborn = heap.make_movable<payload>(live, 1, payload{44, {}});
+		first->child = newborn;
+		heap.write_barrier(*first.node(), newborn.node());
+		while (!heap.collect_slice(roots, 1)) {}
+		if (live != 3 || first->child != newborn || newborn->value != 44 || heap.statistics().old_nodes != 2) return 16;
+		heap.collect(roots, false);
+		if (live != 3 || first->child != newborn || newborn->value != 44) return 17;
+		heap.collect(roots, true);
+		return live == 2 && first->child == newborn && first->value == 42 ? 0 : 18;
+	}
 }
 
 int main()
@@ -122,5 +152,6 @@ int main()
 		stats.reclaimed_nodes != 3 || stats.relocated_nodes != 6 || stats.relocated_bytes < sample.size() ||
 		stats.mark_slices != 6 || stats.max_pause_nanoseconds < stats.last_pause_nanoseconds)
 		return 6;
-	return check_incremental_marking();
+	if (const auto marking = check_incremental_marking()) return marking;
+	return check_incremental_compaction();
 }

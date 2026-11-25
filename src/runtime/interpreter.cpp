@@ -4013,6 +4013,11 @@ namespace
 		void call_standard(std::uint32_t id, std::uint32_t type_index)
 		{
 			const auto function = static_cast<standard_function>(id);
+			if (function == standard_function::gc_compaction_slices)
+			{
+				push(wide_integer{basetype_t::int64_, _heap.statistics().compaction_slices});
+				return;
+			}
 			if (function == standard_function::gc_stats)
 			{
 				const auto stats = _heap.statistics();
