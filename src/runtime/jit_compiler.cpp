@@ -153,7 +153,7 @@ namespace
 		case op::newtuple_: return stack_effect{static_cast<int>(inst.extra), 1};
 		case op::newclosure_: return stack_effect{static_cast<int>(inst.literal), 1};
 		case op::call_indirect_: return stack_effect{static_cast<int>(inst.extra) + 1, static_cast<int>(inst.literal)};
-		case op::spawn_task_: return stack_effect{static_cast<int>(inst.literal), 1};
+		case op::spawn_task_: case op::spawn_method_: return stack_effect{static_cast<int>(inst.literal), 1};
 		case op::await_typed_task_: return stack_effect{1, static_cast<int>(inst.literal)};
 		case op::sleep_task_: return stack_effect{1, 1};
 		case op::yield_task_: return stack_effect{0, 0};
@@ -1263,9 +1263,11 @@ namespace
 				invoke(index, top, target.function, base, base, target.result != basetype_t::void_);
 				break;
 			}
-			case op::callvirt_: case op::callinterface_:
+			case op::callvirt_: case op::callinterface_: case op::spawn_method_:
 			{
-				const auto first = top - extra;
+				const bool spawning = operation == op::spawn_method_;
+				const auto count = spawning ? static_cast<std::uint32_t>(literal) : extra;
+				const auto first = top - count;
 				const auto receiver = load(first);
 				guard(compare(LLVMIntNE, payload(receiver), constant(_i64, 0)), jit_status::null_receiver);
 				const auto unavailable = block("call.method.unavailable");
@@ -1278,7 +1280,10 @@ namespace
 					const auto target_block = block("call.method.target");
 					LLVMAddCase(dispatch, tag(native_object_type(actual)), target_block);
 					at(target_block);
-					invoke(index, top, _calls[target].function, base, base, literal != 0);
+					if (spawning)
+						spawn_native_task(target, first, count, extra);
+					else
+						invoke(index, top, _calls[target].function, base, base, literal != 0);
 					LLVMBuildBr(builder(), complete);
 				}
 				at(unavailable);
@@ -1338,15 +1343,7 @@ namespace
 			case op::spawn_task_:
 			{
 				const auto count = static_cast<std::uint32_t>(literal);
-				const auto first = top - count;
-				for (std::uint32_t i = 0; i < count; ++i)
-					require_tag(load(first + i), _calls[arg].parameter_types[i], jit_status::value_type);
-				const auto base = address(_slots, first);
-				LLVMValueRef args[] = {memory_usage(), _calls[arg].function, base, constant(_i32, count),
-					constant(_i32, jit_task_type_base + extra), base};
-				const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.spawn_task),
-					_support.spawn_task, args, 6, "");
-				guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
+				spawn_native_task(arg, top - count, count, extra);
 				break;
 			}
 			case op::sleep_task_:
@@ -1465,6 +1462,17 @@ namespace
 					store(i, LLVMConstNull(_slot_type));
 			}
 			LLVMBuildBr(builder(), _blocks[index + 1]);
+		}
+
+		void spawn_native_task(std::uint32_t target, std::uint32_t first, std::uint32_t count, std::uint32_t task_type) const
+		{
+			for (std::uint32_t i = 0; i < count; ++i)
+				require_tag(load(first + i), _calls[target].parameter_types[i], jit_status::value_type);
+			const auto base = address(_slots, first);
+			LLVMValueRef args[] = {memory_usage(), _calls[target].function, base, constant(_i32, count),
+				constant(_i32, jit_task_type_base + task_type), base};
+			const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.spawn_task), _support.spawn_task, args, 6, "");
+			guard(compare(LLVMIntEQ, status, constant(_i32, 0)), status);
 		}
 
 		void invoke(std::size_t index, std::uint32_t top, LLVMValueRef target, LLVMValueRef arguments,
@@ -1774,19 +1782,24 @@ namespace
 				extra = static_cast<std::uint32_t>(base && source._string.strings.at(base->name) == "object"
 					? basetype_t::object_ : types.signature_type(instruction.operand));
 			}
-			else if (instruction.op == op::spawn_task_ || instruction.op == op::await_typed_task_ || instruction.op == op::sleep_task_)
+			else if (instruction.op == op::spawn_task_ || instruction.op == op::spawn_method_ ||
+				instruction.op == op::await_typed_task_ || instruction.op == op::sleep_task_)
 			{
-				const auto index = instruction.op == op::spawn_task_ ? extra : instruction.operand;
+				const bool spawning = instruction.op == op::spawn_task_ || instruction.op == op::spawn_method_;
+				const auto index = spawning ? extra : instruction.operand;
 				const auto &task = std::get<module::type_section::task_type>(source._type.entries.at(index).info);
 				if (task.result != no_module_index)
 					types.signature_type(task.result);
-				if (instruction.op == op::spawn_task_)
+				if (spawning)
 				{
 					const auto &target = function_type(source, instruction.operand);
 					const bool exotic = task.result == no_module_index ? !target.results.empty()
 						: target.results.size() != 1 || target.results.front() != task.result;
 					if (exotic || target.params.size() > 1024)
 						throw std::runtime_error("unsupported native task signature");
+					if (instruction.op == op::spawn_method_ && (target.params.empty() ||
+						!is_native_object(types.signature_type(target.params.front()))))
+						throw std::runtime_error("unsupported native async method receiver");
 					literal = target.params.size();
 				}
 				else if (instruction.op == op::await_typed_task_)
@@ -1803,6 +1816,9 @@ namespace
 	{
 		const auto &declared = function_type(source, method);
 		const auto owner = declared.params.front();
+		if (operation == op::spawn_method_)
+			operation = std::holds_alternative<module::type_section::interface_type>(source._type.entries.at(owner).info)
+				? op::callinterface_ : op::callvirt_;
 		if (!class_is_a(source, actual, owner))
 			return std::nullopt;
 		std::uint32_t target = method;
@@ -1872,7 +1888,7 @@ namespace
 					for (auto &site : methods)
 						add_target(site, instruction.operand);
 				}
-				else if (instruction.opcode == op::callvirt_ || instruction.opcode == op::callinterface_)
+				else if (instruction.opcode == op::callvirt_ || instruction.opcode == op::callinterface_ || instruction.opcode == op::spawn_method_)
 				{
 					const auto [site, inserted] = methods.try_emplace({instruction.opcode, instruction.operand});
 					if (inserted)
@@ -2587,7 +2603,7 @@ namespace
 			{
 				uses_tuples |= is_native_tuple(function->result) || std::ranges::any_of(function->parameters, is_native_tuple);
 				for (const auto &instruction : function->instructions)
-					if (instruction.opcode == op::spawn_task_ || instruction.opcode == op::await_typed_task_ ||
+					if (instruction.opcode == op::spawn_task_ || instruction.opcode == op::spawn_method_ || instruction.opcode == op::await_typed_task_ ||
 						instruction.opcode == op::sleep_task_ || instruction.opcode == op::yield_task_)
 						uses_tasks = true;
 					else if (instruction.opcode == op::throw_)

@@ -57,7 +57,7 @@ AOT 和 JIT 支持类实例、字段访问、类与接口类型检查和转换�
 
 原生函数支持 `throw`、类型化 `catch`、`finally` 和 `defer`。异常可以经过直接调用、间接调用和方法分派传播。JIT 把异常交给解释器中的调用方时，会保留异常发生前的写入和输出。
 
-原生入口支持 `async`、`await`、`yield` 和 `std.async.sleep`。调度器按队列恢复协程，保留挂起的调用栈，并在入口返回后继续运行待处理任务。使用这些指令的 AOT 对象需要链接安装目录中的 `xlang_native_tasks` 静态库。Windows 可用 `cl source.obj xlang_native_tasks.lib`，其他平台可用 `c++ source.o -lxlang_native_tasks -pthread -o app`，并将库目录加入链接搜索路径。
+原生入口支持 `async`、`await`、`yield`、异步虚方法与接口方法，以及 `std.async.sleep`。调度器按队列恢复协程，保留挂起的调用栈，并在入口返回后继续运行待处理任务。使用这些指令的 AOT 对象需要链接安装目录中的 `xlang_native_tasks` 静态库。Windows 可用 `cl source.obj xlang_native_tasks.lib`，其他平台可用 `c++ source.o -lxlang_native_tasks -pthread -o app`，并将库目录加入链接搜索路径。
 
 `xf source.x` 将格式化结果输出到标准输出，`xf --write source.x` 写回文件。`xf --check source.x` 在需要格式化时返回 1，读取或词法错误返回 2。格式化使用制表符缩进，调整常见的行内空格，并保留字符串、注释、UTF-8 BOM 和已有的 LF/CRLF 换行风格。
 

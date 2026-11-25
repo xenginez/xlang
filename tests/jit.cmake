@@ -415,6 +415,10 @@ expect_command(0 "" "^$" "${XC}" coroutines.x)
 expect_command(42 "" "^$" "${X}" run coroutines.xmod)
 expect_command(42 "" "^$" "${X}" run --jit-only coroutines.xmod)
 
+expect_command(0 "" "^$" "${XC}" "${CMAKE_CURRENT_LIST_DIR}/native_async_methods.x" -o async-methods.xmod)
+expect_command(42 "" "^$" "${X}" run async-methods.xmod)
+expect_command(42 "" "^$" "${X}" run --jit-only async-methods.xmod)
+
 file(WRITE "${work}/unobserved-task.x" [=[
 func async fail() { throw "background"; }
 func main() { fail(); }
