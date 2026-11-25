@@ -31,6 +31,13 @@ namespace
 				const auto index = static_cast<std::uint32_t>(_functions.size());
 				_functions.emplace(function.get(), index);
 			}
+			// Class field edits must leave scalar and nominal class indices stable for hot reload.
+			for (const auto &[name, type] : mir.types)
+				if (type->kind == type_kind_t::base_)
+					type_index(*type);
+			for (const auto &[name, type] : mir.types)
+				if (type->kind == type_kind_t::class_)
+					type_index(*type);
 			module::custom_section::entry abstract_classes{std::string(abstract_classes_section_name), {}};
 			for (const auto &[name, type] : mir.types)
 				if (type->kind == type_kind_t::class_)

@@ -353,8 +353,7 @@ func async main() -> int32 {
 	var oldGraph = cast<Place>(await threading.receive(channel));
 	if (oldGraph == place || oldGraph.link.link != oldGraph || read(oldGraph) != 117) { return 6; }
 	if (await oldFrame != 117 || baseline != 1) { return 7; }
-	try { runtime.reload("layout-old.xmod"); return 8; }
-	catch (error: string) { if (error != "replacement class removes existing fields" || read(place) != 120) { return 9; } }
+	if (!runtime.reload("layout-old.xmod") || read(place) != 18) { return 8; }
 	return 42;
 }
 ]=])
@@ -374,6 +373,70 @@ endforeach()
 expect_command(42 "^$" "^$" "${X}" run layout-old.xmod)
 if(JIT)
 	expect_command(42 "^$" "^$" "${X}" run --jit layout-old.xmod)
+endif()
+
+set(field_revision [=[
+import "std.runtime" as runtime;
+import "std.async" as tasks;
+import "std.threading" as threading;
+
+class Item {
+	public var code: @FIELD_TYPE@;
+	public var number: int32;
+	@REMOVED_FIELD@
+	construct(value: int32) {
+		this.code = @INITIAL_CODE@;
+		this.number = value;
+		@INITIAL_REMOVED@
+	}
+}
+
+func read(item: Item) -> int32 { return cast<int32>(item.code) + item.number; }
+func async readLater(item: Item) -> int32 {
+	await tasks.sleep(15);
+	return @SUSPENDED_READ@;
+}
+
+func async main() -> int32 {
+	var item = Item(5);
+	var alias: object = item;
+	var channel = threading.openChannel(1);
+	defer { threading.close(channel); }
+	await threading.send(channel, item);
+	var oldFrame = readLater(item);
+	yield;
+	if (read(item) != 42 || !runtime.reload("fields-new.xmod")) { return 1; }
+	if (read(item) != 5 || cast<int64>(alias.code) != 0 || read(Item(5)) != 105) { return 2; }
+	var transferred = cast<Item>(await threading.receive(channel));
+	if (read(transferred) != 5) { return 3; }
+	if (await oldFrame != 42) { return 4; }
+	alias.code = cast<int64>(37);
+	var newFrame = readLater(item);
+	yield;
+	if (!runtime.reload("fields-old.xmod") || read(item) != 5) { return 5; }
+	return await newFrame;
+}
+]=])
+set(FIELD_TYPE int32)
+set(REMOVED_FIELD "public var previous: Item;")
+set(INITIAL_CODE 37)
+set(INITIAL_REMOVED "this.previous = this;")
+set(SUSPENDED_READ "item.previous.number + item.code")
+string(CONFIGURE "${field_revision}" fields_old @ONLY)
+file(WRITE "${work}/fields-old.x" "${fields_old}")
+set(FIELD_TYPE int64)
+set(REMOVED_FIELD "")
+set(INITIAL_CODE 100)
+set(INITIAL_REMOVED "")
+set(SUSPENDED_READ "cast<int32>(item.code) + item.number")
+string(CONFIGURE "${field_revision}" fields_new @ONLY)
+file(WRITE "${work}/fields-new.x" "${fields_new}")
+foreach(image IN ITEMS old new)
+	expect_command(0 "^$" "^$" "${XC}" "fields-${image}.x")
+endforeach()
+expect_command(42 "^$" "^$" "${X}" run fields-old.xmod)
+if(JIT)
+	expect_command(42 "^$" "^$" "${X}" run --jit fields-old.xmod)
 endif()
 
 file(WRITE "${work}/gc-stats.x" [=[

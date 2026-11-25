@@ -11,6 +11,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <set>
@@ -1037,8 +1038,7 @@ namespace
 			// Validate the complete candidate before any live call target or JIT entry changes.
 			interpreter validated(*replacement, _output, _module_directory);
 			auto jit = _jit ? std::make_unique<jit_compiler>() : nullptr;
-			if (structural_change)
-				migrate_object_layouts(current, validated);
+			migrate_object_layouts(current, validated);
 			for (std::size_t i = 0; i < _functions.size(); ++i)
 			{
 				_functions[i].code = validated._functions[i].code;
@@ -1054,84 +1054,131 @@ namespace
 			return true;
 		}
 
+		using class_field_offsets = std::vector<std::vector<std::size_t>>;
+
+		struct field_revision
+		{
+			std::weak_ptr<const module> image;
+			class_field_offsets offsets;
+		};
+
 		void migrate_object_layouts(const module &current, const interpreter &replacement)
 		{
 			const auto &updated = replacement._module;
+			const auto count = current._type.entries.size();
+			auto revisions = _field_revisions;
+			std::erase_if(revisions, [&](const auto &entry) { return entry.first != &_module && entry.second.image.expired(); });
+			if (&current == &_module || _replacement.use_count() > 1)
+			{
+				auto &outgoing = revisions.emplace(&current, field_revision{_replacement, class_field_offsets(count)}).first->second;
+				for (std::size_t type = 0; type < count; ++type)
+					if (const auto *layout = std::get_if<module::type_section::class_type>(&current._type.entries[type].info))
+					{
+						auto &offsets = outgoing.offsets[type];
+						offsets.resize(layout->member_indices.size());
+						std::iota(offsets.begin(), offsets.end(), std::size_t{0});
+					}
+			}
+
 			struct field_move
 			{
 				std::optional<std::size_t> old_offset;
 				value initial;
 			};
-			std::vector<std::vector<field_move>> moves(current._type.entries.size());
-			for (std::uint32_t type = 0; type < current._type.entries.size(); ++type)
+			struct class_move
+			{
+				std::vector<field_move> fields;
+				bool changed = false;
+			};
+			std::vector<class_move> moves(count);
+			std::vector<std::vector<value>> retired(count);
+			for (std::uint32_t type = 0; type < count; ++type)
 			{
 				const auto *old = std::get_if<module::type_section::class_type>(&current._type.entries[type].info);
-				if (!old)
-					continue;
+				if (!old) continue;
 				const auto &layout = class_type(updated, type).member_indices;
+				const auto old_count = old->member_indices.size();
+				const auto old_retired = _retired_field_defaults.empty() ? std::span<const value>{} :
+					std::span<const value>(_retired_field_defaults[type]);
+				std::vector<std::optional<std::size_t>> mapped(old_count + old_retired.size());
 				std::map<std::string_view, std::uint32_t> original;
 				for (auto member : old->member_indices)
 					if (!original.emplace(current._string.strings[current._member.entries[member].name], member).second)
 						invalid("class layout contains duplicate field names");
-				bool moved = false;
-				auto &fields = moves[type];
+				auto &move = moves[type];
+				auto &fields = move.fields;
 				fields.reserve(layout.size());
 				std::set<std::string_view> names;
 				for (const auto member : layout)
 				{
 					const auto &field = updated._member.entries[member];
 					const auto &name = updated._string.strings[field.name];
-					if (!names.insert(name).second)
-						invalid("replacement class layout contains duplicate field names");
+					if (!names.insert(name).second) invalid("replacement class layout contains duplicate field names");
 					const auto found = original.find(name);
-					if (found == original.end())
-					{
-						value initial = default_value(read_type(updated, field.type_index));
-						if (!field.is_mutable || std::holds_alternative<std::monostate>(initial))
-							invalid("new class fields require a mutable field with a default value for migration");
-						fields.push_back({{}, std::move(initial)});
-						moved = true;
-					}
-					else
+					if (found != original.end())
 					{
 						const auto &previous = current._member.entries[found->second];
-						if (previous.type_index != field.type_index || previous.is_mutable != field.is_mutable ||
-							_public_fields[found->second] != replacement._public_fields[member])
-							invalid("replacement class changes an existing field type or access");
-						fields.push_back({previous.offset, {}});
-						moved |= previous.offset != field.offset;
-						original.erase(found);
+						if (previous.is_mutable != field.is_mutable || _public_fields[found->second] != replacement._public_fields[member])
+							invalid("replacement class changes an existing field access");
+						if (previous.type_index == field.type_index)
+						{
+							mapped[previous.offset] = fields.size();
+							fields.push_back({previous.offset, {}});
+							continue;
+						}
 					}
+					auto initial = default_value(read_type(updated, field.type_index));
+					if (!field.is_mutable || std::holds_alternative<std::monostate>(initial))
+						invalid("new or changed class fields require a mutable field with a default value for migration");
+					fields.push_back({{}, std::move(initial)});
 				}
-				if (!original.empty())
-					invalid("replacement class removes existing fields");
-				if (!moved)
-					fields.clear();
+
+				for (auto &[image, revision] : revisions)
+					for (auto &slot : revision.offsets[type])
+					{
+						if (!mapped[slot])
+						{
+							const auto initial = [&]() -> value {
+								if (slot >= old_count) return old_retired[slot - old_count];
+								const auto &declaration = current._member.entries[old->member_indices[slot]];
+								return declaration.is_mutable ? default_value(read_type(current, declaration.type_index)) : value{};
+							}();
+							mapped[slot] = fields.size();
+							fields.push_back({slot, {}});
+							retired[type].push_back(initial);
+						}
+						slot = *mapped[slot];
+					}
+				move.changed = fields.size() != mapped.size();
+				for (std::size_t i = 0; !move.changed && i < fields.size(); ++i)
+					move.changed = fields[i].old_offset != i;
 			}
 
-			if (std::ranges::all_of(moves, [](const auto &fields) { return fields.empty(); }))
-				return;
-			collect_heap(true);
-			using object_update = gc_movable_update<object_storage, object_field_values>;
-			std::vector<object_update> updates;
-			std::vector<std::vector<value>> contents;
-			auto slots = _object_slots;
-			_heap.visit_movable<object_storage>([&](object_ref object) {
-				const auto &fields = moves[object->type_index];
-				if (fields.empty())
-					return;
-				const auto extra = fields.size() - object->fields.size();
-				if (extra > max_values - slots)
-					invalid("class layout migration exceeds the live object slot limit");
-				slots += extra;
-				auto &payload = contents.emplace_back();
-				payload.reserve(fields.size());
-				for (const auto &field : fields)
-					payload.push_back(field.old_offset ? object->fields[*field.old_offset] : field.initial);
-				updates.push_back({object, payload.size() + 1, managed_slots::bytes_for(payload.size()),
-					{object->type_index, payload}});
-			});
-			_heap.update_movable<object_storage, object_field_values>(updates);
+			if (std::ranges::any_of(moves, &class_move::changed))
+			{
+				collect_heap(true);
+				using object_update = gc_movable_update<object_storage, object_field_values>;
+				std::vector<object_update> updates;
+				std::vector<std::vector<value>> contents;
+				auto slots = _object_slots;
+				_heap.visit_movable<object_storage>([&](object_ref object) {
+					const auto &move = moves[object->type_index];
+					if (!move.changed) return;
+					slots -= object->fields.size();
+					if (move.fields.size() > max_values - slots)
+						invalid("class layout migration exceeds the live object slot limit");
+					slots += move.fields.size();
+					auto &payload = contents.emplace_back();
+					payload.reserve(move.fields.size());
+					for (const auto &field : move.fields)
+						payload.push_back(field.old_offset ? object->fields[*field.old_offset] : field.initial);
+					updates.push_back({object, payload.size() + 1, managed_slots::bytes_for(payload.size()),
+						{object->type_index, payload}});
+				});
+				_heap.update_movable<object_storage, object_field_values>(updates);
+			}
+			_field_revisions = std::move(revisions);
+			_retired_field_defaults = std::move(retired);
 		}
 
 		const std::string &instruction_string(const frame &frame, std::uint32_t index) const
@@ -2113,15 +2160,20 @@ namespace
 				invalid("cannot instantiate abstract class");
 			const auto &image = current_module();
 			const auto &layout = class_type(image, index).member_indices;
-			const auto slots = layout.size() + 1;
+			const auto retired = _retired_field_defaults.empty() ? std::span<const value>{} :
+				std::span<const value>(_retired_field_defaults[index]);
+			const auto size = layout.size() + retired.size();
+			const auto slots = size + 1;
 			prepare_allocation(slots, _object_slots, max_values, "object allocation limit exceeded", extra_roots);
-			const auto object = _heap.make_movable_with_tail<object_storage>(_object_slots, slots, managed_slots::bytes_for(layout.size()), index);
+			const auto object = _heap.make_movable_with_tail<object_storage>(_object_slots, slots, managed_slots::bytes_for(size), index);
 			for (std::size_t i = 0; i < layout.size(); ++i)
 			{
 				const auto &field = image._member.entries[layout[i]];
 				if (field.is_mutable)
 					object->fields[i] = default_value(read_type(image, field.type_index));
 			}
+			for (std::size_t i = 0; i < retired.size(); ++i)
+				object->fields[layout.size() + i] = retired[i];
 			return object;
 		}
 
@@ -2137,14 +2189,9 @@ namespace
 			const auto &image = current_module();
 			if (&code_image == &image)
 				return object->fields[offset];
-			const auto &name = code_image._string.strings[declaration.name];
-			for (const auto member : class_type(image, object->type_index).member_indices)
-			{
-				const auto &field = image._member.entries[member];
-				if (image._string.strings[field.name] == name)
-					return object->fields[field.offset];
-			}
-			invalid("field no longer exists in the object's layout");
+			const auto found = _field_revisions.find(&code_image);
+			if (found == _field_revisions.end()) invalid("object field layout revision is unavailable");
+			return object->fields[found->second.offsets[object->type_index][offset]];
 		}
 
 		void enter_cleanup(frame &target, int address, std::optional<value> exception)
@@ -2598,7 +2645,7 @@ namespace
 							names = std::move(fields);
 						}
 						state.aggregates.push_back({worker_aggregate::kind::object, item->type_index, 0, {}, names});
-						state.pending.push_back(item->fields.view());
+						state.pending.push_back(item->fields.view().first(names->size()));
 					}
 					else
 					{
@@ -2736,11 +2783,17 @@ namespace
 						}
 					}
 					const auto object = std::get<object_ref>(roots[index]);
+					const auto &layout = class_type(image, entry.type_index).member_indices;
 					for (std::size_t i = 0; i < entry.elements.size(); ++i)
 						if (offsets[i])
 						{
 							auto field = restore(entry.elements[i], roots);
-							write_managed(*object.node(), object->fields[*offsets[i]], std::move(field));
+							const auto offset = *offsets[i];
+							const auto &declaration = image._member.entries[layout[offset]];
+							const auto type = read_type(image, declaration.type_index);
+							const auto *null = std::get_if<object_ref>(&field);
+							if (matches_type(field, type) || (null && !*null && (type.object_index || type.base == basetype_t::cptr_)))
+								write_managed(*object.node(), object->fields[offset], std::move(field));
 						}
 					break;
 				}
@@ -3217,6 +3270,7 @@ namespace
 
 		struct jit_inputs
 		{
+			const module &image;
 			std::map<std::pair<const void *, std::size_t>, jit_string_input> strings;
 			std::map<array_ref, jit_aggregate_input> arrays;
 			std::map<tuple_ref, jit_aggregate_input> tuples;
@@ -3295,7 +3349,8 @@ namespace
 			if (const auto *closure = std::get_if<closure_ref>(&input))
 				return aggregate(*closure, inputs.closures, (*closure)->captures.view(), jit_closure_type_base, (*closure)->target_index);
 			if (const auto *object = std::get_if<object_ref>(&input))
-				return *object ? aggregate(*object, inputs.objects, (*object)->fields.view(), jit_object_type_base, 0)
+				return *object ? aggregate(*object, inputs.objects, (*object)->fields.view().first(
+					class_type(inputs.image, (*object)->type_index).member_indices.size()), jit_object_type_base, 0)
 					: jit_value{0, static_cast<std::uint64_t>(basetype_t::object_)};
 			if (const auto *boolean = std::get_if<bool>(&input))
 				return {*boolean, static_cast<std::uint64_t>(basetype_t::bool_)};
@@ -3440,7 +3495,7 @@ namespace
 
 			std::vector<jit_value> arguments;
 			arguments.reserve(target.parameters.size());
-			jit_inputs inputs;
+			jit_inputs inputs{current_module()};
 			jit_outputs outputs;
 			outputs.globals.reserve(compiled->globals.size());
 			try
@@ -4335,6 +4390,8 @@ namespace
 
 		const module &_module;
 		std::shared_ptr<const module> _replacement;
+		std::map<const module *, field_revision> _field_revisions;
+		std::vector<std::vector<value>> _retired_field_defaults;
 		std::filesystem::path _module_directory;
 		std::ostream &_output;
 		std::ostream *_trace;
