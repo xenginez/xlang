@@ -109,6 +109,40 @@ func main() -> int32 {
 file(WRITE "${work}/array-failure.x" [=[
 func main() -> int32 { var items = [42]; return items[-1]; }
 ]=])
+file(WRITE "${work}/closures.x" [=[
+using Operation = func(bool) -> int32;
+func plain(again: bool) -> int32 { if (again) { return 1; } return 2; }
+func make() -> Operation[] {
+	var table = new Operation[](1);
+	var answer: Operation = func([table], again: bool) -> int32 {
+		if (again) { return table[0](false); }
+		return 42;
+	};
+	table[0] = answer;
+	return table;
+}
+func invoke(operation: Operation, flag: bool) -> int32 { return operation(flag); }
+func releaseChain() -> int32 {
+	var head: Operation = plain;
+	for (var i = 0; i < 50000; i++) {
+		var previous = head;
+		head = func([previous], flag: bool) -> int32 {
+			if (flag) { return previous(false); }
+			return 42;
+		};
+	}
+	return head(false);
+}
+func main() -> int32 {
+	var simple: Operation = plain;
+	if (invoke(simple, false) != 2) { return 3; }
+	var operations = make();
+	var answer = operations[0];
+	if (answer == simple || answer != operations[0]) { return 4; }
+	if (invoke(answer, true) != 42) { return 5; }
+	return releaseChain();
+}
+]=])
 file(WRITE "${work}/aggregates.x" [=[
 struct Entry { label: string; data: int32[][]; }
 struct Batch { entry: Entry; enabled: bool; }
@@ -192,6 +226,7 @@ run(0 "^$" "${XC}" --aot floating.x)
 run(0 "^$" "${XC}" --aot strings.x)
 run(0 "^$" "${XC}" --aot arrays.x)
 run(0 "^$" "${XC}" --aot array-failure.x)
+run(0 "^$" "${XC}" --aot closures.x)
 run(0 "^$" "${XC}" --aot aggregates.x)
 run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
@@ -204,7 +239,7 @@ endif()
 set(link_project [=[
 cmake_minimum_required(VERSION 3.14)
 project(xlang_native_fixture C)
-foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates tuples failure uninitialized)
+foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures tuples failure uninitialized)
 	set_source_files_properties("${name}.@object_ext@" PROPERTIES EXTERNAL_OBJECT TRUE)
 	add_executable(${name} "${name}.@object_ext@")
 	set_target_properties(${name} PROPERTIES LINKER_LANGUAGE C)
@@ -229,6 +264,7 @@ file(READ "${work}/linked/strings-${CONFIG}.txt" strings)
 file(READ "${work}/linked/arrays-${CONFIG}.txt" arrays)
 file(READ "${work}/linked/array-failure-${CONFIG}.txt" array_failure)
 file(READ "${work}/linked/aggregates-${CONFIG}.txt" aggregates)
+file(READ "${work}/linked/closures-${CONFIG}.txt" closures)
 file(READ "${work}/linked/tuples-${CONFIG}.txt" tuples)
 file(READ "${work}/linked/failure-${CONFIG}.txt" failure)
 file(READ "${work}/linked/uninitialized-${CONFIG}.txt" uninitialized)
@@ -241,6 +277,7 @@ unset(expected_output)
 run(42 "^$" "${arrays}")
 run(1 "^$" "${array_failure}")
 run(42 "^$" "${aggregates}")
+run(42 "^$" "${closures}")
 run(42 "^$" "${tuples}")
 run(1 "^$" "${failure}")
 run(1 "^$" "${uninitialized}")

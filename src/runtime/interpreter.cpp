@@ -2911,49 +2911,18 @@ namespace
 
 		struct jit_aggregate_input
 		{
+			std::span<const value> source;
 			std::vector<jit_value> elements;
 			jit_aggregate_view view{};
 		};
-
-		static bool jit_reference_type(std::uint64_t type)
-		{
-			return type == static_cast<std::uint64_t>(basetype_t::string_) || type >= jit_array_type_base;
-		}
-
-		static void release_jit_value(jit_value item)
-		{
-			const auto address = static_cast<std::uintptr_t>(item.bits);
-			if (item.type == static_cast<std::uint64_t>(basetype_t::string_))
-			{
-				auto *view = reinterpret_cast<jit_string_view *>(address);
-				if (view->references != jit_string_view::borrowed && --view->references == 0)
-					std::free(view);
-			}
-			else if (item.type >= jit_array_type_base)
-			{
-				auto *view = reinterpret_cast<jit_aggregate_view *>(address);
-				if (view->references != jit_string_view::borrowed && --view->references == 0)
-				{
-					if (item.type >= jit_tuple_type_base || jit_reference_type(view->element_type))
-						for (std::uint64_t i = 0; i < view->size; ++i)
-							release_jit_value(view->data[i]);
-					std::free(view);
-				}
-			}
-		}
 
 		struct jit_inputs
 		{
 			std::map<std::pair<const void *, std::size_t>, jit_string_input> strings;
 			std::map<array_ref, jit_aggregate_input> arrays;
 			std::map<tuple_ref, jit_aggregate_input> tuples;
-			~jit_inputs()
-			{
-				for (const auto &[array, snapshot] : arrays)
-					if (snapshot.view.modified && jit_reference_type(snapshot.view.element_type))
-						for (const auto element : snapshot.elements)
-							release_jit_value(element);
-			}
+			std::map<closure_ref, jit_aggregate_input> closures;
+			std::vector<jit_aggregate_input *> pending;
 		};
 
 		struct jit_decoded_references
@@ -2961,6 +2930,7 @@ namespace
 			std::map<const jit_string_view *, string_value> strings;
 			std::map<const jit_aggregate_view *, value> aggregates;
 			std::vector<value> roots;
+			std::vector<std::pair<const jit_aggregate_view *, value>> pending;
 		};
 
 		struct jit_outputs
@@ -2968,13 +2938,9 @@ namespace
 			std::vector<jit_value> globals;
 			jit_value result{};
 
-			~jit_outputs()
-			{
-				for (const auto item : globals)
-					release_jit_value(item);
-				release_jit_value(result);
-			}
 		};
+
+		struct unsupported_jit_input {};
 
 		static jit_value encode_jit_value(const value &input, jit_inputs &inputs)
 		{
@@ -2999,17 +2965,15 @@ namespace
 				}
 				return {reinterpret_cast<std::uintptr_t>(&snapshot.view), static_cast<std::uint64_t>(basetype_t::string_)};
 			}
-			const auto aggregate = [&](auto reference, auto &snapshots, std::uint64_t tag, std::uint64_t element_type) {
+			const auto aggregate = [&](auto reference, auto &snapshots, std::span<const value> fields,
+				std::uint64_t tag, std::uint64_t metadata) {
 				const auto [stored, inserted] = snapshots.try_emplace(reference);
 				auto &snapshot = stored->second;
 				if (inserted)
 				{
-					const auto &elements = reference->elements;
-					snapshot.elements.reserve(elements.size());
-					for (const auto &element : elements)
-						snapshot.elements.push_back(encode_jit_value(element, inputs));
-					snapshot.view = {.size = elements.size(), .data = snapshot.elements.data(),
-						.element_type = element_type, .origin = &stored->first};
+					snapshot.source = fields;
+					snapshot.view = {.size = fields.size(), .data = nullptr, .metadata = metadata, .origin = &stored->first};
+					inputs.pending.push_back(&snapshot);
 				}
 				return jit_value{reinterpret_cast<std::uintptr_t>(&snapshot.view), tag + reference->type_index};
 			};
@@ -3017,12 +2981,30 @@ namespace
 			{
 				const auto &element = (*array)->element_type;
 				const auto tag = element.array_index ? jit_array_type_base + *element.array_index :
-					element.tuple_index ? jit_tuple_type_base + *element.tuple_index : static_cast<std::uint64_t>(element.base);
-				return aggregate(*array, inputs.arrays, jit_array_type_base, tag);
+					element.tuple_index ? jit_tuple_type_base + *element.tuple_index :
+					element.function_index ? jit_closure_type_base + *element.function_index : static_cast<std::uint64_t>(element.base);
+				return aggregate(*array, inputs.arrays, (*array)->elements.view(), jit_array_type_base, tag);
 			}
 			if (const auto *tuple = std::get_if<tuple_ref>(&input))
-				return aggregate(*tuple, inputs.tuples, jit_tuple_type_base, static_cast<std::uint64_t>(basetype_t::void_));
-			return {std::get<bool>(input), static_cast<std::uint64_t>(basetype_t::bool_)};
+				return aggregate(*tuple, inputs.tuples, (*tuple)->elements.view(), jit_tuple_type_base,
+					static_cast<std::uint64_t>(basetype_t::void_));
+			if (const auto *closure = std::get_if<closure_ref>(&input))
+				return aggregate(*closure, inputs.closures, (*closure)->captures.view(), jit_closure_type_base, (*closure)->target_index);
+			if (const auto *boolean = std::get_if<bool>(&input))
+				return {*boolean, static_cast<std::uint64_t>(basetype_t::bool_)};
+			throw unsupported_jit_input{};
+		}
+
+		static void finish_jit_inputs(jit_inputs &inputs)
+		{
+			for (std::size_t index = 0; index < inputs.pending.size(); ++index)
+			{
+				auto &snapshot = *inputs.pending[index];
+				snapshot.elements.reserve(snapshot.source.size());
+				for (const auto &field : snapshot.source)
+					snapshot.elements.push_back(encode_jit_value(field, inputs));
+				snapshot.view.data = snapshot.elements.data();
+			}
 		}
 
 		static value decode_jit_scalar(jit_value input)
@@ -3062,35 +3044,66 @@ namespace
 			if (input.type >= jit_array_type_base)
 			{
 				const auto *view = reinterpret_cast<const jit_aggregate_view *>(address);
-				const bool tuple = input.type >= jit_tuple_type_base;
+				const bool closure = input.type >= jit_closure_type_base;
+				const bool tuple = !closure && input.type >= jit_tuple_type_base;
 				if (view->origin)
-					return tuple ? value(*static_cast<const tuple_ref *>(view->origin)) : value(*static_cast<const array_ref *>(view->origin));
+				{
+					if (closure)
+						return *static_cast<const closure_ref *>(view->origin);
+					if (tuple)
+						return *static_cast<const tuple_ref *>(view->origin);
+					return *static_cast<const array_ref *>(view->origin);
+				}
 				if (const auto existing = copied.aggregates.find(view); existing != copied.aggregates.end())
 					return existing->second;
 				const auto count = static_cast<std::size_t>(view->size);
-				if (tuple)
+				const auto slots = std::max(std::size_t{1}, count);
+				const auto bytes = managed_slots::bytes_for(count);
+				value result;
+				if (closure)
 				{
-					std::vector<value> fields;
-					fields.reserve(count);
-					for (std::size_t i = 0; i < count; ++i)
-						fields.push_back(decode_jit_value(view->data[i], copied));
-					const auto result = make_tuple(static_cast<std::uint32_t>(input.type - jit_tuple_type_base), fields, copied.roots);
-					copied.roots.emplace_back(result);
-					return copied.aggregates.emplace(view, result).first->second;
+					prepare_allocation(count + 1, _closure_slots, max_values, "closure allocation limit exceeded", copied.roots);
+					result = _heap.make_movable_with_tail<closure_storage>(_closure_slots, count + 1, bytes,
+						static_cast<std::uint32_t>(input.type - jit_closure_type_base), static_cast<std::uint32_t>(view->metadata));
 				}
-				prepare_allocation(std::max(std::size_t{1}, count), _array_slots, max_values,
-					"array allocation limit exceeded", copied.roots);
-				const auto array = make_array(static_cast<std::uint32_t>(input.type - jit_array_type_base), count);
-				copied.roots.emplace_back(array);
-				copied.aggregates.emplace(view, array);
-				for (std::size_t i = 0; i < count; ++i)
+				else if (tuple)
 				{
-					auto element = decode_jit_value(view->data[i], copied);
-					write_managed(*array.node(), array->elements[i], std::move(element));
+					prepare_allocation(slots, _tuple_slots, max_values, "tuple allocation limit exceeded", copied.roots);
+					result = _heap.make_movable_with_tail<tuple_storage>(_tuple_slots, slots, bytes,
+						static_cast<std::uint32_t>(input.type - jit_tuple_type_base));
 				}
-				return array;
+				else
+				{
+					prepare_allocation(slots, _array_slots, max_values, "array allocation limit exceeded", copied.roots);
+					result = make_array(static_cast<std::uint32_t>(input.type - jit_array_type_base), count);
+				}
+				copied.roots.push_back(result);
+				copied.aggregates.emplace(view, result);
+				copied.pending.emplace_back(view, result);
+				return result;
 			}
 			return decode_jit_scalar(input);
+		}
+
+		void finish_jit_outputs(jit_decoded_references &copied)
+		{
+			for (std::size_t index = 0; index < copied.pending.size(); ++index)
+			{
+				const auto [source, destination] = copied.pending[index];
+				const auto fill = [&](auto reference, auto member) {
+					for (std::size_t i = 0; i < source->size; ++i)
+					{
+						auto element = decode_jit_value(source->data[i], copied);
+						write_managed(*reference.node(), (reference.operator->()->*member)[i], std::move(element));
+					}
+				};
+				if (const auto *array = std::get_if<array_ref>(&destination))
+					fill(*array, &array_storage::elements);
+				else if (const auto *tuple = std::get_if<tuple_ref>(&destination))
+					fill(*tuple, &tuple_storage::elements);
+				else
+					fill(std::get<closure_ref>(destination), &closure_storage::captures);
+			}
 		}
 
 		bool call_jit(const function &target, std::size_t base)
@@ -3105,15 +3118,21 @@ namespace
 			std::vector<jit_value> arguments;
 			arguments.reserve(target.parameters.size());
 			jit_inputs inputs;
-			for (std::size_t i = base; i < _active->stack.size(); ++i)
-			{
-				arguments.push_back(encode_jit_value(_active->stack[i], inputs));
-			}
 			jit_outputs outputs;
 			outputs.globals.reserve(compiled->globals.size());
-			for (const auto global : compiled->globals)
-				outputs.globals.push_back(encode_jit_value(_globals[global], inputs));
-			jit_memory_usage memory{_string_bytes, _array_slots, _tuple_slots};
+			try
+			{
+				for (std::size_t i = base; i < _active->stack.size(); ++i)
+					arguments.push_back(encode_jit_value(_active->stack[i], inputs));
+				for (const auto global : compiled->globals)
+					outputs.globals.push_back(encode_jit_value(_globals[global], inputs));
+				finish_jit_inputs(inputs);
+			}
+			catch (const unsupported_jit_input &)
+			{
+				return false;
+			}
+			jit_memory_usage memory{_string_bytes, _array_slots, _tuple_slots, _closure_slots};
 			std::string output;
 			const auto remaining = std::min<std::size_t>(native_frame_limit, max_frames - _active->frames.size());
 			const auto depth = native_frame_limit - static_cast<std::uint32_t>(remaining);
@@ -3130,7 +3149,7 @@ namespace
 			};
 			if (!native_required && (status == jit_status::stack_limit || status == jit_status::string_limit ||
 				status == jit_status::output_limit || status == jit_status::array_limit || status == jit_status::tuple_limit ||
-				status == jit_status::comparison_limit))
+				status == jit_status::comparison_limit || status == jit_status::closure_limit || status == jit_status::indirect_target))
 				return false;
 			if (status != jit_status::success)
 				write_output();
@@ -3161,6 +3180,8 @@ namespace
 			case jit_status::tuple_limit: invalid("tuple allocation limit exceeded");
 			case jit_status::tuple_bounds: invalid("invalid tuple element index");
 			case jit_status::comparison_limit: invalid("native aggregate comparison limit exceeded");
+			case jit_status::closure_limit: invalid("closure allocation limit exceeded");
+			case jit_status::indirect_target: invalid("indirect call target is outside the native call graph");
 			default:
 			{
 				const auto code = static_cast<std::uint32_t>(status);
@@ -3190,6 +3211,7 @@ namespace
 						for (const auto item : snapshot.elements)
 							elements.push_back(decode_jit_value(item, copied));
 					}
+				finish_jit_outputs(copied);
 			}
 			catch (const allocation_limit_error &)
 			{

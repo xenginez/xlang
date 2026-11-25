@@ -270,6 +270,43 @@ set(command_timeout 30)
 expect_command(42 "" "^$" "${X}" run --jit-only shared-tuple-comparison.xmod)
 unset(command_timeout)
 
+set(closure_fixture [=[
+using Operation = func(bool) -> int32;
+func plain(flag: bool) -> int32 { if (flag) { return 1; } return 2; }
+func make() -> Operation[] {
+	var table = new Operation[](2);
+	var answer: Operation = func([table], flag: bool) -> int32 {
+		if (flag) { return table[1](false); }
+		return 41;
+	};
+	table[0] = answer;
+	table[1] = func([answer], flag: bool) -> int32 { return answer(flag) + 1; };
+	return table;
+}
+func identity(table: Operation[]) -> Operation[] { return table; }
+func invoke(operation: Operation) -> int32 { return operation(true); }
+func main() -> int32 {
+	@boundary_check@
+	var simple: Operation = plain;
+	if (invoke(simple) != 1) { return 2; }
+	var table = make();
+	if (identity(table) != table || table[0] == table[1] || table[1] == simple) { return 3; }
+	return invoke(table[0]);
+}
+]=])
+set(boundary_check "")
+string(CONFIGURE "${closure_fixture}" closures @ONLY)
+file(WRITE "${work}/closures.x" "${closures}")
+expect_command(0 "" "^$" "${XC}" closures.x)
+expect_command(42 "" "^$" "${X}" run closures.xmod)
+expect_command(42 "" "^$" "${X}" run --jit-only closures.xmod)
+set(boundary_check "if ((new Interpreted()).value() != 1) { return 4; }")
+string(CONFIGURE "${closure_fixture}" closures @ONLY)
+file(WRITE "${work}/closure-boundary.x" "class Interpreted { public func value() -> int32 { return 1; } }\n${closures}")
+expect_command(0 "" "^$" "${XC}" closure-boundary.x)
+expect_command(42 "" "^$" "${X}" run --jit closure-boundary.xmod)
+expect_command(1 "" "entry function is not supported by LLVM JIT" "${X}" run --jit-only closure-boundary.xmod)
+
 file(WRITE "${work}/strings.x" [=[
 import "std.io" as io;
 var selection = "";

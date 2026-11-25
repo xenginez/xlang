@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <span>
 #include <string>
@@ -40,6 +41,8 @@ namespace x
 		tuple_bounds,
 		uninitialized_array_element,
 		comparison_limit,
+		closure_limit,
+		indirect_target,
 		integer_overflow_base = 0x100
 	};
 
@@ -61,23 +64,45 @@ namespace x
 
 	inline constexpr std::uint64_t jit_array_type_base = 0x10000;
 	inline constexpr std::uint64_t jit_tuple_type_base = 0x10000000;
+	inline constexpr std::uint64_t jit_closure_type_base = 0x20000000;
 
 	struct jit_aggregate_view
 	{
 		std::uint64_t size;
 		jit_value *data;
 		std::uint64_t references = jit_string_view::borrowed;
-		std::uint64_t element_type;
+		std::uint64_t metadata; // Array element tag or closure target index.
 		std::uint64_t modified = 0;
 		const void *origin = nullptr;
 	};
 	static_assert(offsetof(jit_string_view, references) == offsetof(jit_aggregate_view, references));
+
+	struct jit_allocation
+	{
+		jit_allocation *previous;
+		jit_allocation *next;
+		jit_allocation *pending_next;
+		std::uint64_t type;
+	};
 
 	struct jit_memory_usage
 	{
 		std::uint64_t string_bytes = 0;
 		std::uint64_t array_slots = 0;
 		std::uint64_t tuple_slots = 0;
+		std::uint64_t closure_slots = 0;
+		jit_allocation *allocations = nullptr;
+		jit_allocation *pending_releases = nullptr;
+
+		~jit_memory_usage()
+		{
+			while (allocations)
+			{
+				auto *current = allocations;
+				allocations = current->next;
+				std::free(current);
+			}
+		}
 	};
 
 	using jit_function = jit_status (*)(const jit_value *arguments, jit_value *result,
