@@ -683,6 +683,35 @@ func main() {}
 ]=])
 expect_command(1 "" "must implement public method" "${XC}" --check wrong-async-method.x)
 
+file(WRITE "${work}/thread-vars-lib.x" [=[
+public var thread_local count = 1;
+public var const thread_local initial = 1;
+public func next() -> int32 { count += 1; return count; }
+]=])
+expect_command(0 "" "^$" "${XC}" --library thread-vars-lib.x)
+file(WRITE "${work}/thread-vars.x" [=[
+import "./thread-vars-lib.xmod", type=module as library;
+import "std.threading" as threading;
+func async readOnWorker() -> int32 { return library.count; }
+func async main() -> int32 {
+	library.count = 40;
+	if (await readOnWorker() != 40) { return 1; }
+	var pending = threading.spawn<int32>(func() -> int32 {
+		if (library.count != library.initial || library.next() != 2) { return 0; }
+		return library.next();
+	});
+	if (await pending != 3 || library.count != 40) { return 2; }
+	return library.next() + 1;
+}
+]=])
+expect_command(0 "" "^$" "${XC}" thread-vars.x)
+expect_command(42 "" "^$" "${X}" run thread-vars.xmod)
+file(READ "${work}/thread-vars-lib.x" thread_library)
+string(REPLACE "var thread_local count" "var count" thread_library "${thread_library}")
+file(WRITE "${work}/thread-vars-plain.x" "${thread_library}")
+expect_command(0 "" "^$" "${XC}" --library thread-vars-plain.x -o thread-vars-lib.xmod)
+expect_command(1 "" "compatible global export" "${X}" run thread-vars.xmod)
+
 if(HTTP)
 	file(REMOVE "${work}/remote.port")
 	file(WRITE "${work}/remote-binary-lib.x" [=[

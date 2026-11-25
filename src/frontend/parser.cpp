@@ -860,7 +860,14 @@ std::shared_ptr<x::declaration> x::parser::parse_variable_declaration()
 	}
 
 	auto variable_node = std::make_shared<x::variable_declaration>(prev().line(), prev().column());
-	variable_node->is_const = match(x::keyword_t::const_);
+	while (check(x::keyword_t::const_) || check(x::keyword_t::thread_local_))
+	{
+		const bool constant = get().is(x::keyword_t::const_);
+		auto &seen = constant ? variable_node->is_const : variable_node->is_thread_local;
+		if (seen)
+			error("duplicate variable modifier");
+		seen = true;
+	}
 
 	if (!match(x::token_t::identifier))
 	{

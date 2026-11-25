@@ -171,6 +171,7 @@ namespace x
 		std::string imported_symbol;
 		std::uint32_t index = 0;
 		bool is_mutable = true;
+		bool is_thread = false;
 	};
 
 	// Field operand

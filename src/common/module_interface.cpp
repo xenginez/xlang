@@ -246,10 +246,10 @@ std::optional<x::module_signature> x::module_interface_reader::function_signatur
 std::optional<x::module_global_signature> x::module_interface_reader::global_signature(std::uint32_t index)
 {
 	const auto &global = _module._global.entries.at(index);
-	if (global.is_thread || global.data_index != no_module_index)
+	if (global.data_index != no_module_index)
 		throw std::runtime_error("invalid module global metadata");
 	if (auto shape = type(global.type_index))
-		return module_global_signature{std::move(shape), global.is_mutable};
+		return module_global_signature{std::move(shape), global.is_mutable, global.is_thread};
 	return {};
 }
 

@@ -1095,6 +1095,8 @@ namespace
 				slot->type = imported_type(declaration, symbol.signature.type);
 				slot->access = access_modifier_t::public_;
 				slot->qualified = symbol.signature.is_mutable ? qualified_t::none_ : qualified_t::const_;
+				if (symbol.signature.is_thread)
+					slot->qualified = slot->qualified | qualified_t::thread_local_;
 				slot->imported_module = library.runtime_path;
 				slot->imported_symbol = symbol.name;
 				_module_globals[_source_index].emplace(slot->name, slot.get());
@@ -1112,6 +1114,8 @@ namespace
 			slot->name = source.name;
 			slot->access = source.access_modifier;
 			slot->qualified = source.is_const ? qualified_t::const_ : qualified_t::none_;
+			if (source.is_thread_local)
+				slot->qualified = slot->qualified | qualified_t::thread_local_;
 			_namespace = scope;
 			if (source.type)
 				slot->type = type(*source.type, false);
@@ -1726,6 +1730,8 @@ namespace
 				{
 					if (!field->type || !field->attributes.empty())
 						fail(*field, "fields require an explicit type and no attributes");
+					if (field->is_thread_local)
+						fail(*field, "thread_local is only allowed on module variables");
 					if (field->is_const && !field->initializer)
 						fail(*field, "a const field requires an initializer");
 					if (std::any_of(owner.fields.begin(), owner.fields.end(), [&](const auto &other) { return other->name == field->name; }) ||

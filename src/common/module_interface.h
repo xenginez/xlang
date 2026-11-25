@@ -100,6 +100,7 @@ namespace x
 	{
 		module_type_ref type;
 		bool is_mutable;
+		bool is_thread;
 		bool operator==(const module_global_signature &) const = default;
 	};
 

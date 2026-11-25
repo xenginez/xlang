@@ -941,7 +941,7 @@ namespace
 				invalid("global slot limit exceeded");
 			for (const auto &declaration : mod._global.entries)
 			{
-				if (declaration.is_thread || declaration.data_index != no_module_index)
+				if (declaration.data_index != no_module_index)
 					invalid("unsupported global metadata");
 				_global_types.push_back(read_type(mod, declaration.type_index));
 			}

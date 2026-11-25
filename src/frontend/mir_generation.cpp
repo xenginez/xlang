@@ -1128,6 +1128,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		slot->imported_symbol = source->imported_symbol;
 		slot->index = static_cast<std::uint32_t>(result->globals.size());
 		slot->is_mutable = !(source->qualified & qualified_t::const_);
+		slot->is_thread = source->qualified & qualified_t::thread_local_;
 		slot->set_type(result->find_type(source->type->fullname));
 		globals.emplace(source.get(), slot);
 		result->globals.push_back(std::move(slot));

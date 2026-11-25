@@ -52,7 +52,7 @@ namespace
 					module::write_u32(metadata.data, index);
 			}
 			for (const auto &global : mir.globals)
-				_module._global.entries.push_back({false, global->is_mutable, type_index(*global->type()), no_module_index});
+				_module._global.entries.push_back({global->is_thread, global->is_mutable, type_index(*global->type()), no_module_index});
 			for (const auto &function : mir.functions)
 				write_signature(*function, _functions.at(function.get()));
 			module::custom_section::entry foreign{std::string(foreign_functions_section_name), {}};
