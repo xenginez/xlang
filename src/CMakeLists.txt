@@ -31,10 +31,11 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXB=$<TARGET_FILE:xb> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/project_build.cmake)
+	add_executable(xlang_process_fixture ../tests/process_fixture.c)
 	add_test(NAME xlang.standard_library
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> "-DLIB=${PROJECT_SOURCE_DIR}/lib"
-		-DHTTP=${XLANG_ENABLE_HTTP} -DJIT=${XLANG_ENABLE_JIT}
+		-DHTTP=${XLANG_ENABLE_HTTP} -DJIT=${XLANG_ENABLE_JIT} -DPROCESS_FIXTURE=$<TARGET_FILE:xlang_process_fixture>
 		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
 	add_test(NAME xlang.formatter
 		COMMAND ${CMAKE_COMMAND}

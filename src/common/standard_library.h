@@ -8,7 +8,7 @@
 namespace x
 {
 	enum class standard_type { void_, bool_, int32_, int64_, float64_, string_, bytes, strings, datagram, signal, any_task,
-		http_response, worker_function, worker_result, object_ };
+		http_response, worker_function, worker_result, object_, process_capture };
 
 	enum class standard_function : std::uint32_t
 	{
@@ -36,6 +36,7 @@ namespace x
 		reload_module,
 		net_resolve_async, tcp_connect_async,
 		fs_read_async, fs_write_async, file_read_async, file_seek_async, file_write_async, file_flush_async, fs_stamp_async,
+		capture_process,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -50,7 +51,8 @@ namespace x
 		bool has_result_type_index() const
 		{
 			return asynchronous || result == standard_type::bytes || result == standard_type::strings ||
-				result == standard_type::datagram || result == standard_type::signal || result == standard_type::http_response;
+				result == standard_type::datagram || result == standard_type::signal ||
+				result == standard_type::http_response || result == standard_type::process_capture;
 		}
 
 		std::span<const standard_type> arguments() const
@@ -170,6 +172,7 @@ namespace x
 		{"fileWriteAsync", standard_type::void_, {standard_type::int32_, standard_type::bytes}, true},
 		{"fileFlushAsync", standard_type::void_, {standard_type::int32_}, true},
 		{"fsStampAsync", standard_type::string_, {standard_type::string_}, true},
+		{"captureProcess", standard_type::process_capture, {standard_type::string_, standard_type::strings, standard_type::bytes}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

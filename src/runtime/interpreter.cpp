@@ -518,14 +518,15 @@ namespace
 		case standard_type::string_: return read_type(mod, index) == value_type{basetype_t::string_};
 		case standard_type::object_: return read_type(mod, index).is_dynamic();
 		case standard_type::bytes: case standard_type::strings: return standard_array(mod, index, type);
-		case standard_type::datagram: case standard_type::http_response:
+		case standard_type::datagram: case standard_type::http_response: case standard_type::process_capture:
 		{
 			if (!read_type(mod, index).tuple_index)
 				return false;
 			const auto *tuple = std::get_if<module::type_section::tuple_type>(&mod._type.entries[index].info);
 			const auto fields = type == standard_type::datagram
 				? std::array{standard_type::bytes, standard_type::string_, standard_type::int32_}
-				: std::array{standard_type::int32_, standard_type::strings, standard_type::bytes};
+				: std::array{standard_type::int32_,
+					type == standard_type::http_response ? standard_type::strings : standard_type::bytes, standard_type::bytes};
 			if (!tuple || tuple->element_types.size() != fields.size())
 				return false;
 			for (std::size_t i = 0; i < fields.size(); ++i)
@@ -3480,6 +3481,14 @@ namespace
 				const value headers = standard_array_value(item.headers, layout[1]);
 				const value body = standard_array_value(item.body, layout[2], std::span(&headers, 1));
 				const std::array<value, 3> fields{item.status, headers, body};
+				return make_tuple(type_index, fields);
+			}
+			else if constexpr (std::is_same_v<T, process_capture>)
+			{
+				const auto &layout = aggregate_elements(type_index);
+				const value output = standard_array_value(item.output, layout[1]);
+				const value error = standard_array_value(item.error, layout[2], std::span(&output, 1));
+				const std::array<value, 3> fields{item.status, output, error};
 				return make_tuple(type_index, fields);
 			}
 			else

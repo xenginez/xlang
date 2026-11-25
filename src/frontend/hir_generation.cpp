@@ -2684,6 +2684,11 @@ namespace
 			case standard_type::http_response: return tuple_type_for(source, {
 				_module->type_int32, array_type_for(source, _module->type_string),
 				array_type_for(source, _module->find_type("byte"))});
+			case standard_type::process_capture:
+			{
+				const auto bytes = array_type_for(source, _module->find_type("byte"));
+				return tuple_type_for(source, {_module->type_int32, bytes, bytes});
+			}
 			case standard_type::signal: return task_type_for(_module->type_void);
 			case standard_type::any_task: case standard_type::worker_function: case standard_type::worker_result: break;
 			}

@@ -1018,3 +1018,34 @@ func main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" calendar.x)
 expect_command(42 "^$" "^$" "${X}" run calendar.xmod)
+
+if(DEFINED PROCESS_FIXTURE)
+	file(TO_CMAKE_PATH "${PROCESS_FIXTURE}" executable)
+	set(process_fixture [=[
+import "std.processing" as processing;
+func matches(result: processing.ProcessResult) -> bool {
+	return result.status == 7 && len(result.standardOutput) == 131072 &&
+		result.standardOutput[0] == 0 && result.standardOutput[1] == 255 &&
+		result.standardOutput[131071] == 42 && len(result.standardError) == 131072 &&
+		result.standardError[0] == 165 && result.standardError[131071] == 165;
+}
+func async main() -> int32 {
+	var executable = "@executable@";
+	var arguments = ["spaced \"argument\"\\"];
+	var input = new byte[](131072);
+	input[1] = 255;
+	input[131071] = 42;
+	if (!matches(processing.capture(executable, arguments, input))) { return 1; }
+	var pending = processing.captureAsync(executable, arguments, input);
+	input[1] = 0;
+	if (!matches(await pending)) { return 2; }
+	try { processing.capture("", [], []); return 3; }
+	catch (error: string) { if (error != "invalid process executable path") { return 4; } }
+	return 42;
+}
+]=])
+	string(CONFIGURE "${process_fixture}" process_test @ONLY)
+	file(WRITE "${work}/process-pipes.x" "${process_test}")
+	expect_command(0 "^$" "^$" "${XC}" process-pipes.x)
+	expect_command(42 "^$" "^$" "${X}" run process-pipes.xmod)
+endif()

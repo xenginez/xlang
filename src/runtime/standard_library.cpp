@@ -290,6 +290,8 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::cpu_count: return static_cast<std::int32_t>(std::max(1u, std::thread::hardware_concurrency()));
 	case fn::process_id: return current_process_id();
 	case fn::run_process: return run_process(text(0), std::get<std::vector<std::string>>(arguments[1]));
+	case fn::capture_process: return capture_process(text(0), std::get<std::vector<std::string>>(arguments[1]),
+		std::get<std::vector<std::byte>>(arguments[2]));
 	case fn::tcp_listen: return _network.listen(text(0), integer(1));
 	case fn::tcp_connect: return _network.connect(text(0), integer(1), integer(2));
 	case fn::tcp_accept: return _network.accept(integer(0));

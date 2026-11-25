@@ -25,7 +25,7 @@ func main() {
 | `std.fs` | 同步和异步字节读写、UTF-8 文本、分段文件流、路径处理、目录枚举和路径变更监听 |
 | `std.os` | 平台、架构、工作目录和环境变量查询 |
 | `std.time` | Unix 毫秒时间、单调纳秒时间、异步休眠和毫秒换算 |
-| `std.processing` | `currentId` 和 `run(executable, arguments)`。直接启动指定可执行文件并等待退出，返回退出码 |
+| `std.processing` | 当前进程 ID、启动并等待子进程，以及通过管道收发子进程的字节输入和输出 |
 | `std.threading` | 并行执行、跨 VM 通道、共享原子整数和任务时间片，以及线程标识、异步休眠和让步 |
 | `std.async` | `sleep`、异步 `readText`、`writeText` 和 `cancel` |
 | `std.sync` | 协作式任务适用的 `Mutex`、`Semaphore`、`CountDownLatch` 和异步等待 |
@@ -119,3 +119,7 @@ ctest --test-dir build -C Debug -R xlang.standard_library --output-on-failure
 ## 日历
 
 `std.time.DateTime` 保存公历日期、本地时分秒和毫秒，以及显式的 UTC 偏移分钟数。`fromUnixMilliseconds` 和 `toUnixMilliseconds` 在日期与有符号的 Unix 毫秒之间转换。`addDays` 保留一天内的时间与偏移，`daysInMonth` 和 `isLeapYear` 适用公历闰年规则。`weekday` 从周一的 1 到周日的 7。
+
+## 子进程管道
+
+`std.processing.capture(executable, arguments, standardInput)` 通过标准输入管道发送字节，并分别读取标准输出和标准错误。进程退出后返回 `ProcessResult`，其中包含退出码和两个字节数组。`captureAsync` 在独立 worker 中执行同一操作。每条输出流最多捕获 1 MiB。

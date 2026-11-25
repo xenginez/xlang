@@ -8,12 +8,13 @@
 
 #include "common/standard_library.h"
 #include "standard_file.h"
+#include "standard_process.h"
 #include "standard_socket.h"
 
 namespace x
 {
 	using standard_value = std::variant<std::monostate, bool, std::int32_t, std::int64_t, double,
-		std::string, std::vector<std::byte>, std::vector<std::string>, udp_datagram>;
+		std::string, std::vector<std::byte>, std::vector<std::string>, udp_datagram, process_capture>;
 
 	class standard_library
 	{
