@@ -1373,13 +1373,23 @@ namespace
 				};
 				return type->kind == type_kind_t::struct_ && check(check, *type, 0);
 			};
+			const auto callback = [&](const auto &type) {
+				if (type->kind != type_kind_t::function_)
+					return false;
+				const auto &result = type->return_type;
+				return (result->is_void() || c_structure(result) ||
+					(compatible(result) && result->base_type != basetype_t::string_)) &&
+					std::ranges::all_of(type->param_types, [&](const auto &parameter) {
+						return compatible(parameter) || c_structure(parameter);
+					});
+			};
 			for (const auto &parameter : function.parameters)
 			{
 				const auto &type = parameter->type;
 				const bool byte_buffer = type->kind == type_kind_t::array_ && type->element_type->is_base() &&
 					type->element_type->base_type == basetype_t::byte_;
-				if (!compatible(type) && !byte_buffer && !c_structure(type))
-					fail(source, "extern parameters require C-compatible scalar types, byte[] buffers or structs of C numeric fields");
+				if (!compatible(type) && !byte_buffer && !c_structure(type) && !callback(type))
+					fail(source, "extern parameters require C-compatible scalar types, byte[] buffers, C structs or synchronous callbacks");
 			}
 			if (!function.return_type->is_void() && !compatible(function.return_type) && !c_structure(function.return_type))
 				fail(source, "extern results require void, a C-compatible scalar type or a struct of C numeric fields");

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -12,12 +13,21 @@
 
 namespace x
 {
+	struct foreign_callback_type;
+
 	struct foreign_type
 	{
 		basetype_t scalar = basetype_t::void_;
 		bool byte_buffer = false;
 		std::optional<std::uint32_t> struct_index;
 		std::vector<foreign_type> fields;
+		std::shared_ptr<foreign_callback_type> callback;
+	};
+
+	struct foreign_callback_type
+	{
+		std::vector<foreign_type> parameters;
+		foreign_type result;
 	};
 
 	struct foreign_signature
@@ -38,6 +48,7 @@ namespace x
 		std::span<std::byte> bytes;
 		void *pointer = nullptr;
 		std::vector<foreign_value> fields;
+		std::function<foreign_value(std::span<const foreign_value>)> callback;
 	};
 
 	class foreign_runtime

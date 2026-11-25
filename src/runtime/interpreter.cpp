@@ -91,6 +91,8 @@ namespace
 		object_ref, tuple_ref, closure_ref, wide_integer, floating_value, task_ref, generator_ref,
 		parallel_channel_ref, parallel_atomic_ref, c_pointer>;
 
+	struct foreign_callback_exception { value error; };
+
 	void trace_values(std::span<const value> values, const gc_visitor &visit);
 
 	class managed_slots
@@ -1040,14 +1042,19 @@ namespace
 			_pending_tasks.insert(_root);
 		}
 
-		void run_loop()
+		void run_loop(task_ref callback = nullptr)
 		{
 			std::uint32_t executed = 0;
 			for (;;)
 			{
-				interrupt_worker();
+				if (callback && callback->status != task_status::pending)
+					return;
+				if (!callback)
+					interrupt_worker();
 				if (!_active)
 				{
+					if (callback)
+						invalid("a C callback cannot suspend");
 					wake_timers();
 					complete_file_tasks();
 					complete_socket_tasks();
@@ -1071,7 +1078,7 @@ namespace
 					if (!_active)
 						continue;
 				}
-				if (_task_quantum != 0)
+				if (!callback && _task_quantum != 0)
 				{
 					if (executed >= _task_quantum)
 					{
@@ -1290,8 +1297,11 @@ namespace
 				case opcode::spawn_task_: case opcode::new_generator_: case opcode::new_async_generator_:
 					create_coroutine(arg, extra, op != opcode::spawn_task_, op == opcode::new_async_generator_);
 					break;
-				case opcode::next_generator_: resume_generator(false); break;
-				case opcode::close_generator_: resume_generator(true); break;
+				case opcode::next_generator_: case opcode::close_generator_:
+					if (callback)
+						invalid("a C callback cannot resume a generator");
+					resume_generator(op == opcode::close_generator_);
+					break;
 				case opcode::generator_current_:
 				{
 					const auto &state = *pop_as<generator_ref>().context->generator;
@@ -1305,9 +1315,14 @@ namespace
 				case opcode::read_text_task_: case opcode::write_text_task_:
 					submit_file_task(arg, op == opcode::write_text_task_);
 					break;
-				case opcode::await_task_: await_task(); break;
-				case opcode::await_typed_task_: await_task(arg); break;
+				case opcode::await_task_: case opcode::await_typed_task_:
+					if (callback)
+						invalid("a C callback cannot await a task");
+					await_task(op == opcode::await_task_ ? no_module_index : arg);
+					break;
 				case opcode::yield_task_:
+					if (callback)
+						invalid("a C callback cannot yield");
 					if (_active->generator && !_active->generator->asynchronous)
 						invalid("a generator cannot suspend as a task");
 					if (check_task_cancellation())
@@ -1420,6 +1435,24 @@ namespace
 				return foreign_type{.scalar = type.base};
 			if (!depth && parameter && type.array_index && standard_array(_module, *type.array_index, standard_type::bytes))
 				return foreign_type{.byte_buffer = true};
+			if (!depth && parameter && type.function_index)
+			{
+				const auto &signature = function_signature(_module, *type.function_index);
+				auto callback = std::make_shared<foreign_callback_type>();
+				for (const auto index : signature.params)
+				{
+					auto argument = foreign_abi_type(read_type(_module, index), false, remaining);
+					if (!argument || (!argument->struct_index && argument->scalar == basetype_t::void_))
+						return {};
+					callback->parameters.push_back(std::move(*argument));
+				}
+				const auto returned = signature.results.empty() ? value_type{} : read_type(_module, signature.results.front());
+				auto result = foreign_abi_type(returned, false, remaining);
+				if (!result || result->scalar == basetype_t::string_)
+					return {};
+				callback->result = std::move(*result);
+				return foreign_type{.callback = std::move(callback)};
+			}
 			if (type.tuple_index)
 			{
 				const auto *structure = std::get_if<module::type_section::struct_type>(&_module._type.entries[*type.tuple_index].info);
@@ -1535,6 +1568,12 @@ namespace
 						}
 					};
 					trace_generators(_active);
+					for (auto *caller : _foreign_callback_callers)
+					{
+						visit(caller);
+						caller->trace(visit);
+						trace_generators(caller);
+					}
 					for (auto *ready : _ready_tasks)
 						trace_generators(ready);
 					for (auto *task : _pending_tasks)
@@ -2919,7 +2958,7 @@ namespace
 			const auto slots = count + target.local_count;
 			if (_active->frames.size() >= max_frames || slots > max_values - _slot_count)
 				invalid("call stack limit exceeded");
-			if (_jit && _task_quantum == 0 && call_jit(target, base))
+			if (_jit && _task_quantum == 0 && _foreign_callback_callers.empty() && call_jit(target, base))
 				return;
 			if (_require_native_entry && _active == _root && _active->frames.empty())
 				invalid("entry function is not supported by LLVM JIT");
@@ -3383,6 +3422,57 @@ namespace
 			return tuple;
 		}
 
+		foreign_value call_foreign_callback(closure_ref closure, const foreign_callback_type &type,
+			std::span<const foreign_value> arguments)
+		{
+			if (_foreign_callback_callers.size() >= 64)
+				invalid("C callback nesting limit exceeded");
+			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
+			auto *callback = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
+			callback->observed = true;
+			if (_trace)
+				callback->trace_id = _next_trace_id++;
+			_pending_tasks.insert(callback);
+			_foreign_callback_callers.push_back(_active);
+			_active = callback;
+			const auto restore_caller = [&] {
+				_active = _foreign_callback_callers.back();
+				_foreign_callback_callers.pop_back();
+				for (const auto &frame : callback->frames)
+					_slot_count -= frame.locals.size() + frame.arguments.size();
+				callback->frames.clear();
+				callback->stack.clear();
+				_pending_tasks.erase(callback);
+			};
+			foreign_value result;
+			try
+			{
+				const auto target = closure->target_index;
+				for (const auto &captured : closure->captures)
+					push(captured);
+				std::vector<value> roots;
+				for (std::size_t i = 0; i < arguments.size(); ++i)
+					push(decode_foreign_value(arguments[i], type.parameters[i], roots));
+				call(_functions[target]);
+				if (!callback->frames.empty())
+					run_loop(callback);
+				if (callback->status == task_status::failed || callback->status == task_status::cancelled)
+					throw foreign_callback_exception{*callback->result};
+				if (type.result.struct_index || type.result.scalar != basetype_t::void_)
+				{
+					const auto &output = callback->result ? *callback->result : callback->stack.back();
+					result = encode_foreign_value(output, type.result);
+				}
+			}
+			catch (...)
+			{
+				restore_caller();
+				throw;
+			}
+			restore_caller();
+			return result;
+		}
+
 		void call_foreign(const foreign_signature &signature, std::size_t base)
 		{
 			std::vector<foreign_value> arguments;
@@ -3404,14 +3494,29 @@ namespace
 					}
 					arguments.push_back({.bytes = buffer->second});
 				}
+				else if (type.callback)
+				{
+					const auto closure = std::get<closure_ref>(input);
+					arguments.push_back({.callback = [this, closure, callback = type.callback](std::span<const foreign_value> args) {
+						return call_foreign_callback(closure, *callback, args);
+					}});
+				}
 				else
 					arguments.push_back(encode_foreign_value(input, type));
 			}
-			const auto returned = _foreign.call(signature, arguments);
+			foreign_value returned;
+			std::optional<value> callback_error;
+			try { returned = _foreign.call(signature, arguments); }
+			catch (const foreign_callback_exception &failure) { callback_error = failure.error; }
 			for (const auto &[array, bytes] : buffers)
 				for (std::size_t i = 0; i < bytes.size(); ++i)
 					array->elements[i] = wide_integer{basetype_t::byte_, std::to_integer<std::uint64_t>(bytes[i])};
 			_active->stack.resize(base);
+			if (callback_error)
+			{
+				throw_exception(std::move(*callback_error));
+				return;
+			}
 			if (signature.result.struct_index || signature.result.scalar != basetype_t::void_)
 			{
 				std::vector<value> roots;
@@ -3931,6 +4036,7 @@ namespace
 		std::size_t _collection_threshold = 1024;
 		std::vector<value_type> _global_types;
 		std::vector<value> _globals;
+		std::vector<task_ref> _foreign_callback_callers;
 		task_ref _root = nullptr;
 		task_ref _active = nullptr;
 		std::set<task_ref> _pending_tasks;

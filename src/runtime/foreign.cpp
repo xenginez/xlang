@@ -7,7 +7,10 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <exception>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <type_traits>
 #include <variant>
 
@@ -113,6 +116,18 @@ namespace
 		}
 	}
 
+	std::string copy_c_string(const char *text)
+	{
+		if (!text)
+			throw std::runtime_error("native function returned a null C string");
+		std::size_t length = 0;
+		while (length < module::max_file_size && text[length] != '\0')
+			++length;
+		if (length == module::max_file_size)
+			throw std::runtime_error("native string allocation limit exceeded");
+		return std::string(text, length);
+	}
+
 	struct abi_result
 	{
 		ffi_arg word = 0;
@@ -145,16 +160,7 @@ namespace
 			if (type == basetype_t::float32_ || type == basetype_t::float64_)
 				return {.number = type == basetype_t::float32_ ? static_cast<double>(single) : real};
 			if (type == basetype_t::string_)
-			{
-				if (!text)
-					throw std::runtime_error("native function returned a null C string");
-				std::size_t length = 0;
-				while (length < module::max_file_size && text[length] != '\0')
-					++length;
-				if (length == module::max_file_size)
-					throw std::runtime_error("native string allocation limit exceeded");
-				return {.text = std::string(text, length)};
-			}
+				return {.text = copy_c_string(text)};
 			auto bits = size <= sizeof(word) ? static_cast<std::uint64_t>(word) : wide;
 			if (type == basetype_t::bool_)
 				return {.integer = (bits & UINT8_MAX) != 0};
@@ -203,7 +209,7 @@ namespace
 		{
 			if (_type.struct_index)
 				return &_structure;
-			return _type.byte_buffer ? &ffi_type_pointer : abi_type(_scalar);
+			return _type.byte_buffer || _type.callback ? &ffi_type_pointer : abi_type(_scalar);
 		}
 
 		abi_slot argument(const foreign_value &value) const
@@ -245,35 +251,80 @@ namespace
 			{
 				const auto &layout = _fields[i];
 				const auto source = bytes.subspan(_offsets[i]);
-				if (layout._type.struct_index)
-				{
-					result.fields.push_back(layout.decode_struct(source));
-					continue;
-				}
-				auto slot = abi_argument(layout._type.scalar, {});
-				result.fields.push_back(std::visit([&](auto &field) -> foreign_value {
-					using field_type = std::decay_t<decltype(field)>;
-					if constexpr (std::is_same_v<field_type, void *>)
-					{
-						std::memcpy(&field, source.data(), sizeof(field));
-						return {.pointer = field};
-					}
-					else if constexpr (std::is_arithmetic_v<field_type>)
-					{
-						std::memcpy(&field, source.data(), sizeof(field));
-						if constexpr (std::is_floating_point_v<field_type>)
-							return {.number = static_cast<double>(field)};
-						else
-							return {.integer = static_cast<std::uint64_t>(field)};
-					}
-					else
-						throw std::logic_error("invalid native struct field");
-				}, slot));
+				result.fields.push_back(layout.decode_argument(source.data()));
 			}
 			return result;
 		}
 
+		foreign_value decode_argument(const void *source) const
+		{
+			if (_type.struct_index)
+				return decode_struct({static_cast<const std::byte *>(source), _structure.size});
+			auto slot = abi_argument(_scalar, {});
+			return std::visit([&](auto &field) -> foreign_value {
+				using field_type = std::decay_t<decltype(field)>;
+				if constexpr (std::is_same_v<field_type, void *>)
+				{
+					std::memcpy(&field, source, sizeof(field));
+					return {.pointer = field};
+				}
+				else if constexpr (std::is_same_v<field_type, const char *>)
+				{
+					std::memcpy(&field, source, sizeof(field));
+					return {.text = copy_c_string(field)};
+				}
+				else if constexpr (std::is_arithmetic_v<field_type>)
+				{
+					std::memcpy(&field, source, sizeof(field));
+					if constexpr (std::is_floating_point_v<field_type>)
+						return {.number = static_cast<double>(field)};
+					else
+						return {.integer = static_cast<std::uint64_t>(field)};
+				}
+				else
+					throw std::logic_error("invalid native argument");
+			}, slot);
+		}
+
+		std::size_t callback_return_size()
+		{
+			if (_scalar == basetype_t::void_ && !_type.struct_index)
+				return 0;
+			if (narrow_return())
+				return sizeof(ffi_arg);
+			return type()->size;
+		}
+
+		void encode_callback_return(void *target, const foreign_value &value) const
+		{
+			if (_type.struct_index)
+			{
+				std::memset(target, 0, _structure.size);
+				encode_struct({static_cast<std::byte *>(target), _structure.size}, value);
+			}
+			else if (narrow_return())
+			{
+				const auto widened = static_cast<ffi_arg>(value.integer);
+				std::memcpy(target, &widened, sizeof(widened));
+			}
+			else if (_scalar != basetype_t::void_)
+			{
+				const auto slot = abi_argument(_scalar, value);
+				std::visit([&](const auto &field) {
+					if constexpr (std::is_arithmetic_v<std::decay_t<decltype(field)>> ||
+						std::is_same_v<std::decay_t<decltype(field)>, void *>)
+						std::memcpy(target, &field, sizeof(field));
+				}, slot);
+			}
+		}
+
 	private:
+		bool narrow_return() const
+		{
+			const auto *integer = integer_format_of(_scalar);
+			return _scalar == basetype_t::bool_ || (integer && integer->bits < sizeof(ffi_arg) * 8);
+		}
+
 		const foreign_type &_type;
 		basetype_t _scalar;
 		ffi_type _structure{};
@@ -281,6 +332,82 @@ namespace
 		std::vector<ffi_type *> _elements;
 		std::vector<std::size_t> _offsets;
 	};
+
+#if FFI_CLOSURES
+	struct callback_call
+	{
+		const std::thread::id caller = std::this_thread::get_id();
+		std::mutex mutex;
+		std::exception_ptr failure;
+
+		std::exception_ptr error()
+		{
+			const std::lock_guard guard(mutex);
+			return failure;
+		}
+
+		void remember_failure()
+		{
+			const std::lock_guard guard(mutex);
+			if (!failure)
+				failure = std::current_exception();
+		}
+	};
+
+	class callback_trampoline
+	{
+	public:
+		callback_trampoline(const foreign_callback_type &signature, const foreign_value &target, callback_call &call)
+			: _function(target.callback), _call(call), _result(signature.result)
+		{
+			_layouts.reserve(signature.parameters.size());
+			for (const auto &parameter : signature.parameters)
+				_types.push_back(_layouts.emplace_back(parameter).type());
+			if (ffi_prep_cif(&_cif, FFI_DEFAULT_ABI, static_cast<unsigned>(_types.size()), _result.type(), _types.data()) != FFI_OK)
+				throw std::runtime_error("could not prepare C callback signature");
+			_closure.reset(ffi_closure_alloc(sizeof(ffi_closure), &_code));
+			if (!_closure || ffi_prep_closure_loc(static_cast<ffi_closure *>(_closure.get()), &_cif, dispatch, this, _code) != FFI_OK)
+				throw std::runtime_error("could not prepare C callback trampoline");
+		}
+
+		void *code() const { return _code; }
+
+	private:
+		static void dispatch(ffi_cif *, void *result, void **arguments, void *context) noexcept
+		{
+			auto &callback = *static_cast<callback_trampoline *>(context);
+			try
+			{
+				if (callback._call.caller != std::this_thread::get_id())
+					throw std::runtime_error("C callbacks must run on the calling thread");
+				if (!callback._call.error())
+				{
+					std::vector<foreign_value> converted;
+					converted.reserve(callback._layouts.size());
+					for (std::size_t i = 0; i < callback._layouts.size(); ++i)
+						converted.push_back(callback._layouts[i].decode_argument(arguments[i]));
+					callback._result.encode_callback_return(result, callback._function(converted));
+					return;
+				}
+			}
+			catch (...)
+			{
+				callback._call.remember_failure();
+			}
+			if (const auto size = callback._result.callback_return_size())
+				std::memset(result, 0, size);
+		}
+
+		const std::function<foreign_value(std::span<const foreign_value>)> &_function;
+		callback_call &_call;
+		abi_layout _result;
+		std::vector<abi_layout> _layouts;
+		std::vector<ffi_type *> _types;
+		ffi_cif _cif{};
+		void *_code = nullptr;
+		std::unique_ptr<void, decltype(&ffi_closure_free)> _closure{nullptr, ffi_closure_free};
+	};
+#endif
 }
 
 struct x::foreign_runtime::state
@@ -315,13 +442,29 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 
 	std::vector<ffi_type *> types;
 	std::vector<abi_slot> slots;
+#if FFI_CLOSURES
+	callback_call callbacks;
+	std::vector<std::unique_ptr<callback_trampoline>> trampolines;
+#endif
 	std::vector<abi_layout> layouts;
 	layouts.reserve(arguments.size());
 	for (std::size_t i = 0; i < arguments.size(); ++i)
 	{
 		auto &layout = layouts.emplace_back(signature.parameters[i], signature.fixed_arguments && i >= signature.fixed_arguments);
 		types.push_back(layout.type());
-		slots.push_back(layout.argument(arguments[i]));
+		const auto &parameter = signature.parameters[i];
+		if (parameter.callback)
+		{
+#if FFI_CLOSURES
+			auto target = std::make_unique<callback_trampoline>(*parameter.callback, arguments[i], callbacks);
+			slots.push_back(target->code());
+			trampolines.push_back(std::move(target));
+#else
+			throw std::runtime_error("libffi callbacks are unavailable on this platform");
+#endif
+		}
+		else
+			slots.push_back(layout.argument(arguments[i]));
 	}
 	std::vector<void *> locations;
 	for (auto &slot : slots)
@@ -340,14 +483,22 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 		: ffi_prep_cif(&cif, FFI_DEFAULT_ABI, count, result_type, types.data());
 	if (status != FFI_OK)
 		throw std::runtime_error("could not prepare native call");
+	const auto invoke = [&](void *result) {
+		ffi_call(&cif, function, result, locations.data());
+#if FFI_CLOSURES
+		if (!trampolines.empty())
+			if (const auto error = callbacks.error())
+				std::rethrow_exception(error);
+#endif
+	};
 	if (signature.result.struct_index)
 	{
 		std::vector<std::byte> bytes(std::max(result_type->size, sizeof(ffi_arg)));
-		ffi_call(&cif, function, bytes.data(), locations.data());
+		invoke(bytes.data());
 		return result_layout.decode_struct(bytes);
 	}
 	abi_result result;
-	ffi_call(&cif, function, result.address(signature.result.scalar, result_type->size), locations.data());
+	invoke(result.address(signature.result.scalar, result_type->size));
 	return result.value(signature.result.scalar, result_type->size);
 }
 

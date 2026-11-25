@@ -128,3 +128,23 @@ EXPORT double sum_variadic(int32_t count, ...)
 	va_end(arguments);
 	return total;
 }
+
+EXPORT int8_t invoke_small(int8_t (*callback)(int16_t, void *, const char *))
+{
+	int32_t stored = 23;
+	return callback(-9, &stored, "native");
+}
+
+EXPORT struct nested_measurement invoke_nested(struct nested_measurement input,
+	struct nested_measurement (*callback)(struct nested_measurement))
+{
+	return callback(input);
+}
+
+EXPORT int32_t invoke_then_write(int32_t (*callback)(int32_t), uint8_t *data)
+{
+	int32_t first = callback(17);
+	int32_t second = callback(1);
+	data[0] = (first == 0 && second == 0) ? 42 : 99;
+	return first + second;
+}

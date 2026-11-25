@@ -29,6 +29,14 @@ struct PointerBox { value: cptr; tag: uint8; }
 [extern = "ffi.sum_variadic"] [variadic = 1] func sumVariadic(count: int32, first: int8) -> float64;
 [extern = "ffi.sum_variadic"] [variadic = 1]
 func sumVariadic(count: int32, first: int8, second: float32, third: uint32, fourth: cptr, fifth: bool) -> float64;
+[extern = "ffi.invoke_small"]
+func invokeSmall(action: func(int16, cptr, string) -> int8) -> int8;
+[extern = "ffi.invoke_nested"]
+func invokeNested(input: NestedMeasurement, action: func(NestedMeasurement) -> NestedMeasurement) -> NestedMeasurement;
+[extern = "ffi.invoke_then_write"]
+func invokeThenWrite(action: func(int32) -> int32, data: byte[]) -> int32;
+
+func failCallback(value: int32) -> int32 { throw value; }
 
 func main() -> int32 {
 	var callback = read;
@@ -60,6 +68,18 @@ func main() -> int32 {
 	if (cast<cptr>(boxed) != handle || len(new cptr[](2)) != 2) { return 8; }
 	if (sumVariadic(0) != 0.0 || sumVariadic(1, -7) != -7.0 ||
 		sumVariadic(5, -7, 2.5, 42, handle, true) != 80.5) { return 9; }
+	var delta = 21;
+	var small = invokeSmall(func([delta], start: int16, address: cptr, name: string) -> int8 {
+		if (address == null || name != "native") { return -1; }
+		var answer = cast<int32>(start) + readOpaque(address) - delta;
+		return cast<int8>(answer);
+	});
+	if (small != -7) { return 10; }
+	var changed = invokeNested(nested, updateNested);
+	if (changed.tag != 99 || changed.sample.number != 10.5 || changed.second.left != -7) { return 11; }
+	var callbackBytes: byte[] = [0];
+	try { invokeThenWrite(failCallback, callbackBytes); return 12; }
+	catch (error: int32) { if (error != 17 || callbackBytes[0] != 42) { return 13; } }
 	io.println(echo("x" + "lang"));
 	return callback() + 1;
 }

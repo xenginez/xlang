@@ -35,6 +35,9 @@ extern "C" void free_opaque(void *);
 struct pointer_box { void *value; std::uint8_t tag; };
 extern "C" pointer_box echo_pointer_box(pointer_box);
 extern "C" double sum_variadic(std::int32_t, ...);
+extern "C" std::int8_t invoke_small(std::int8_t (*)(std::int16_t, void *, const char *));
+extern "C" nested_measurement invoke_nested(nested_measurement, nested_measurement (*)(nested_measurement));
+extern "C" std::int32_t invoke_then_write(std::int32_t (*)(std::int32_t), std::uint8_t *);
 
 std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 {
@@ -52,6 +55,9 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 		{"math", "free_opaque", reinterpret_cast<native_function>(free_opaque)},
 		{"math", "echo_pointer_box", reinterpret_cast<native_function>(echo_pointer_box)},
 		{"math", "sum_variadic", reinterpret_cast<native_function>(sum_variadic)},
+		{"math", "invoke_small", reinterpret_cast<native_function>(invoke_small)},
+		{"math", "invoke_nested", reinterpret_cast<native_function>(invoke_nested)},
+		{"math", "invoke_then_write", reinterpret_cast<native_function>(invoke_then_write)},
 	};
 	return symbols;
 }
