@@ -39,7 +39,7 @@ std::uint64_t x::parallel_workers::submit(job run)
 	{
 		reap_nested_threads();
 		// A suspended parent occupies a pool thread while its child runs.
-		if (!_budget->nested_slots.try_acquire())
+		if (!_budget->try_acquire())
 			throw std::runtime_error("parallel nested worker limit exceeded");
 		try
 		{
@@ -51,7 +51,7 @@ std::uint64_t x::parallel_workers::submit(job run)
 		catch (...)
 		{
 			_running.erase(id);
-			_budget->nested_slots.release();
+			_budget->release();
 			throw;
 		}
 		return id;
@@ -138,7 +138,7 @@ void x::parallel_workers::run_request(request item, std::stop_token token)
 		std::lock_guard lock(_mutex);
 		_running.erase(item.id);
 		if (_nested)
-			_budget->nested_slots.release();
+			_budget->release();
 		if (!token.stop_requested())
 			_completed.push_back({item.id, std::move(result)});
 	}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -9,7 +10,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <semaphore>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -72,9 +72,22 @@ namespace x
 		std::string output;
 	};
 
-	struct parallel_worker_budget
+	class parallel_worker_budget
 	{
-		std::counting_semaphore<32> nested_slots{32};
+	public:
+		bool try_acquire() noexcept
+		{
+			auto active = _active.load(std::memory_order_relaxed);
+			while (active < 32)
+				if (_active.compare_exchange_weak(active, active + 1, std::memory_order_relaxed))
+					return true;
+			return false;
+		}
+
+		void release() noexcept { _active.fetch_sub(1, std::memory_order_relaxed); }
+
+	private:
+		std::atomic<std::size_t> _active{0};
 	};
 
 	class parallel_workers
