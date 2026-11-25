@@ -307,6 +307,70 @@ foreach(image IN ITEMS old new)
 endforeach()
 expect_command(42 "^$" "^$" "${X}" run watched-old.xmod)
 
+set(layout_fixture [=[
+import "std.runtime" as runtime;
+import "std.threading" as threading;
+import "std.async" as tasks;
+
+var baseline = 1;
+class Place {
+	@FIELDS@
+	public var link: Place;
+	construct(left: int32, right: int32) {
+		this.left = left;
+		this.right = right;
+		this.link = null;
+		@INITIALIZE@
+	}
+}
+func read(place: Place) -> int32 { return @READ@; }
+func async paused(place: Place) -> int32 {
+	await tasks.sleep(10);
+	return place.left * 10 + place.right;
+}
+func async main() -> int32 {
+	var place = Place(11, 7);
+	var other = Place(3, 4);
+	place.link = other;
+	other.link = place;
+	var alias: object = place;
+	var channel = threading.openChannel(1);
+	defer { threading.close(channel); }
+	await threading.send(channel, place);
+	var oldFrame = paused(place);
+	yield;
+	if (read(place) != 18) { return 1; }
+	if (!runtime.reload("layout-new.xmod") || runtime.reload("layout-new.xmod")) { return 2; }
+	if (cast<Place>(alias) != place || place.link != other || other.link != place || read(place) != 117) { return 3; }
+	if (cast<int32>(alias.bonus) != 0) { return 4; }
+	alias.bonus = 3;
+	if (read(place) != 120 || read(Place(3, 4)) != 43) { return 5; }
+	var oldGraph = cast<Place>(await threading.receive(channel));
+	if (oldGraph == place || oldGraph.link.link != oldGraph || read(oldGraph) != 117) { return 6; }
+	if (await oldFrame != 117 || baseline != 1) { return 7; }
+	try { runtime.reload("layout-old.xmod"); return 8; }
+	catch (error: string) { if (error != "replacement class removes existing fields" || read(place) != 120) { return 9; } }
+	return 42;
+}
+]=])
+set(FIELDS "public var left: int32; public var right: int32;")
+set(INITIALIZE "")
+set(READ "place.left + place.right")
+string(CONFIGURE "${layout_fixture}" layout_old @ONLY)
+file(WRITE "${work}/layout-old.x" "${layout_old}")
+set(FIELDS "public var right: int32; public var bonus: int32; public var left: int32;")
+set(INITIALIZE "this.bonus = 9;")
+set(READ "place.left * 10 + place.right + place.bonus")
+string(CONFIGURE "${layout_fixture}" layout_new @ONLY)
+file(WRITE "${work}/layout-new.x" "${layout_new}")
+foreach(image IN ITEMS old new)
+	expect_command(0 "^$" "^$" "${XC}" "layout-${image}.x")
+endforeach()
+expect_command(42 "^$" "^$" "${X}" run layout-old.xmod)
+if(JIT)
+	expect_command(42 "^$" "^$" "${X}" run --jit layout-old.xmod)
+endif()
+
 file(WRITE "${work}/read_line.x" [=[
 import "std.io" as io;
 func main() -> int32 {

@@ -105,9 +105,10 @@ namespace
 		{
 			std::uninitialized_fill_n(_values.data(), _values.size(), initial);
 		}
-		managed_slots(std::span<std::byte> bytes, std::span<const value> values)
+		managed_slots(std::span<std::byte> bytes, std::span<const value> values) noexcept
 			: _values(reinterpret_cast<value *>(bytes.data()), values.size())
 		{
+			static_assert(std::is_nothrow_copy_constructible_v<value>);
 			std::uninitialized_copy_n(values.data(), values.size(), _values.data());
 		}
 		managed_slots(std::span<std::byte> bytes, managed_slots &&old) noexcept
@@ -129,11 +130,19 @@ namespace
 		std::span<value> _values;
 	};
 
+	struct object_field_values
+	{
+		std::uint32_t type;
+		std::span<const value> fields;
+	};
+
 	struct alignas(value) object_storage
 	{
 		std::uint32_t type_index;
 		managed_slots fields;
 		object_storage(std::span<std::byte> bytes, std::uint32_t type) : type_index(type), fields(bytes, value{}) {}
+		object_storage(std::span<std::byte> bytes, const object_field_values &updated) noexcept
+			: type_index(updated.type), fields(bytes, updated.fields) {}
 		object_storage(std::span<std::byte> bytes, object_storage &&old) noexcept
 			: type_index(old.type_index), fields(bytes, std::move(old.fields)) {}
 		void trace(const gc_visitor &visit) const { trace_values(fields.view(), visit); }
@@ -1000,13 +1009,11 @@ namespace
 			if (path.empty() || path.find('\0') != std::string::npos)
 				invalid("invalid replacement module path");
 			const auto replacement = load_module(_module_directory / utf8_path(path));
-			if (!_reload_signature)
-				_reload_signature = reload_module_signature(_module);
-			if (reload_module_signature(*replacement) != *_reload_signature)
-				invalid("replacement module has an incompatible layout");
-
 			const auto &current = current_module();
-			if (replacement->_string.strings == current._string.strings &&
+			const bool structural_change = reload_module_signature(*replacement) != reload_module_signature(current);
+			if (structural_change && reload_module_signature(*replacement, true) != reload_module_signature(current, true))
+				invalid("replacement module has an incompatible layout");
+			if (!structural_change && replacement->_string.strings == current._string.strings &&
 				std::ranges::equal(replacement->_code.entries, current._code.entries, {},
 					&module::code_section::entry::code, &module::code_section::entry::code))
 				return false;
@@ -1014,11 +1021,14 @@ namespace
 			// Validate the complete candidate before any live call target or JIT entry changes.
 			interpreter validated(*replacement, _output, _module_directory);
 			auto jit = _jit ? std::make_unique<jit_compiler>() : nullptr;
+			if (structural_change)
+				migrate_object_layouts(current, validated);
 			for (std::size_t i = 0; i < _functions.size(); ++i)
 			{
 				_functions[i].code = validated._functions[i].code;
 				_functions[i].local_count = validated._functions[i].local_count;
 			}
+			_public_fields = std::move(validated._public_fields);
 			_replacement = replacement;
 			if (_jit)
 			{
@@ -1026,6 +1036,86 @@ namespace
 				_jit = std::move(jit);
 			}
 			return true;
+		}
+
+		void migrate_object_layouts(const module &current, const interpreter &replacement)
+		{
+			const auto &updated = replacement._module;
+			struct field_move
+			{
+				std::optional<std::size_t> old_offset;
+				value initial;
+			};
+			std::vector<std::vector<field_move>> moves(current._type.entries.size());
+			for (std::uint32_t type = 0; type < current._type.entries.size(); ++type)
+			{
+				const auto *old = std::get_if<module::type_section::class_type>(&current._type.entries[type].info);
+				if (!old)
+					continue;
+				const auto &layout = class_type(updated, type).member_indices;
+				std::map<std::string_view, std::uint32_t> original;
+				for (auto member : old->member_indices)
+					if (!original.emplace(current._string.strings[current._member.entries[member].name], member).second)
+						invalid("class layout contains duplicate field names");
+				bool moved = false;
+				auto &fields = moves[type];
+				fields.reserve(layout.size());
+				std::set<std::string_view> names;
+				for (const auto member : layout)
+				{
+					const auto &field = updated._member.entries[member];
+					const auto &name = updated._string.strings[field.name];
+					if (!names.insert(name).second)
+						invalid("replacement class layout contains duplicate field names");
+					const auto found = original.find(name);
+					if (found == original.end())
+					{
+						value initial = default_value(read_type(updated, field.type_index));
+						if (!field.is_mutable || std::holds_alternative<std::monostate>(initial))
+							invalid("new class fields require a mutable field with a default value for migration");
+						fields.push_back({{}, std::move(initial)});
+						moved = true;
+					}
+					else
+					{
+						const auto &previous = current._member.entries[found->second];
+						if (previous.type_index != field.type_index || previous.is_mutable != field.is_mutable ||
+							_public_fields[found->second] != replacement._public_fields[member])
+							invalid("replacement class changes an existing field type or access");
+						fields.push_back({previous.offset, {}});
+						moved |= previous.offset != field.offset;
+						original.erase(found);
+					}
+				}
+				if (!original.empty())
+					invalid("replacement class removes existing fields");
+				if (!moved)
+					fields.clear();
+			}
+
+			if (std::ranges::all_of(moves, [](const auto &fields) { return fields.empty(); }))
+				return;
+			collect_heap(true);
+			using object_update = gc_movable_update<object_storage, object_field_values>;
+			std::vector<object_update> updates;
+			std::vector<std::vector<value>> contents;
+			auto slots = _object_slots;
+			_heap.visit_movable<object_storage>([&](object_ref object) {
+				const auto &fields = moves[object->type_index];
+				if (fields.empty())
+					return;
+				const auto extra = fields.size() - object->fields.size();
+				if (extra > max_values - slots)
+					invalid("class layout migration exceeds the live object slot limit");
+				slots += extra;
+				auto &payload = contents.emplace_back();
+				payload.reserve(fields.size());
+				for (const auto &field : fields)
+					payload.push_back(field.old_offset ? object->fields[*field.old_offset] : field.initial);
+				updates.push_back({object, payload.size() + 1, managed_slots::bytes_for(payload.size()),
+					{object->type_index, payload}});
+			});
+			_heap.update_movable<object_storage, object_field_values>(updates);
 		}
 
 		const std::string &instruction_string(const frame &frame, std::uint32_t index) const
@@ -1176,7 +1266,8 @@ namespace
 					break;
 				case opcode::ldfield_:
 				{
-					auto &field = field_at(pop_as<object_ref>(), arg);
+					const auto &image = frame.image ? *frame.image : _module;
+					auto &field = field_at(pop_as<object_ref>(), arg, image);
 					if (std::holds_alternative<std::monostate>(field))
 						invalid("read of uninitialized field");
 					push(field);
@@ -1186,8 +1277,9 @@ namespace
 				{
 					const auto input = pop();
 					const auto object = pop_as<object_ref>();
-					auto &field = field_at(object, arg);
-					const auto &declaration = _module._member.entries[arg];
+					const auto &image = frame.image ? *frame.image : _module;
+					auto &field = field_at(object, arg, image);
+					const auto &declaration = image._member.entries[arg];
 					expect_type(_module, input, read_type(_module, declaration.type_index));
 					if (!declaration.is_mutable && !std::holds_alternative<std::monostate>(field))
 						invalid("cannot overwrite a const field");
@@ -1198,7 +1290,7 @@ namespace
 				{
 					const auto object = pop_dynamic_object();
 					const auto index = dynamic_field(*object, instruction_string(frame, arg));
-					const auto &field = field_at(object, index);
+					const auto &field = field_at(object, index, current_module());
 					if (std::holds_alternative<std::monostate>(field))
 						invalid("read of uninitialized field");
 					push(field);
@@ -1209,7 +1301,8 @@ namespace
 					auto input = pop();
 					const auto object = pop_dynamic_object();
 					const auto index = dynamic_field(*object, instruction_string(frame, arg));
-					const auto &declaration = _module._member.entries[index];
+					const auto &image = current_module();
+					const auto &declaration = image._member.entries[index];
 					if (!declaration.is_mutable)
 						invalid("cannot overwrite a const field");
 					const auto type = read_type(_module, declaration.type_index);
@@ -1218,7 +1311,7 @@ namespace
 						reference && !*reference;
 					if (!accepts_null && !matches_type(input, type))
 						invalid("value does not match the dynamic field type");
-					write_managed(*object.node(), field_at(object, index), std::move(input));
+					write_managed(*object.node(), field_at(object, index, image), std::move(input));
 					break;
 				}
 				case opcode::cast_:
@@ -1547,6 +1640,50 @@ namespace
 			}
 		}
 
+		void trace_heap_roots(const gc_visitor &visit, std::span<const value> extra_roots) const
+		{
+			trace_values(_globals, visit);
+			trace_values(extra_roots, visit);
+			visit(_root);
+			const auto trace_generators = [&](task_ref context) {
+				for (auto *producer = context; producer && producer->generator; producer = producer->generator->caller)
+				{
+					visit(producer);
+					producer->trace(visit);
+				}
+			};
+			trace_generators(_active);
+			for (auto *caller : _foreign_callback_callers)
+			{
+				visit(caller);
+				caller->trace(visit);
+				trace_generators(caller);
+			}
+			for (auto *ready : _ready_tasks)
+				trace_generators(ready);
+			for (auto *task : _pending_tasks)
+			{
+				visit(task);
+				// Contexts are mutable on every instruction, so scan them even after promotion.
+				task->trace(visit);
+				for (auto *producer = task->producing; producer; producer = producer->producing)
+				{
+					visit(producer);
+					producer->trace(visit);
+				}
+			}
+			for (auto *task : _failed_tasks)
+				visit(task);
+		}
+
+		void collect_heap(bool full, std::span<const value> extra_roots = {})
+		{
+			_heap.collect([&](const gc_visitor &visit) { trace_heap_roots(visit, extra_roots); }, full);
+			const auto live = _object_slots + _array_slots + _tuple_slots + _closure_slots + _string_bytes + _task_slots;
+			_collection_threshold = std::max(std::size_t{1024}, live / 2);
+			_allocation_debt = 0;
+		}
+
 		void prepare_allocation(std::size_t cost, const std::size_t &used, std::size_t limit,
 			const char *failure, std::span<const value> extra_roots = {})
 		{
@@ -1554,46 +1691,7 @@ namespace
 				throw allocation_limit_error(failure);
 			const bool near_limit = cost > limit - used;
 			if (near_limit || _allocation_debt >= _collection_threshold)
-			{
-				// Running and suspended task contexts own their slots and pending exceptions.
-				_heap.collect([&](const gc_visitor &visit) {
-					trace_values(_globals, visit);
-					trace_values(extra_roots, visit);
-					visit(_root);
-					const auto trace_generators = [&](task_ref context) {
-						for (auto *producer = context; producer && producer->generator; producer = producer->generator->caller)
-						{
-							visit(producer);
-							producer->trace(visit);
-						}
-					};
-					trace_generators(_active);
-					for (auto *caller : _foreign_callback_callers)
-					{
-						visit(caller);
-						caller->trace(visit);
-						trace_generators(caller);
-					}
-					for (auto *ready : _ready_tasks)
-						trace_generators(ready);
-					for (auto *task : _pending_tasks)
-					{
-						visit(task);
-						// Contexts are mutable on every instruction, so scan them even after promotion.
-						task->trace(visit);
-						for (auto *producer = task->producing; producer; producer = producer->producing)
-						{
-							visit(producer);
-							producer->trace(visit);
-						}
-					}
-					for (auto *task : _failed_tasks)
-						visit(task);
-				}, near_limit);
-				const auto live = _object_slots + _array_slots + _tuple_slots + _closure_slots + _string_bytes + _task_slots;
-				_collection_threshold = std::max(std::size_t{1024}, live / 2);
-				_allocation_debt = 0;
-			}
+				collect_heap(near_limit, extra_roots);
 			if (cost > limit - used)
 				throw allocation_limit_error(failure);
 			_allocation_debt += cost;
@@ -1631,8 +1729,9 @@ namespace
 
 		std::uint32_t dynamic_field(const object_storage &object, const std::string &name) const
 		{
-			for (auto index : class_type(_module, object.type_index).member_indices)
-				if (_public_fields[index] && _module._string.strings[_module._member.entries[index].name] == name)
+			const auto &image = current_module();
+			for (auto index : class_type(image, object.type_index).member_indices)
+				if (_public_fields[index] && image._string.strings[image._member.entries[index].name] == name)
 					return index;
 			throw std::runtime_error("no public instance field named '" + name + "'");
 		}
@@ -1962,28 +2061,40 @@ namespace
 		{
 			if (_abstract_classes[index])
 				invalid("cannot instantiate abstract class");
-			const auto &layout = class_type(_module, index).member_indices;
+			const auto &image = current_module();
+			const auto &layout = class_type(image, index).member_indices;
 			const auto slots = layout.size() + 1;
 			prepare_allocation(slots, _object_slots, max_values, "object allocation limit exceeded", extra_roots);
 			const auto object = _heap.make_movable_with_tail<object_storage>(_object_slots, slots, managed_slots::bytes_for(layout.size()), index);
 			for (std::size_t i = 0; i < layout.size(); ++i)
 			{
-				const auto &field = _module._member.entries[layout[i]];
+				const auto &field = image._member.entries[layout[i]];
 				if (field.is_mutable)
-					object->fields[i] = default_value(read_type(_module, field.type_index));
+					object->fields[i] = default_value(read_type(image, field.type_index));
 			}
 			return object;
 		}
 
-		value &field_at(object_ref object, std::uint32_t index)
+		value &field_at(object_ref object, std::uint32_t index, const module &code_image)
 		{
 			if (!object)
 				invalid("field access requires a non-null object");
-			const auto &layout = class_type(_module, object->type_index).member_indices;
-			const auto offset = _module._member.entries[index].offset;
+			const auto &layout = class_type(code_image, object->type_index).member_indices;
+			const auto &declaration = code_image._member.entries[index];
+			const auto offset = declaration.offset;
 			if (offset >= layout.size() || layout[offset] != index)
 				invalid("field does not belong to the object's class");
-			return object->fields[offset];
+			const auto &image = current_module();
+			if (&code_image == &image)
+				return object->fields[offset];
+			const auto &name = code_image._string.strings[declaration.name];
+			for (const auto member : class_type(image, object->type_index).member_indices)
+			{
+				const auto &field = image._member.entries[member];
+				if (image._string.strings[field.name] == name)
+					return object->fields[field.offset];
+			}
+			invalid("field no longer exists in the object's layout");
 		}
 
 		void enter_cleanup(frame &target, int address, std::optional<value> exception)
@@ -2366,7 +2477,9 @@ namespace
 
 		struct worker_snapshot
 		{
+			const module &image;
 			std::map<const gc_node *, worker_aggregate_ref> copies;
+			std::map<std::uint32_t, std::shared_ptr<const std::vector<std::string>>> field_names;
 			std::vector<worker_aggregate> aggregates;
 			std::vector<std::span<const value>> pending;
 			std::size_t values = 0;
@@ -2395,7 +2508,17 @@ namespace
 					}
 					else if constexpr (std::is_same_v<T, object_ref>)
 					{
-						state.aggregates.push_back({worker_aggregate::kind::object, item->type_index, 0, {}});
+						auto &names = state.field_names[item->type_index];
+						if (!names)
+						{
+							auto fields = std::make_shared<std::vector<std::string>>();
+							const auto &layout = class_type(state.image, item->type_index).member_indices;
+							fields->reserve(layout.size());
+							for (const auto member : layout)
+								fields->push_back(state.image._string.strings[state.image._member.entries[member].name]);
+							names = std::move(fields);
+						}
+						state.aggregates.push_back({worker_aggregate::kind::object, item->type_index, 0, {}, names});
 						state.pending.push_back(item->fields.view());
 					}
 					else
@@ -2494,6 +2617,9 @@ namespace
 					break;
 				}
 			}
+			const auto &image = current_module();
+			std::map<std::pair<std::uint32_t, const std::vector<std::string> *>,
+				std::vector<std::optional<std::size_t>>> field_offsets;
 			for (std::size_t index = 0; index < aggregates.size(); ++index)
 			{
 				const auto &entry = aggregates[index];
@@ -2509,7 +2635,36 @@ namespace
 				case worker_aggregate::kind::array: fill(std::get<array_ref>(roots[index]), &array_storage::elements); break;
 				case worker_aggregate::kind::tuple: fill(std::get<tuple_ref>(roots[index]), &tuple_storage::elements); break;
 				case worker_aggregate::kind::closure: fill(std::get<closure_ref>(roots[index]), &closure_storage::captures); break;
-				case worker_aggregate::kind::object: fill(std::get<object_ref>(roots[index]), &object_storage::fields); break;
+				case worker_aggregate::kind::object:
+				{
+					if (!entry.object_fields || entry.object_fields->size() != entry.elements.size())
+						invalid("parallel object field layout is invalid");
+					auto [positions, added] = field_offsets.try_emplace({entry.type_index, entry.object_fields.get()});
+					auto &offsets = positions->second;
+					if (added)
+					{
+						std::map<std::string_view, std::size_t> destination;
+						for (const auto member : class_type(image, entry.type_index).member_indices)
+						{
+							const auto &field = image._member.entries[member];
+							destination.emplace(image._string.strings[field.name], field.offset);
+						}
+						offsets.reserve(entry.elements.size());
+						for (const auto &name : *entry.object_fields)
+						{
+							const auto found = destination.find(name);
+							offsets.push_back(found == destination.end() ? std::optional<std::size_t>{} : found->second);
+						}
+					}
+					const auto object = std::get<object_ref>(roots[index]);
+					for (std::size_t i = 0; i < entry.elements.size(); ++i)
+						if (offsets[i])
+						{
+							auto field = restore(entry.elements[i], roots);
+							write_managed(*object.node(), object->fields[*offsets[i]], std::move(field));
+						}
+					break;
+				}
 				}
 			}
 			return roots;
@@ -2525,7 +2680,7 @@ namespace
 
 		worker_result worker_outcome()
 		{
-			worker_snapshot state;
+			worker_snapshot state{current_module()};
 			const bool failed = _root->status != task_status::finished;
 			try
 			{
@@ -2572,7 +2727,7 @@ namespace
 			if (target.foreign || function_signature(_module, operation->type_index).params.size() != 0 ||
 				target.result != task_result(_module, type_index))
 				invalid("parallel operation must be a matching xlang function with no arguments");
-			worker_snapshot state;
+			worker_snapshot state{current_module()};
 			std::vector<worker_value> captures;
 			captures.reserve(operation->captures.size());
 			for (const auto &value : operation->captures)
@@ -2689,7 +2844,7 @@ namespace
 			{
 				const auto message = pop();
 				const auto channel = pop_as<parallel_channel_ref>();
-				worker_snapshot state;
+				worker_snapshot state{current_module()};
 				state.channel_message = true;
 				auto root = snapshot(message, state);
 				submit_channel_task(type_index, channel, worker_payload{std::move(root), finish_snapshot(state)});
@@ -4009,7 +4164,6 @@ namespace
 
 		const module &_module;
 		std::shared_ptr<const module> _replacement;
-		std::optional<std::vector<std::byte>> _reload_signature;
 		std::filesystem::path _module_directory;
 		std::ostream &_output;
 		std::ostream *_trace;

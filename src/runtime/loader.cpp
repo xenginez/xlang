@@ -589,7 +589,7 @@ std::shared_ptr<x::module> x::load_module(const std::vector<std::byte> &bytes,
 	return module_linker(root, decoded_size).link(*mod, root, dependencies);
 }
 
-std::vector<std::byte> x::reload_module_signature(const module &image)
+std::vector<std::byte> x::reload_module_signature(const module &image, bool ignore_class_layout)
 {
 	x::module shape;
 	shape._version = image._version;
@@ -601,74 +601,118 @@ std::vector<std::byte> x::reload_module_signature(const module &image)
 	shape._member = image._member;
 	shape._export = image._export;
 	shape._data = image._data;
-	const auto include_string = [&](std::uint32_t index) {
+	std::map<std::string_view, std::uint32_t> strings;
+	const auto normalize_string = [&](std::uint32_t index) -> std::uint32_t {
 		if (index == no_module_index)
-			return;
+			return index;
 		if (index >= image._string.strings.size())
 			throw std::runtime_error("invalid string index in module layout");
-		if (shape._string.strings.size() <= index)
-			shape._string.strings.resize(static_cast<std::size_t>(index) + 1);
-		shape._string.strings[index] = image._string.strings[index];
+		const auto &name = image._string.strings[index];
+		const auto [mapped, added] = strings.try_emplace(name, static_cast<std::uint32_t>(shape._string.strings.size()));
+		if (added)
+			shape._string.strings.push_back(name);
+		return mapped->second;
 	};
-	for (const auto &type : image._type.entries)
-		std::visit([&](const auto &record) {
+	for (auto &type : shape._type.entries)
+		std::visit([&](auto &record) {
 			if constexpr (requires { record.name; })
-				include_string(record.name);
+				record.name = normalize_string(record.name);
+			if constexpr (std::is_same_v<std::remove_cvref_t<decltype(record)>, module::type_section::class_type>)
+			{
+				if (ignore_class_layout)
+					record.member_indices.clear();
+			}
 			if constexpr (std::is_same_v<std::remove_cvref_t<decltype(record)>, module::type_section::struct_type>)
 			{
-				include_string(record.owner);
-				include_string(record.symbol);
-				for (const auto &field : record.fields)
-					include_string(field.name);
+				record.owner = normalize_string(record.owner);
+				record.symbol = normalize_string(record.symbol);
+				for (auto &field : record.fields)
+					field.name = normalize_string(field.name);
 			}
 		}, type.info);
-	for (const auto &member : image._member.entries)
-		include_string(member.name);
+	if (ignore_class_layout)
+	{
+		shape._member.entries.clear();
+		std::erase_if(shape._export.entries, [](const auto &entry) {
+			return entry.type == module::export_section::export_t::member_;
+		});
+	}
+	for (auto &member : shape._member.entries)
+		member.name = normalize_string(member.name);
+	bool keep_raw_strings = !shape._import.modules.empty() || !shape._data.entries.empty();
 	for (const auto &section : image._custom.entries)
 	{
-		if (section.name == "build_fingerprint")
-			continue;
-		shape._custom.entries.push_back(section);
 		const auto &name = section.name;
+		if (name == "build_fingerprint" || (ignore_class_layout && name == public_fields_section_name))
+			continue;
 		const bool foreign = name == foreign_functions_section_name || name == static_foreign_functions_section_name;
-		if (foreign || name == function_names_section_name)
+		if (foreign || name == function_names_section_name || name == enum_contracts_section_name ||
+			name == object_contracts_section_name)
 		{
-			for (int offset = 0; offset < static_cast<int>(section.data.size());)
+			module::custom_section::entry normalized{name, {}};
+			int offset = 0;
+			const auto read = [&] {
+				std::uint32_t word;
+				offset += module::read_u32(section.data, offset, word);
+				return word;
+			};
+			const auto emit = [&](std::uint32_t word) { module::write_u32(normalized.data, word); };
+			while (static_cast<std::size_t>(offset) < section.data.size())
 			{
-				std::uint32_t index;
-				offset += module::read_u32(section.data, offset, index);
-				offset += module::read_u32(section.data, offset, index);
-				include_string(index);
-				if (foreign)
+				emit(read());
+				emit(normalize_string(read()));
+				if (name != function_names_section_name)
+					emit(normalize_string(read()));
+				if (name == enum_contracts_section_name)
 				{
-					offset += module::read_u32(section.data, offset, index);
-					include_string(index);
+					const auto count = read();
+					emit(count);
+					for (std::uint32_t i = 0; i < (count & ~hidden_enum_contract); ++i)
+					{
+						emit(normalize_string(read()));
+						emit(read());
+					}
+				}
+				else if (name == object_contracts_section_name)
+				{
+					emit(read()); // Class flags.
+					const auto bases = read();
+					emit(bases);
+					for (std::uint32_t i = 0; i < bases; ++i)
+						emit(read());
+					const auto methods = read();
+					emit(methods);
+					for (std::uint32_t i = 0; i < methods; ++i)
+					{
+						emit(normalize_string(read()));
+						emit(read());
+						emit(read());
+					}
+					const auto fields = read();
+					emit(ignore_class_layout ? 0 : fields);
+					for (std::uint32_t i = 0; i < fields; ++i)
+					{
+						const auto member = read();
+						const auto access = read();
+						if (!ignore_class_layout)
+						{
+							emit(member);
+							emit(access);
+						}
+					}
 				}
 			}
+			shape._custom.entries.push_back(std::move(normalized));
 		}
-		else if (name == enum_contracts_section_name)
+		else
 		{
-			for (int offset = 0; offset < static_cast<int>(section.data.size());)
-			{
-				std::uint32_t index, count;
-				offset += module::read_u32(section.data, offset, index);
-				offset += module::read_u32(section.data, offset, index);
-				include_string(index);
-				offset += module::read_u32(section.data, offset, index);
-				include_string(index);
-				offset += module::read_u32(section.data, offset, count);
-				count &= ~hidden_enum_contract;
-				while (count-- != 0)
-				{
-					offset += module::read_u32(section.data, offset, index);
-					include_string(index);
-					offset += module::read_u32(section.data, offset, index);
-				}
-			}
+			shape._custom.entries.push_back(section);
+			keep_raw_strings |= name != entry_section_name && name != module_initializer_section_name &&
+				name != worker_initializer_section_name && name != abstract_classes_section_name &&
+				name != public_fields_section_name && name != foreign_variadic_section_name;
 		}
-		else if (name != entry_section_name && name != module_initializer_section_name && name != worker_initializer_section_name &&
-			name != abstract_classes_section_name && name != public_fields_section_name && name != foreign_variadic_section_name)
-			shape._string = image._string;
 	}
+	if (keep_raw_strings)
+		shape._string.strings.insert(shape._string.strings.end(), image._string.strings.begin(), image._string.strings.end());
 	return module::save_to_memory(shape);
 }

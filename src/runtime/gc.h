@@ -78,6 +78,7 @@ namespace x
 		T *get() const { return _value; }
 
 	private:
+		friend class gc_heap;
 		static constexpr bool has_tail = std::is_nothrow_constructible_v<T, std::span<std::byte>, T &&>;
 		std::size_t relocation_size() const noexcept override { return gc_space::aligned_size(sizeof(T) + _tail_bytes); }
 		std::span<std::byte> tail(std::byte *memory) const noexcept { return {memory + sizeof(T), _tail_bytes}; }
@@ -118,6 +119,15 @@ namespace x
 		gc_movable_node<T> *_node = nullptr;
 	};
 
+	template<class T, class Data>
+	struct gc_movable_update
+	{
+		gc_ref<T> target;
+		std::size_t cost;
+		std::size_t tail_bytes;
+		Data data;
+	};
+
 	class gc_heap
 	{
 	public:
@@ -134,6 +144,43 @@ namespace x
 			const gc_ref<T> result(node.get());
 			add(std::move(node));
 			return result;
+		}
+		template<class T, class Visitor>
+		void visit_movable(Visitor visit)
+		{
+			for (const auto *generation : {&_young, &_old})
+				for (const auto &node : *generation)
+					if (auto *object = dynamic_cast<gc_movable_node<T> *>(node.get()))
+						visit(gc_ref<T>(object));
+		}
+
+		template<class T, class Data>
+		void update_movable(std::span<const gc_movable_update<T, Data>> updates)
+		{
+			static_assert(std::is_nothrow_constructible_v<T, std::span<std::byte>, const Data &>);
+			std::size_t young_bytes = 0, old_bytes = 0;
+			for (const auto &update : updates)
+			{
+				auto &bytes = update.target._node->_old ? old_bytes : young_bytes;
+				bytes += gc_space::aligned_size(sizeof(T) + update.tail_bytes);
+			}
+			_young_space.reserve(young_bytes);
+			_old_space.reserve(old_bytes);
+			_remembered.reserve(_remembered.size() + updates.size());
+			for (const auto &update : updates)
+			{
+				auto &node = *update.target._node;
+				auto &space = node._old ? _old_space : _young_space;
+				node._tail_bytes = update.tail_bytes;
+				auto *memory = static_cast<std::byte *>(space.take(node.relocation_size()));
+				auto *result = std::construct_at(reinterpret_cast<T *>(memory), node.tail(memory), update.data);
+				std::destroy_at(node._value);
+				node._value = result;
+				node._used = node._used - node._cost + update.cost;
+				node._cost = update.cost;
+				if (node._old)
+					remember_young_edges(node);
+			}
 		}
 		void write_barrier(gc_node &owner, gc_node *child);
 		void collect(const std::function<void(const gc_visitor &)> &roots, bool force_full);

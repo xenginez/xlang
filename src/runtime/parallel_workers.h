@@ -57,6 +57,7 @@ namespace x
 		std::uint32_t type_index;
 		std::uint32_t target_index = 0;
 		std::vector<worker_value> elements;
+		std::shared_ptr<const std::vector<std::string>> object_fields;
 	};
 
 	struct worker_payload
