@@ -3,6 +3,7 @@ import "std.os" as os;
 import "std.encoding" as encoding;
 import "std.text" as text;
 import "std.async" as tasks;
+import "std.http" as http;
 
 func port() -> int32 {
 	var value = 0;
@@ -47,5 +48,10 @@ func async main() -> int32 {
 	catch (error: string) { if (!text.startsWith(error, "TLS connection failed:")) { return 12; } }
 	try { await net.connectTlsAsync("127.0.0.1", address, 5000, "ca.pem"); return 13; }
 	catch (error: string) { if (!text.startsWith(error, "TLS connection failed:")) { return 14; } }
+	var wsAddress = os.getEnv("XLANG_WSS_TEST_PORT");
+	var ws = await http.connectWebSocket($"wss://localhost:{wsAddress}/secure", "", [], http.Options(5000, "ca.pem"));
+	defer { ws.abort(); }
+	var message = await ws.receive();
+	if (message.opcode != 1 || encoding.decodeUtf8(message.data) != "secure") { return 15; }
 	return 42;
 }

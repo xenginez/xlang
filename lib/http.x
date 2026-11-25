@@ -136,11 +136,11 @@ func parseLength(value: string, radix: int64) -> int64 {
 }
 
 class SocketReader {
-	var socket: net.TcpSocket;
+	var socket: net.ByteStream;
 	var data: byte[] = [];
 	var offset: int32;
 
-	construct(socket: net.TcpSocket) { this.socket = socket; }
+	construct(socket: net.ByteStream) { this.socket = socket; }
 
 	func async refill() {
 		var receiving = this.socket.receiveAsync(8192);
@@ -332,7 +332,7 @@ public class ServerRequest {
 		this.responded = true;
 		defer { if (!this.upgraded) { this.socket.close(); } }
 		await sendBytes(this.socket, host.toBytes(headers + "\r\n"));
-		var connection = WebSocket(this.socket, this.input, subprotocol);
+		var connection = WebSocket(this.socket, this.input, subprotocol, false);
 		this.upgraded = true;
 		return connection;
 	}
@@ -340,7 +340,7 @@ public class ServerRequest {
 	public func close() { if (!this.upgraded) { this.socket.close(); } }
 }
 
-func async sendBytes(socket: net.TcpSocket, data: byte[]) {
+func async sendBytes(socket: net.ByteStream, data: byte[]) {
 	var sending = socket.sendAllAsync(data);
 	defer { tasks.cancel(sending); }
 	await sending;
@@ -485,8 +485,28 @@ func rotateLeft(word: uint64, count: int32) -> uint64 {
 	return ((word << shift) | (word >> (32 - shift))) & 4294967295;
 }
 
+var const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+func base64(data: byte[]) -> string {
+	var alphabet = host.toBytes(base64Alphabet);
+	var groups = (len(data) + 2) / 3;
+	var output = new byte[](groups * 4);
+	foreach (index : 0..groups) {
+		var offset = index * 3;
+		var remaining = len(data) - offset;
+		var first = cast<int32>(data[offset]);
+		var second = remaining >= 2 ? cast<int32>(data[offset + 1]) : 0;
+		var third = remaining >= 3 ? cast<int32>(data[offset + 2]) : 0;
+		output[index * 4] = alphabet[first >> 2];
+		output[index * 4 + 1] = alphabet[((first & 3) << 4) | (second >> 4)];
+		output[index * 4 + 2] = remaining >= 2 ? alphabet[((second & 15) << 2) | (third >> 6)] : cast<byte>(61);
+		output[index * 4 + 3] = remaining >= 3 ? alphabet[third & 63] : cast<byte>(61);
+	}
+	return host.fromBytes(output);
+}
+
 func websocketAccept(key: string) -> string {
-	var alphabet = host.toBytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+	var alphabet = host.toBytes(base64Alphabet);
 	var encoded = host.toBytes(key);
 	if (len(encoded) != 24 || encoded[22] != 61 || encoded[23] != 61) { throw "invalid WebSocket key"; }
 	foreach (index : 0..22) {
@@ -544,23 +564,13 @@ func websocketAccept(key: string) -> string {
 		state[3] = (state[3] + d) & 4294967295;
 		state[4] = (state[4] + e) & 4294967295;
 	}
-	var digest = new byte[](21);
+	var digest = new byte[](20);
 	foreach (index : 0..20) {
 		var shift = 24 - index % 4 * 8;
 		var octet = (state[index / 4] >> cast<uint64>(shift)) & 255;
 		digest[index] = cast<byte>(octet);
 	}
-	var output = new byte[](28);
-	foreach (index : 0..7) {
-		var first = cast<int32>(digest[index * 3]);
-		var second = cast<int32>(digest[index * 3 + 1]);
-		var third = cast<int32>(digest[index * 3 + 2]);
-		output[index * 4] = alphabet[first >> 2];
-		output[index * 4 + 1] = alphabet[((first & 3) << 4) | (second >> 4)];
-		output[index * 4 + 2] = alphabet[((second & 15) << 2) | (third >> 6)];
-		output[index * 4 + 3] = index == 6 ? cast<byte>(61) : alphabet[third & 63];
-	}
-	return host.fromBytes(output);
+	return base64(digest);
 }
 
 func hasToken(value: string, token: string, ignoreCase: bool) -> bool {
@@ -584,13 +594,13 @@ func async readExactly(input: SocketReader, size: int32) -> byte[] {
 
 struct WebSocketFrame { opcode: int32; finalFrame: bool; payload: byte[]; }
 
-func async readWebSocketFrame(input: SocketReader) -> WebSocketFrame {
+func async readWebSocketFrame(input: SocketReader, masked: bool) -> WebSocketFrame {
 	var first = await readExactly(input, 2);
 	var flags = cast<int32>(first[0]);
 	var length = cast<int32>(first[1]);
 	var opcode = flags & 15;
 	var finalFrame = (flags & 128) != 0;
-	if ((flags & 112) != 0 || (length & 128) == 0 || (opcode > 2 && opcode < 8) || opcode > 10) {
+	if ((flags & 112) != 0 || ((length & 128) != 0) != masked || (opcode > 2 && opcode < 8) || opcode > 10) {
 		throw "invalid WebSocket frame";
 	}
 	length &= 127;
@@ -606,9 +616,12 @@ func async readWebSocketFrame(input: SocketReader) -> WebSocketFrame {
 		if (length > 1048576) { throw "WebSocket frame exceeds the byte array size limit"; }
 		if (length < (width == 2 ? 126 : 65536)) { throw "invalid WebSocket frame length"; }
 	}
-	var mask = await readExactly(input, 4);
+	var mask: byte[] = [];
+	if (masked) { mask = await readExactly(input, 4); }
 	var buffer = await readExactly(input, length);
-	foreach (unit, index : buffer) { buffer[index] = cast<byte>(cast<int32>(unit) ^ cast<int32>(mask[index % 4])); }
+	if (masked) {
+		foreach (unit, index : buffer) { buffer[index] = cast<byte>(cast<int32>(unit) ^ cast<int32>(mask[index % 4])); }
+	}
 	return WebSocketFrame(opcode, finalFrame, buffer);
 }
 
@@ -633,17 +646,19 @@ public struct WebSocketMessage { opcode: int32; data: byte[]; }
 func frameByte(value: int32) -> byte { return cast<byte>(value); }
 
 public class WebSocket {
-	var socket: net.TcpSocket;
+	var socket: net.ByteStream;
 	var input: SocketReader;
 	var protocol: string;
+	var client: bool;
 	var readLock: sync.Mutex = sync.Mutex();
 	var writeLock: sync.Mutex = sync.Mutex();
 	var closing: bool;
 
-	construct(socket: net.TcpSocket, input: SocketReader, protocol: string) {
+	construct(socket: net.ByteStream, input: SocketReader, protocol: string, client: bool) {
 		this.socket = socket;
 		this.input = input;
 		this.protocol = protocol;
+		this.client = client;
 	}
 
 	public func subprotocol() -> string { return this.protocol; }
@@ -663,8 +678,24 @@ public class WebSocket {
 		}
 		var complete = false;
 		defer { if (!complete) { this.abort(); } }
-		await sendBytes(this.socket, prefix);
-		await sendBytes(this.socket, data);
+		if (this.client) {
+			var key = host.randomBytes(4);
+			prefix[1] = frameByte(cast<int32>(prefix[1]) | 128);
+			await sendBytes(this.socket, prefix);
+			await sendBytes(this.socket, key);
+			for (var offset = 0; offset < size;) {
+				var left = size - offset;
+				var part = new byte[](left < 8192 ? left : 8192);
+				foreach (index : 0..len(part)) {
+					part[index] = frameByte(cast<int32>(data[offset + index]) ^ cast<int32>(key[(offset + index) % 4]));
+				}
+				await sendBytes(this.socket, part);
+				offset += len(part);
+			}
+		} else {
+			await sendBytes(this.socket, prefix);
+			await sendBytes(this.socket, data);
+		}
 		complete = true;
 	}
 
@@ -682,7 +713,7 @@ public class WebSocket {
 		var opcode = 0;
 		try {
 			while (true) {
-				var frame = await readWebSocketFrame(this.input);
+				var frame = await readWebSocketFrame(this.input, !this.client);
 				if (frame.opcode == 8) {
 					closeCode(frame.payload);
 					if (!this.closing) {
@@ -750,3 +781,191 @@ public class WebSocket {
 		this.socket.close();
 	}
 }
+
+struct ConnectionTarget {
+	scheme: string;
+	authority: string;
+	hostname: string;
+	port: int32;
+	resource: string;
+}
+
+func byteText(data: byte[], first: int32, last: int32) -> string {
+	var result = new byte[](last - first);
+	foreach (index : 0..len(result)) { result[index] = data[first + index]; }
+	return host.fromBytes(result);
+}
+
+func parseTarget(url: string) -> ConnectionTarget {
+	var data = host.toBytes(url);
+	if (len(data) > 8192) { throw "invalid network URL"; }
+	foreach (unit : data) {
+		if (unit < 33 || unit >= 127 || unit == 92 || unit == 35) { throw "invalid network URL"; }
+	}
+	var separator = text.find(url, "://");
+	if (separator < 1) { throw "network URL requires a scheme"; }
+	var scheme = asciiLower(byteText(data, 0, separator));
+	if (scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss") {
+		throw "invalid network URL scheme";
+	}
+	var start = separator + 3;
+	var end = start;
+	while (end < len(data) && data[end] != 47 && data[end] != 63) { end++; }
+	if (end <= start) { throw "network URL requires a host"; }
+	var authority = byteText(data, start, end);
+	var hostname = "";
+	var portStart = end;
+	if (data[start] == 91) {
+		var bracket = start + 1;
+		while (bracket < end && data[bracket] != 93) { bracket++; }
+		if (bracket == end || bracket == start + 1) { throw "invalid IPv6 address in network URL"; }
+		hostname = byteText(data, start + 1, bracket);
+		portStart = bracket + 1;
+	} else {
+		while (start < portStart && data[start] != 58) {
+			var unit = data[start];
+			if (!((unit >= 48 && unit <= 57) || (unit >= 65 && unit <= 90) ||
+				(unit >= 97 && unit <= 122) || unit == 45 || unit == 46 || unit == 95)) {
+				throw "invalid hostname in network URL";
+			}
+			start++;
+		}
+		hostname = byteText(data, separator + 3, start);
+		portStart = start;
+	}
+	if (hostname == "") { throw "network URL requires a host"; }
+	var port = (scheme == "https" || scheme == "wss") ? 443 : 80;
+	if (portStart != end) {
+		if (data[portStart] != 58) { throw "invalid port in network URL"; }
+		var explicitPort = parseLength(byteText(data, portStart + 1, end), 10);
+		if (explicitPort < 1 || explicitPort > 65535) { throw "invalid port in network URL"; }
+		port = cast<int32>(explicitPort);
+	}
+	var resource = "/";
+	if (end < len(data)) {
+		resource = byteText(data, end, len(data));
+		if (data[end] == 63) { resource = "/" + resource; }
+	}
+	return ConnectionTarget(scheme, authority, hostname, port, resource);
+}
+
+func async connectTransport(target: ConnectionTarget, options: Options) -> net.ByteStream {
+	if (options.timeoutMs < 1 || options.timeoutMs > 60000) { throw "network timeout must be 1 to 60000 milliseconds"; }
+	if (target.scheme == "https" || target.scheme == "wss") {
+		var pending = net.connectTlsAsync(target.hostname, target.port, options.timeoutMs, options.caFile);
+		var transferred = false;
+		defer {
+			if (!transferred && !tasks.cancel(pending)) {
+				try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+			}
+		}
+		var socket = await pending;
+		transferred = true;
+		return socket;
+	}
+	var pending = net.connectAsync(target.hostname, target.port, options.timeoutMs);
+	var transferred = false;
+	defer {
+		if (!transferred && !tasks.cancel(pending)) {
+			try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+		}
+	}
+	var socket = await pending;
+	socket.setTimeout(options.timeoutMs);
+	transferred = true;
+	return socket;
+}
+
+struct ResponseHead {
+	version: string;
+	status: int32;
+	headers: Header[];
+}
+
+func async readResponseHead(input: SocketReader) -> ResponseHead {
+	var line = await input.line();
+	var bytes = host.toBytes(line);
+	if (len(bytes) < 12 || bytes[8] != 32 || (len(bytes) > 12 && bytes[12] != 32) || !validField(line)) {
+		throw "invalid HTTP response status line";
+	}
+	var version = byteText(bytes, 0, 8);
+	if (version != "HTTP/1.1" && version != "HTTP/1.0") { throw "unsupported HTTP response version"; }
+	var code = parseLength(byteText(bytes, 9, 12), 10);
+	if (code < 100 || code > 599) { throw "invalid HTTP response status"; }
+	var fields = containers.List<Header>();
+	var size = 0;
+	while (true) {
+		line = await input.line();
+		if (line == "") { break; }
+		size += len(host.toBytes(line)) + 2;
+		if (size > 32768 || fields.length() == 128) { throw "HTTP response headers are too large"; }
+		fields.push(parseHeader(line));
+	}
+	return ResponseHead(version, cast<int32>(code), fields.toArray());
+}
+
+func websocketProtocol(reply: ResponseHead, expected: string, requested: string) -> string {
+	if (reply.version != "HTTP/1.1" || reply.status != 101) { throw "WebSocket server rejected the upgrade"; }
+	var accepted = false;
+	var connection = false;
+	var upgrade = false;
+	var protocol = "";
+	foreach (field : reply.headers) {
+		var name = asciiLower(field.name);
+		if (name == "sec-websocket-accept") {
+			if (accepted || field.value != expected) { throw "invalid WebSocket accept header"; }
+			accepted = true;
+		} else if (name == "connection") {
+			if (hasToken(field.value, "upgrade", true)) { connection = true; }
+		} else if (name == "upgrade") {
+			if (hasToken(field.value, "websocket", true)) { upgrade = true; }
+		} else if (name == "sec-websocket-protocol") {
+			if (protocol != "" || requested == "" || field.value != requested) { throw "unexpected WebSocket subprotocol"; }
+			protocol = field.value;
+		} else if (name == "sec-websocket-extensions") {
+			throw "unexpected WebSocket extension";
+		}
+	}
+	if (!accepted || !connection || !upgrade) { throw "incomplete WebSocket upgrade response"; }
+	return protocol;
+}
+
+public func async connectWebSocket(url: string, protocol: string, headers: Header[], options: Options) -> WebSocket {
+	var target = parseTarget(url);
+	if (target.scheme != "ws" && target.scheme != "wss") { throw "WebSocket URL must use ws or wss"; }
+	if (protocol != "" && !isToken(protocol)) { throw "invalid WebSocket subprotocol"; }
+	var key = base64(host.randomBytes(16));
+	var request = "GET " + target.resource + " HTTP/1.1\r\nHost: " + target.authority +
+		"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n";
+	if (protocol != "") { request += "Sec-WebSocket-Protocol: " + protocol + "\r\n"; }
+	foreach (field : headers) {
+		var name = asciiLower(field.name);
+		if (!isToken(field.name) || !validField(field.value) || name == "host" || name == "upgrade" ||
+			name == "connection" || name == "content-length" || name == "transfer-encoding" ||
+			name == "expect" || text.startsWith(name, "sec-websocket-")) {
+			throw "invalid WebSocket request header";
+		}
+		request += field.name + ": " + field.value + "\r\n";
+		if (len(host.toBytes(request)) > 32768) { throw "WebSocket request headers are too large"; }
+	}
+	var pending = connectTransport(target, options);
+	var connected = false;
+	defer {
+		if (!connected && !tasks.cancel(pending)) {
+			try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+		}
+	}
+	var socket = await pending;
+	await sendBytes(socket, host.toBytes(request + "\r\n"));
+	var input = SocketReader(socket);
+	var selected = websocketProtocol(await readResponseHead(input), websocketAccept(key), protocol);
+	var result = WebSocket(socket, input, selected, true);
+	connected = true;
+	return result;
+}
+
+public func connectWebSocket(url: string, protocol: string) -> task<WebSocket> {
+	return connectWebSocket(url, protocol, [], Options(5000, ""));
+}
+
+public func connectWebSocket(url: string) -> task<WebSocket> { return connectWebSocket(url, ""); }

@@ -3,6 +3,7 @@ const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 const http = require('node:http');
 const tls = require('node:tls');
+const { createHash } = require('node:crypto');
 
 const [compiler, runtime, openssl] = process.argv.slice(2);
 const work = resolve('tls_socket');
@@ -41,6 +42,7 @@ async function test() {
 	});
 	const sockets = new Set();
 	let server;
+	let websocket;
 	try {
 		const revocationPort = await listen(revocation);
 		write('index.txt', '');
@@ -60,21 +62,41 @@ async function test() {
 		run(openssl, 'ca', '-batch', '-config', 'authority.cnf', '-in', 'leaf.csr', '-out', 'leaf.pem', '-notext');
 		run(openssl, 'ca', '-gencrl', '-config', 'authority.cnf', '-out', 'ca-crl.pem');
 		run(openssl, 'crl', '-in', 'ca-crl.pem', '-outform', 'DER', '-out', 'ca.crl');
-		server = tls.createServer({
+		const options = {
 			key: readFileSync(resolve(work, 'leaf.key')),
 			cert: readFileSync(resolve(work, 'leaf.pem')),
 			minVersion: 'TLSv1.2',
-		}, (socket) => {
+		};
+		server = tls.createServer(options, (socket) => {
 			socket.on('error', () => {});
 			socket.on('data', (bytes) => socket.write(bytes));
 		});
-		server.on('connection', (socket) => {
+		websocket = tls.createServer(options, (socket) => {
+			socket.on('error', () => {});
+			let request = '';
+			function handshake(bytes) {
+				request += bytes.toString('ascii');
+				if (!request.includes('\r\n\r\n')) return;
+				socket.removeListener('data', handshake);
+				const key = /^Sec-WebSocket-Key: (.+)\r$/m.exec(request);
+				if (!key || !request.startsWith('GET /secure HTTP/1.1\r\n')) { socket.destroy(); return; }
+				const accept = createHash('sha1').update(key[1] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+				const head = `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`;
+				socket.write(Buffer.concat([Buffer.from(head), Buffer.from([129, 6]), Buffer.from('secure')]));
+			}
+			socket.on('data', handshake);
+		});
+		const track = (socket) => {
 			sockets.add(socket);
 			socket.once('close', () => sockets.delete(socket));
-		});
+		};
+		server.on('connection', track);
+		websocket.on('connection', track);
 		const port = await listen(server);
+		const wsPort = await listen(websocket);
 		const child = spawn(runtime, ['run', 'test.xmod'], {
-			cwd: work, stdio: 'inherit', env: { ...process.env, XLANG_TLS_TEST_PORT: String(port) },
+			cwd: work, stdio: 'inherit',
+			env: { ...process.env, XLANG_TLS_TEST_PORT: String(port), XLANG_WSS_TEST_PORT: String(wsPort) },
 		});
 		const timeout = setTimeout(() => child.kill(), 18000);
 		try {
@@ -88,6 +110,7 @@ async function test() {
 	} finally {
 		for (const socket of sockets) socket.destroy();
 		server?.close();
+		websocket?.close();
 		revocation.close();
 	}
 }

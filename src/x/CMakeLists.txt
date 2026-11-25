@@ -9,7 +9,7 @@ add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
 target_link_libraries(xlang_native PRIVATE xlang_module)
 target_link_libraries(xlang_runtime PUBLIC xlang_loader PRIVATE Threads::Threads xlang_native xlang_process)
 if(WIN32)
-	target_link_libraries(xlang_runtime PRIVATE ws2_32)
+	target_link_libraries(xlang_runtime PRIVATE ws2_32 bcrypt)
 endif()
 
 option(XLANG_ENABLE_HTTP "Enable the HTTP and HTTPS client with libcurl" OFF)

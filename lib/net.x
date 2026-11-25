@@ -11,6 +11,13 @@ public struct Datagram {
 	peer: Endpoint;
 }
 
+public interface ByteStream {
+	func receiveAsync(maximum: int32) -> task<byte[]>;
+	func sendAllAsync(data: byte[]) -> task<void>;
+	func closed() -> bool;
+	func close();
+}
+
 public func resolve(hostname: string) -> string[] { return host.netResolve(hostname); }
 public func resolveAsync(hostname: string) -> task<string[]> { return host.netResolveAsync(hostname, 5000); }
 public func resolveAsync(hostname: string, timeoutMs: int32) -> task<string[]> {
@@ -44,7 +51,7 @@ func async receiveDatagram(handle: int32) -> Datagram {
 	return datagramFrom(await pending);
 }
 
-public class TcpSocket {
+public class TcpSocket : ByteStream {
 	var handle: int32;
 
 	private construct(handle: int32) { this.handle = handle; }
@@ -134,7 +141,7 @@ public class UdpSocket {
 
 public func bindUdp(address: string, port: int32) -> UdpSocket { return UdpSocket.bind(address, port); }
 
-public class TlsSocket {
+public class TlsSocket : ByteStream {
 	var handle: int32;
 	var timeoutMs: int32;
 

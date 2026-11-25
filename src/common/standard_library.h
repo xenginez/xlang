@@ -36,7 +36,7 @@ namespace x
 		reload_module,
 		net_resolve_async, tcp_connect_async,
 		fs_read_async, fs_write_async, file_read_async, file_seek_async, file_write_async, file_flush_async, fs_stamp_async,
-		capture_process, tls_connect, tls_read, tls_write, tls_close, gc_stats,
+		capture_process, tls_connect, tls_read, tls_write, tls_close, gc_stats, random_bytes,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -181,6 +181,7 @@ namespace x
 		{"tlsWrite", standard_type::void_, {standard_type::int32_, standard_type::bytes, standard_type::int32_}, true},
 		{"tlsClose", standard_type::void_, {standard_type::int32_}},
 		{"gcStats", standard_type::gc_statistics, {}},
+		{"randomBytes", standard_type::bytes, {standard_type::int32_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

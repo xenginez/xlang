@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -13,6 +14,12 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
 #include "common/module_file.h"
 #include "standard_http.h"
 #include "standard_process.h"
@@ -20,6 +27,23 @@
 
 namespace
 {
+	std::vector<std::byte> secure_random(std::int32_t size)
+	{
+		if (size < 1 || size > 1048576)
+			throw std::runtime_error("random byte count must be between 1 and 1048576");
+		std::vector<std::byte> result(size);
+#ifdef _WIN32
+		if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(result.data()), static_cast<ULONG>(size),
+			BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+			throw std::runtime_error("cannot get secure random bytes");
+#else
+		std::ifstream random("/dev/urandom", std::ios::binary);
+		if (!random.read(reinterpret_cast<char *>(result.data()), size))
+			throw std::runtime_error("cannot get secure random bytes");
+#endif
+		return result;
+	}
+
 	std::vector<std::string> split_text(std::string_view text, std::string_view separator)
 	{
 		if (separator.empty())
@@ -324,6 +348,7 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 		return first == std::string::npos ? std::string{} : input.substr(first, input.find_last_not_of(whitespace) - first + 1);
 	}
 	case fn::http_available: return http_client::available();
+	case fn::random_bytes: return secure_random(integer(0));
 	case fn::create_signal: case fn::notify_signal: case fn::cancel_task:
 	case fn::tcp_accept_async: case fn::tcp_send_async: case fn::tcp_receive_async: case fn::udp_receive_async:
 	case fn::udp_send_async: case fn::net_resolve_async: case fn::tcp_connect_async:

@@ -1352,6 +1352,32 @@ func async rejectUnmasked(server: http.Server) -> int32 {
 	catch (error: string) { return error == "invalid WebSocket frame" ? 42 : 7; }
 }
 
+func async echoClient(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	if (request.target() != "/echo?key=value" || request.header("X-Client") != "loopback") { return 17; }
+	var ws = await request.upgradeWebSocket("echo");
+	defer { ws.abort(); }
+	var greeting = await ws.receive();
+	if (greeting.opcode != 1 || encoding.decodeUtf8(greeting.data) != "你好") { return 18; }
+	await ws.sendText("你好");
+	var binary = await ws.receive();
+	if (binary.opcode != 2 || len(binary.data) != 130 || binary.data[129] != 255) { return 19; }
+	await ws.sendBinary(binary.data);
+	var goodbye = await ws.receive();
+	return goodbye.opcode == 8 ? 42 : 20;
+}
+
+func async invalidAccept(server: net.TcpSocket) {
+	server.setTimeout(5000);
+	var socket = await server.acceptAsync();
+	defer { socket.close(); }
+	socket.setTimeout(5000);
+	await opening(socket);
+	await socket.sendAllAsync(encoding.bytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+		"Connection: Upgrade\r\nSec-WebSocket-Accept: incorrect\r\n\r\n"));
+}
+
 func async main() -> int32 {
 	var server = http.listen("127.0.0.1", 0);
 	defer { server.close(); }
@@ -1398,6 +1424,28 @@ func async main() -> int32 {
 	var protocolError = await exact(invalid, 4);
 	if (protocolError[0] != 136 || protocolError[1] != 2 || protocolError[2] != 3 || protocolError[3] != 234 ||
 		await rejecting != 42) { return 16; }
+	var echo = echoClient(server);
+	var url = $"ws://127.0.0.1:{server.port()}/echo?key=value";
+	var client = await http.connectWebSocket(url, "echo", [http.Header("X-Client", "loopback")], http.Options(5000, ""));
+	defer { client.abort(); }
+	if (client.subprotocol() != "echo") { return 21; }
+	await client.sendText("你好");
+	var textEcho = await client.receive();
+	if (textEcho.opcode != 1 || encoding.decodeUtf8(textEcho.data) != "你好") { return 22; }
+	var sent = new byte[](130);
+	sent[129] = 255;
+	await client.sendBinary(sent);
+	var echoed = await client.receive();
+	if (echoed.opcode != 2 || len(echoed.data) != 130 || echoed.data[129] != 255) { return 23; }
+	await client.close(1000, "done");
+	var returnedClose = await client.receive();
+	if (returnedClose.opcode != 8 || await echo != 42) { return 24; }
+	var raw = net.listen("127.0.0.1", 0);
+	defer { raw.close(); }
+	var wrong = invalidAccept(raw);
+	try { await http.connectWebSocket($"ws://127.0.0.1:{raw.localPort()}/"); return 25; }
+	catch (error: string) { if (error != "invalid WebSocket accept header") { return 26; } }
+	await wrong;
 	return 42;
 }
 ]=])
