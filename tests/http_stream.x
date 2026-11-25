@@ -65,6 +65,63 @@ func async rawReply(listener: net.TcpSocket, message: string) {
 	await socket.sendAllAsync(encoding.bytes(message));
 }
 
+func async reuseConnection(server: http.Server) -> int32 {
+	var connection = await server.acceptConnection(5000);
+	defer { connection.close(); }
+	var first = await connection.nextRequest();
+	if (first == null || first.target() != "/first") { return 13; }
+	try { await connection.nextRequest(); return 14; }
+	catch (error: string) { if (error != "previous HTTP response is unfinished") { return 15; } }
+	var body = "";
+	while (true) {
+		var chunk = await first.read(2);
+		if (len(chunk) == 0) { break; }
+		body += encoding.decodeUtf8(chunk);
+	}
+	if (body != "test") { return 16; }
+	var reply = await first.startResponse(200, "OK", [], -1);
+	await reply.write(encoding.bytes("first"));
+	await reply.finish();
+	var second = await connection.nextRequest();
+	if (second == null || second.target() != "/second") { return 17; }
+	first.close();
+	reply.close();
+	var last = await second.startResponse(200, "OK", [], 6);
+	await last.write(encoding.bytes("second"));
+	await last.finish();
+	return await connection.nextRequest() == null ? 42 : 18;
+}
+
+func async endAtEof(server: http.Server) -> bool {
+	var connection = await server.acceptConnection(5000);
+	defer { connection.close(); }
+	var request = await connection.nextRequest();
+	return request == null;
+}
+
+func async testKeepAlive(server: http.Server) -> int32 {
+	var service = reuseConnection(server);
+	var client = await net.connectAsync("127.0.0.1", server.port());
+	defer { client.close(); }
+	client.setTimeout(5000);
+	await client.sendAllAsync(encoding.bytes("POST /first HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"4\r\ntest\r\n0\r\nX-Trailer: value\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+	var wire = "";
+	while (true) {
+		var bytes = await client.receiveAsync(8192);
+		if (len(bytes) == 0) { break; }
+		wire += encoding.decodeUtf8(bytes);
+	}
+	if (wire != "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n0\r\n\r\n" +
+		"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nsecond") { return 19; }
+	var result = await service;
+	if (result != 42) { return result; }
+	var eof = endAtEof(server);
+	var idle = await net.connectAsync("127.0.0.1", server.port());
+	idle.close();
+	return await eof ? 42 : 20;
+}
+
 func async main() -> int32 {
 	var server = http.listen("127.0.0.1", 0);
 	defer { server.close(); }
@@ -72,6 +129,8 @@ func async main() -> int32 {
 	if (fixed != 42) { return fixed; }
 	var chunked = await exchange(server, 1114112, -1);
 	if (chunked != 42) { return chunked; }
+	var reused = await testKeepAlive(server);
+	if (reused != 42) { return reused; }
 	var raw = net.listen("127.0.0.1", 0);
 	defer { raw.close(); }
 	raw.setTimeout(5000);

@@ -186,6 +186,10 @@ class SocketReader {
 	}
 
 	public func bytes(maximum: int32) -> task<byte[]> { return this.bytes(maximum, false); }
+	public func async hasData() -> bool {
+		if (this.offset == len(this.data)) { await this.refill(); }
+		return this.offset < len(this.data);
+	}
 }
 
 class BodyReader {
@@ -248,6 +252,17 @@ class BodyReader {
 	}
 }
 
+class ExchangeState {
+	var completed: bool;
+	var detached: bool;
+	public func release(upgraded: bool) {
+		this.completed = true;
+		this.detached = upgraded;
+	}
+	public func finished() -> bool { return this.completed; }
+	public func upgraded() -> bool { return this.detached; }
+}
+
 public class ServerRequest {
 	var socket: net.TcpSocket;
 	var input: SocketReader;
@@ -255,20 +270,23 @@ public class ServerRequest {
 	var requestTarget: string;
 	var requestHeaders: Header[];
 	var body: BodyReader;
+	var exchange: ExchangeState;
+	var persistent: bool;
 	var chunked: bool;
 	var reading: bool;
 	var responded: bool;
-	var upgraded: bool;
 	var continuePending: bool;
 
 	construct(socket: net.TcpSocket, input: SocketReader, method: string, target: string,
-		headers: Header[], remaining: int64, chunked: bool, continuePending: bool) {
+		headers: Header[], remaining: int64, chunked: bool, continuePending: bool, exchange: ExchangeState, persistent: bool) {
 		this.socket = socket;
 		this.input = input;
 		this.requestMethod = method;
 		this.requestTarget = target;
 		this.requestHeaders = headers;
 		this.body = BodyReader(input, chunked ? -1 : remaining);
+		this.exchange = exchange;
+		this.persistent = persistent;
 		this.chunked = chunked;
 		this.continuePending = continuePending;
 	}
@@ -314,7 +332,9 @@ public class ServerRequest {
 		if (this.requestMethod == "CONNECT" && status < 300) { throw "HTTP tunnels are unsupported"; }
 		var noContent = status == 204 || status == 205 || status == 304 || this.requestMethod == "HEAD";
 		if (noContent && length != 0) { throw "HTTP response cannot contain a body"; }
-		var head = $"HTTP/1.1 {status} {reason}\r\nConnection: close\r\n";
+		var reuse = this.persistent && this.body.finished();
+		var head = $"HTTP/1.1 {status} {reason}\r\n";
+		head += reuse ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
 		if (length < 0) { head += "Transfer-Encoding: chunked\r\n"; }
 		else if (status != 204 && status != 304) { head += $"Content-Length: {length}\r\n"; }
 		foreach (field : headers) {
@@ -331,7 +351,7 @@ public class ServerRequest {
 		defer { if (!sent) { this.socket.close(); } }
 		await sendBytes(this.socket, host.toBytes(head + "\r\n"));
 		sent = true;
-		return ServerResponse(this.socket, length);
+		return ServerResponse(this.socket, length, this.exchange, reuse);
 	}
 
 	public func async upgradeWebSocket(subprotocol: string) -> WebSocket {
@@ -365,14 +385,14 @@ public class ServerRequest {
 			"Sec-WebSocket-Accept: " + accepted + "\r\n";
 		if (subprotocol != "") { headers += "Sec-WebSocket-Protocol: " + subprotocol + "\r\n"; }
 		this.responded = true;
-		defer { if (!this.upgraded) { this.socket.close(); } }
+		defer { if (!this.exchange.upgraded()) { this.socket.close(); } }
 		await sendBytes(this.socket, host.toBytes(headers + "\r\n"));
 		var connection = WebSocket(this.socket, this.input, subprotocol, false);
-		this.upgraded = true;
+		this.exchange.release(true);
 		return connection;
 	}
 
-	public func close() { if (!this.upgraded) { this.socket.close(); } }
+	public func close() { if (!this.exchange.finished()) { this.socket.close(); } }
 }
 
 func async sendBytes(socket: net.ByteStream, data: byte[]) {
@@ -400,10 +420,17 @@ func async writeBody(socket: net.ByteStream, data: byte[], chunked: bool) {
 public class ServerResponse {
 	var socket: net.TcpSocket;
 	var remaining: int64;
+	var exchange: ExchangeState;
+	var persistent: bool;
 	var busy: bool;
 	var finished: bool;
 
-	construct(socket: net.TcpSocket, length: int64) { this.socket = socket; this.remaining = length; }
+	construct(socket: net.TcpSocket, length: int64, exchange: ExchangeState, persistent: bool) {
+		this.socket = socket;
+		this.remaining = length;
+		this.exchange = exchange;
+		this.persistent = persistent;
+	}
 
 	public func async write(data: byte[]) {
 		if (this.finished || this.busy) { throw "HTTP response cannot be written in its current state"; }
@@ -424,20 +451,23 @@ public class ServerResponse {
 
 	public func async finish() {
 		if (this.finished || this.busy) { throw "HTTP response cannot finish in its current state"; }
-		defer { this.close(); }
 		this.busy = true;
+		defer { if (!this.finished) { this.close(); } }
 		if (this.remaining > 0) { throw "HTTP response body is shorter than its declared length"; }
 		if (this.remaining < 0) { await sendBytes(this.socket, host.toBytes("0\r\n\r\n")); }
+		this.finished = true;
+		this.exchange.release(false);
+		if (!this.persistent) { this.socket.close(); }
 	}
 
 	public func close() {
+		if (this.finished) { return; }
 		this.finished = true;
 		this.socket.close();
 	}
 }
 
-func async readRequest(socket: net.TcpSocket) -> ServerRequest {
-	var input = SocketReader(socket);
+func async readRequest(socket: net.TcpSocket, input: SocketReader, exchange: ExchangeState, persistent: bool) -> ServerRequest {
 	var line = await input.line();
 	var parts = text.split(line, " ");
 	if (len(parts) != 3 || !isToken(parts[0]) || parts[1] == "" || parts[2] != "HTTP/1.1") {
@@ -459,6 +489,7 @@ func async readRequest(socket: net.TcpSocket) -> ServerRequest {
 		if (size > 32768 || headers.length() == 128) { throw "HTTP request headers are too large"; }
 		var field = parseHeader(line);
 		var name = asciiLower(field.name);
+		if (name == "connection" && hasToken(field.value, "close", true)) { persistent = false; }
 		if (name == "host") {
 			if (foundHost || field.value == "") { throw "invalid HTTP Host header"; }
 			foreach (unit : host.toBytes(field.value)) {
@@ -482,7 +513,52 @@ func async readRequest(socket: net.TcpSocket) -> ServerRequest {
 	}
 	if (!foundHost) { throw "missing HTTP Host header"; }
 	return ServerRequest(socket, input, parts[0], parts[1], headers.toArray(),
-		length < 0 ? 0 : length, chunked, continuePending && (chunked || length > 0));
+		length < 0 ? 0 : length, chunked, continuePending && (chunked || length > 0), exchange, persistent);
+}
+
+func async checkedRequest(socket: net.TcpSocket, input: SocketReader, exchange: ExchangeState, persistent: bool) -> ServerRequest {
+	try { return await readRequest(socket, input, exchange, persistent); }
+	catch (error: string) {
+		var status = error == "unsupported HTTP expectation" ? "417 Expectation Failed" : "400 Bad Request";
+		try {
+			await sendBytes(socket, host.toBytes("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+		} catch (ignored: string) {}
+		throw error;
+	}
+}
+
+public class ServerConnection {
+	var socket: net.TcpSocket;
+	var input: SocketReader;
+	var exchange: ExchangeState;
+	var reading: bool;
+
+	construct(socket: net.TcpSocket) {
+		this.socket = socket;
+		this.input = SocketReader(socket);
+	}
+
+	public func async nextRequest() -> ServerRequest {
+		if (this.reading) { throw "another HTTP request is pending"; }
+		if (this.socket.closed() || (this.exchange != null && this.exchange.upgraded())) { return null; }
+		if (this.exchange != null && !this.exchange.finished()) { throw "previous HTTP response is unfinished"; }
+		this.reading = true;
+		var received = false;
+		defer {
+			this.reading = false;
+			if (!received) { this.close(); }
+		}
+		if (!(await this.input.hasData())) { return null; }
+		var exchange = ExchangeState();
+		var request = await checkedRequest(this.socket, this.input, exchange, true);
+		this.exchange = exchange;
+		received = true;
+		return request;
+	}
+
+	public func close() {
+		if (this.exchange == null || !this.exchange.upgraded()) { this.socket.close(); }
+	}
 }
 
 public class Server {
@@ -492,24 +568,45 @@ public class Server {
 
 	public func port() -> int32 { return this.listener.localPort(); }
 
-	public func async accept(timeoutMs: int32) -> ServerRequest {
+	func async acceptSocket(timeoutMs: int32) -> net.TcpSocket {
 		var accepting = this.listener.acceptAsync();
-		defer { tasks.cancel(accepting); }
-		var socket = await accepting;
 		var transferred = false;
-		defer { if (!transferred) { socket.close(); } }
-		socket.setTimeout(timeoutMs);
-		try {
-			var request = await readRequest(socket);
-			transferred = true;
-			return request;
-		} catch (error: string) {
-			var status = error == "unsupported HTTP expectation" ? "417 Expectation Failed" : "400 Bad Request";
-			try {
-				await sendBytes(socket, host.toBytes("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
-			} catch (ignored: string) {}
-			throw error;
+		defer {
+			if (!transferred && !tasks.cancel(accepting)) {
+				try { var abandoned = await accepting; abandoned.close(); } catch (ignored: string) {}
+			}
 		}
+		var socket = await accepting;
+		socket.setTimeout(timeoutMs);
+		transferred = true;
+		return socket;
+	}
+
+	public func async accept(timeoutMs: int32) -> ServerRequest {
+		var pending = this.acceptSocket(timeoutMs);
+		var transferred = false;
+		defer {
+			if (!transferred && !tasks.cancel(pending)) {
+				try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+			}
+		}
+		var socket = await pending;
+		var request = await checkedRequest(socket, SocketReader(socket), ExchangeState(), false);
+		transferred = true;
+		return request;
+	}
+
+	public func async acceptConnection(timeoutMs: int32) -> ServerConnection {
+		var pending = this.acceptSocket(timeoutMs);
+		var transferred = false;
+		defer {
+			if (!transferred && !tasks.cancel(pending)) {
+				try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+			}
+		}
+		var result = ServerConnection(await pending);
+		transferred = true;
+		return result;
 	}
 
 	public func close() { this.listener.close(); }

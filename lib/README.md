@@ -81,6 +81,7 @@ func async main() {
 - `await server.accept(timeoutMs)` 接收请求头并设置客户端连接的 I/O 超时。每条连接处理一个请求。处理请求后用 `request.close()` 释放连接，可将其放在 `defer` 中。
 - `await request.read(maximum)` 分段读取请求体，返回空数组时请求体结束。支持 `Content-Length` 和分块编码。请求含 `Expect: 100-continue` 时，首次读取请求体会发送临时响应。
 - `await request.startResponse(status, reason, headers, length)` 开始写响应。传入已知长度或用 `-1` 启用分块编码，再依次调用 `await response.write(bytes)` 和 `await response.finish()`。`finish()` 完成 HTTP 帧并关闭连接。
+- `await server.acceptConnection(timeoutMs)` 建立可复用的 HTTP/1.1 会话。用 `await connection.nextRequest()` 逐个处理请求，读完整个请求体并完成响应后即可处理下一个。客户端要求关闭或响应启动时仍有未读的请求体，响应发完后连接会关闭。连接正常结束时 `nextRequest()` 返回 `null`。将 `connection.close()` 放在会话的 `defer` 中。
 
 服务端按 [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html) 解析 HTTP/1.1 请求边界。
 
