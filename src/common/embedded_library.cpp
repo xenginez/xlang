@@ -1,21 +1,27 @@
 #include "embedded_library.h"
 
 #include <stdexcept>
+#include <set>
 #include <string_view>
 
 namespace
 {
 	constexpr std::string_view section_name = "embedded_libraries";
+	constexpr std::string_view paths_section = "embedded_import_paths";
 	constexpr std::string_view directory = ".xlang-embedded/";
 	constexpr std::string_view suffix = ".xmod";
 
-	bool valid_name(std::string_view name)
+	bool valid_filename(std::string_view name)
 	{
-		if (!name.starts_with(directory) || !name.ends_with(suffix))
+		if (!name.ends_with(suffix))
 			return false;
-		name.remove_prefix(directory.size());
 		name.remove_suffix(suffix.size());
 		return name.size() == 64 && name.find_first_not_of("0123456789abcdef") == name.npos;
+	}
+
+	bool valid_name(std::string_view name)
+	{
+		return name.starts_with(directory) && valid_filename(name.substr(directory.size()));
 	}
 }
 
@@ -58,6 +64,46 @@ void x::write_embedded_libraries(module &target, const embedded_libraries &libra
 		module::write_str(section.data, name);
 		module::write_u32(section.data, static_cast<std::uint32_t>(bytes.size()));
 		section.data.insert(section.data.end(), bytes.begin(), bytes.end());
+	}
+	target._custom.entries.push_back(std::move(section));
+}
+
+x::embedded_import_paths x::read_embedded_import_paths(const module &source)
+{
+	embedded_import_paths result;
+	bool found = false;
+	for (const auto &section : source._custom.entries)
+	{
+		if (section.name != paths_section)
+			continue;
+		if (found)
+			throw std::runtime_error("duplicate embedded import paths");
+		found = true;
+		std::set<std::string_view> imports;
+		for (const auto &dependency : source._import.modules)
+			imports.insert(source._string.strings.at(dependency.name));
+		int offset = 0;
+		while (static_cast<std::size_t>(offset) < section.data.size())
+		{
+			std::string name, path;
+			offset += module::read_str(section.data, offset, name);
+			offset += module::read_str(section.data, offset, path);
+			if (!imports.contains(name) || !valid_filename(path) || !result.emplace(std::move(name), std::move(path)).second)
+				throw std::runtime_error("invalid embedded import path");
+		}
+	}
+	return result;
+}
+
+void x::write_embedded_import_paths(module &target, const embedded_import_paths &paths)
+{
+	if (paths.empty())
+		return;
+	module::custom_section::entry section{std::string(paths_section), {}};
+	for (const auto &[name, path] : paths)
+	{
+		module::write_str(section.data, name);
+		module::write_str(section.data, path);
 	}
 	target._custom.entries.push_back(std::move(section));
 }

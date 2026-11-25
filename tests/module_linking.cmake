@@ -648,6 +648,12 @@ public func next() -> Sample { count++; return Sample(count); }
 public template<T> func identity(value: T) -> T { return value; }
 ]=])
 	expect_command(0 "" "^$" "${XC}" --library --library-version 1.2.3 remote-binary-lib.x)
+	file(WRITE "${work}/remote-binary-parent.x" [=[
+import "./remote-binary-lib.xmod", type=module, version=">=1.2.0,<2.0.0" as child;
+public func forward() -> child.Sample { return child.next(); }
+public template<T> func relay(value: T) -> T { return child.identity(value); }
+]=])
+	expect_command(0 "" "^$" "${XC}" --library remote-binary-parent.x)
 	file(WRITE "${work}/remote-server.x" [=[
 import "std.net" as net;
 import "std.fs" as fs;
@@ -684,6 +690,9 @@ func main() {
 	respond(listener, "GET /nested/library.xmod HTTP/", "200 OK", "", binary);
 	respond(listener, "GET /nested/library.xmod HTTP/", "200 OK", "", binary);
 	respond(listener, "GET /nested/library.xmod HTTP/", "200 OK", "", binary);
+	respond(listener, "GET /graph.xmod HTTP/", "302 Found", "Location: /moved/remote-binary-parent.xmod\r\n", []);
+	respond(listener, "GET /moved/remote-binary-parent.xmod HTTP/", "200 OK", "", fs.readBytes("remote-binary-parent.xmod"));
+	respond(listener, "GET /moved/remote-binary-lib.xmod HTTP/", "200 OK", "", binary);
 }
 ]=])
 	expect_command(0 "" "^$" "${XC}" remote-server.x)
@@ -765,9 +774,22 @@ execute_process(COMMAND "${XB}" build remote-package.xproj WORKING_DIRECTORY "${
 if(NOT built STREQUAL "0")
 	message(FATAL_ERROR "Remote URL package failed to build")
 endif()
+
+file(WRITE "${WORK}/remote-graph.x" "
+import \"http://127.0.0.1:${port}/graph.xmod\", type=module as parent;
+import \"http://127.0.0.1:${port}/moved/remote-binary-lib.xmod\", type=module as child;
+func main() -> int32 {
+	var first: child.Sample = parent.forward();
+	if (first.value != 41) { return 1; }
+	return parent.relay(child.next()).value;
+}")
+execute_process(COMMAND "${XC}" remote-graph.x WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE compiled)
+if(NOT compiled STREQUAL "0")
+	message(FATAL_ERROR "Remote transitive modules failed to compile")
+endif()
 file(MAKE_DIRECTORY "${WORK}/published")
-file(COPY "${WORK}/remote-binary-app.xmod" DESTINATION "${WORK}/published")
-foreach(app IN ITEMS remote-binary-app remote-package)
+file(COPY "${WORK}/remote-binary-app.xmod" "${WORK}/remote-graph.xmod" DESTINATION "${WORK}/published")
+foreach(app IN ITEMS remote-binary-app remote-package remote-graph)
 	execute_process(COMMAND "${X}" run "${app}.xmod" WORKING_DIRECTORY "${WORK}/published" RESULT_VARIABLE code)
 	if(NOT code STREQUAL "42")
 		message(FATAL_ERROR "Embedded binary application ${app} returned ${code}")

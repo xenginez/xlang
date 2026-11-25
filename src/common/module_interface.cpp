@@ -47,10 +47,18 @@ x::module_type_ref x::module_type_pool::intern(module_type type)
 }
 
 x::module_interface_reader::module_interface_reader(const module &mod, module_type_pool &pool, const std::filesystem::path &file)
-	: _module(mod), _pool(pool), _file(file), _cache(mod._type.entries.size())
+	: _module(mod), _pool(pool), _file(file), _embedded_paths(read_embedded_import_paths(mod)), _cache(mod._type.entries.size())
 {
 	read_enum_contracts(file);
 	read_object_contracts(file);
+}
+
+std::filesystem::path x::module_interface_reader::dependency_path(std::string_view name) const
+{
+	const auto redirected = _embedded_paths.find(name);
+	if (redirected != _embedded_paths.end())
+		name = redirected->second;
+	return (_file.parent_path() / relative_module_path(name)).lexically_normal();
 }
 
 x::module_type_ref x::module_interface_reader::type(std::uint32_t index)
@@ -116,7 +124,7 @@ x::module_type_ref x::module_interface_reader::read_type(std::uint32_t index, st
 			(record->is_public && name != symbol) || record->fields.empty() || record->fields.size() != record->element_types.size())
 			throw std::runtime_error("invalid module struct contract");
 		const auto path = record->owner == no_module_index ? _file :
-			(_file.parent_path() / relative_module_path(_module._string.strings.at(record->owner))).lexically_normal();
+			dependency_path(_module._string.strings.at(record->owner));
 		module_type shape{module_type_kind::structure};
 		shape.nominal = module_nominal_type{_file.empty() ? path : std::filesystem::weakly_canonical(path), path, symbol};
 		shape.structure = module_struct_type{name, record->is_public, {}};
@@ -356,7 +364,7 @@ void x::module_interface_reader::read_enum_contracts(const std::filesystem::path
 		auto &[path, owner] = location->second;
 		if (first)
 		{
-			path = imported ? (file.parent_path() / relative_module_path(_module._string.strings.at(library_index))).lexically_normal() : file;
+			path = imported ? dependency_path(_module._string.strings.at(library_index)) : file;
 			owner = file.empty() ? path : std::filesystem::weakly_canonical(path);
 		}
 		module_enum_type enumeration{owner, path, display_name, {}, name, is_public};
@@ -459,7 +467,7 @@ void x::module_interface_reader::read_object_contracts(const std::filesystem::pa
 		const bool imported = library != no_module_index;
 		if (first)
 		{
-			path = imported ? (file.parent_path() / relative_module_path(_module._string.strings.at(library))).lexically_normal() : file;
+			path = imported ? dependency_path(_module._string.strings.at(library)) : file;
 			owner = file.empty() ? path : std::filesystem::weakly_canonical(path);
 		}
 		module_type shape{object ? module_type_kind::class_ : module_type_kind::interface_};

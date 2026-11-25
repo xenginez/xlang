@@ -320,7 +320,9 @@ namespace
 				{
 					if (import.version != module_version)
 						throw std::runtime_error("unsupported imported module version");
-					const auto dependency = (path.parent_path() / relative_module_path(name)).lexically_normal();
+					const auto dependency = reader.dependency_path(name);
+					if (reader.has_embedded_path(name) && !_embedded.contains(dependency))
+						throw std::runtime_error("missing embedded library");
 					const auto &symbols = load_library(dependency, depth + 1);
 					const auto [first, last] = requirements.equal_range(name);
 					for (auto required = first; required != last; ++required)

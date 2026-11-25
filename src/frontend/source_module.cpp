@@ -117,6 +117,7 @@ namespace
 			std::shared_ptr<const module_library_interface> exports;
 			std::string version;
 			std::optional<std::size_t> template_scope;
+			embedded_import_paths embedded_paths;
 		};
 
 		source_module::binary_import load_library(const std::filesystem::path &path, std::size_t depth, const module *artifact,
@@ -126,6 +127,9 @@ namespace
 			if (!artifact && _environment)
 				if (const auto found = _environment->artifacts.find(key); found != _environment->artifacts.end())
 					artifact = found->second;
+			if (!artifact)
+				if (const auto found = _embedded_artifacts.find(path.lexically_normal()); found != _embedded_artifacts.end())
+					artifact = found->second.get();
 			const auto file = artifact ? key : std::filesystem::canonical(path);
 			const auto relative = path.lexically_relative(_module_directory);
 			if (relative.empty())
@@ -160,6 +164,7 @@ namespace
 				library.version = read_library_version(*artifact);
 				library.exports = std::make_shared<const module_library_interface>(
 					module_interface_reader(*artifact, _export_types, path).exports());
+				library.embedded_paths = read_embedded_import_paths(*artifact);
 				template_source = read_template_source(*artifact);
 			}
 			std::vector<std::string> requirements;
@@ -176,16 +181,28 @@ namespace
 			return {runtime_path, library.exports, std::move(requirements), library.template_scope};
 		}
 
-		source_module::binary_import load_remote_library(std::string_view reference, std::string_view base, std::size_t depth,
-			std::string_view version, std::string_view package_version, const std::optional<std::string> &hash,
-			std::string_view package_hash = {})
+		struct remote_library
 		{
-			const auto expected = hash ? sha256_constraint(*hash) : std::string{};
+			std::string name;
+			std::string digest;
+			std::shared_ptr<module> artifact;
+		};
+
+		const remote_library &download_library(std::string_view reference, std::string_view base, std::size_t depth,
+			std::string_view expected = {}, std::string_view package_hash = {})
+		{
 			const auto address = binary_module_url(reference, base);
 			auto known = _remote_libraries.find(address);
 			if (known == _remote_libraries.end())
 			{
+				if (depth >= 128 || _embedded_artifacts.size() >= 512)
+					throw std::runtime_error("remote binary module dependency limit exceeded");
+				if (!_remote_visiting.insert(address).second)
+					throw std::runtime_error("cyclic remote binary module import");
 				auto downloaded = fetch_binary_module(address, module::max_file_size - _embedded_size);
+				const bool redirected_request = downloaded.url != address;
+				if (redirected_request && !_remote_visiting.insert(downloaded.url).second)
+					throw std::runtime_error("cyclic remote binary module import");
 				const auto digest = sha256(downloaded.bytes);
 				if ((!expected.empty() && expected != digest) || (!package_hash.empty() && package_hash != digest))
 					throw std::runtime_error("remote binary module SHA-256 mismatch");
@@ -197,25 +214,64 @@ namespace
 				}
 				else
 				{
-					auto artifact = module::load_from_memory(downloaded.bytes);
-					if (!artifact || artifact->_version != module_version)
+					std::size_t decoded_size;
+					auto artifact = module::load_from_memory(downloaded.bytes, &decoded_size);
+					if (!artifact || artifact->_version != module_version || module_function_record(*artifact, entry_section_name) ||
+						!module_function_record(*artifact, module_initializer_section_name))
 						throw std::runtime_error("invalid or unsupported remote xlang library module");
-					if (!artifact->_import.modules.empty())
-						throw std::runtime_error("remote binary modules with external module dependencies are unsupported");
+					if (decoded_size > 4 * module::max_file_size - _remote_decoded_size)
+						throw std::runtime_error("remote binary module graph exceeds 64 MiB");
+					_remote_decoded_size += decoded_size;
 					for (const auto &entry : artifact->_custom.entries)
 						if (entry.name == foreign_functions_section_name || entry.name == static_foreign_functions_section_name)
 							throw std::runtime_error("remote binary modules cannot bind native libraries");
-					const auto identity = downloaded.url + "\n" + digest;
+					if (!read_embedded_import_paths(*artifact).empty() || !read_embedded_libraries(*artifact).empty())
+						throw std::runtime_error("remote binary modules must publish their library dependency files separately");
+					auto identity = downloaded.url + "\n" + digest;
+					embedded_import_paths paths;
+					const auto requirements = read_version_requirements(*artifact);
+					for (const auto &entry : artifact->_import.modules)
+					{
+						const auto &dependency = artifact->_string.strings.at(entry.name);
+						relative_module_path(dependency);
+						const auto &child = download_library(dependency, downloaded.url, depth + 1);
+						const auto version = read_library_version(*child.artifact);
+						const auto [first, last] = requirements.equal_range(dependency);
+						for (auto required = first; required != last; ++required)
+							if (!library_version_matches(version, required->second))
+								throw std::runtime_error("remote binary dependency '" + dependency + "' requires version '" +
+									required->second + "', found '" + (version.empty() ? "unversioned" : version) + "'");
+						const auto basename = child.name.substr(child.name.rfind('/') + 1);
+						paths.emplace(dependency, basename);
+						identity += "\n" + basename;
+					}
+					write_embedded_import_paths(*artifact, paths);
+					auto payload = paths.empty() ? std::move(downloaded.bytes) : module::save_to_memory(*artifact);
+					if (payload.size() > module::max_file_size - _embedded_size)
+						throw std::runtime_error("embedded remote binary modules exceed 16 MiB");
 					const auto name = ".xlang-embedded/" + sha256(std::as_bytes(std::span(identity))) + ".xmod";
-					_embedded_size += downloaded.bytes.size();
-					_embedded.emplace(name, std::move(downloaded.bytes));
+					_embedded_size += payload.size();
+					_embedded.emplace(name, std::move(payload));
+					_embedded_artifacts.emplace((_module_directory / utf8_path(name)).lexically_normal(), artifact);
 					known = _remote_libraries.emplace(address, remote_library{name, digest, std::move(artifact)}).first;
 					_remote_libraries.try_emplace(downloaded.url, known->second);
 				}
+				_remote_visiting.erase(address);
+				if (redirected_request)
+					_remote_visiting.erase(downloaded.url);
 			}
 			const auto &library = known->second;
 			if ((!expected.empty() && expected != library.digest) || (!package_hash.empty() && package_hash != library.digest))
 				throw std::runtime_error("remote binary module SHA-256 mismatch");
+			return library;
+		}
+
+		source_module::binary_import load_remote_library(std::string_view reference, std::string_view base, std::size_t depth,
+			std::string_view version, std::string_view package_version, const std::optional<std::string> &hash,
+			std::string_view package_hash = {})
+		{
+			const auto expected = hash ? sha256_constraint(*hash) : std::string{};
+			const auto &library = download_library(reference, base, depth, expected, package_hash);
 			return load_library(_module_directory / utf8_path(library.name), depth, library.artifact.get(), version, package_version);
 		}
 
@@ -273,7 +329,7 @@ namespace
 			const auto index = _sources.size();
 			library.template_scope = index;
 			_sources.push_back({.program = program, .embedded = true});
-			resolve_imports(index, path, {}, depth);
+			resolve_imports(index, path, {}, depth, library.embedded_paths);
 			auto self = std::make_shared<import_node>(1, 1);
 			self->import_type = import_t::module_;
 			self->source = runtime_path;
@@ -356,7 +412,8 @@ namespace
 			return index;
 		}
 
-		void resolve_imports(std::size_t index, const std::filesystem::path &path, std::string_view url, std::size_t depth)
+		void resolve_imports(std::size_t index, const std::filesystem::path &path, std::string_view url, std::size_t depth,
+			const embedded_import_paths &embedded_paths = {})
 		{
 			const auto program = _sources[index].program;
 			const auto name = program->path();
@@ -380,9 +437,11 @@ namespace
 						const auto remote_binary = remote || import->source.find("://") != std::string::npos;
 						if (import->hash && !remote_binary)
 							throw std::runtime_error("hash constraints require a remote binary module or URL package");
+						const auto embedded = embedded_paths.find(import->source);
 						auto dependency = remote_binary
 							? load_remote_library(import->source, url, depth + 1, import->version, {}, import->hash)
-							: load_library((path.parent_path() / relative_module_path(import->source)).lexically_normal(),
+							: load_library((path.parent_path() / relative_module_path(
+								embedded == embedded_paths.end() ? import->source : embedded->second)).lexically_normal(),
 								depth + 1, nullptr, import->version);
 						if (dependency.template_scope)
 							_sources[index].dependencies.emplace(import->alias, *dependency.template_scope);
@@ -455,15 +514,12 @@ namespace
 
 		std::map<std::string, std::size_t> _locations;
 		std::set<std::size_t> _visiting;
-		struct remote_library
-		{
-			std::string name;
-			std::string digest;
-			std::shared_ptr<module> artifact;
-		};
 		embedded_libraries &_embedded;
 		std::size_t _embedded_size = 0;
+		std::size_t _remote_decoded_size = 0;
 		std::map<std::string, remote_library> _remote_libraries;
+		std::map<std::filesystem::path, std::shared_ptr<module>> _embedded_artifacts;
+		std::set<std::string> _remote_visiting;
 		const module_environment *_environment;
 		build_fingerprint *_fingerprint;
 		bool _export_templates;

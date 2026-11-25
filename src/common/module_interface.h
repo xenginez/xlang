@@ -1,5 +1,7 @@
 #pragma once
 
+#include "embedded_library.h"
+
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -191,6 +193,8 @@ namespace x
 		std::optional<module_signature> function_signature(std::uint32_t index);
 		std::optional<module_global_signature> global_signature(std::uint32_t index);
 		module_library_interface exports();
+		std::filesystem::path dependency_path(std::string_view name) const;
+		bool has_embedded_path(std::string_view name) const { return _embedded_paths.contains(name); }
 
 	private:
 		enum class state { unread, visiting, complete };
@@ -232,6 +236,7 @@ namespace x
 		const module &_module;
 		module_type_pool &_pool;
 		std::filesystem::path _file;
+		embedded_import_paths _embedded_paths;
 		std::vector<cache_entry> _cache;
 		std::map<std::uint32_t, enum_contract> _enums;
 		std::map<std::uint32_t, object_record> _objects;
