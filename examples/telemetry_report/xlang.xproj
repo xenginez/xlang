@@ -1,0 +1,9 @@
+[project]
+name = "telemetry-report"
+version = "1.0.0"
+
+[build]
+output = "../../build/examples/telemetry/telemetry_report.xmod"
+
+[dependencies]
+metrics = { path = "metrics/xlang.xproj", version = "1.0.0" }

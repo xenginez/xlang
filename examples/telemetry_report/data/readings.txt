@@ -1,0 +1,10 @@
+# sensor | temperature in degrees Celsius
+north | 18
+south | 32
+north | 22
+east | -2
+south | 29
+north | 35
+missing separator
+east | 6
+south | not-a-number

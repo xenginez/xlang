@@ -1,0 +1,7 @@
+[project]
+name = "telemetry-metrics"
+version = "1.0.0"
+
+[build]
+type = "library"
+output = "../../../build/examples/telemetry/lib/metrics.xmod"

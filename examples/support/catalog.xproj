@@ -1,0 +1,9 @@
+[project]
+name = "example-catalog"
+version = "1.0.0"
+sources = "."
+root = "catalog.x"
+
+[build]
+type = "library"
+output = "../../build/examples/deps/catalog.xmod"

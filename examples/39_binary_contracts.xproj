@@ -1,0 +1,10 @@
+[project]
+name = "binary-contracts"
+sources = "."
+root = "39_binary_contracts.x"
+
+[build]
+output = "../build/examples/39_binary_contracts.xmod"
+
+[dependencies]
+catalog = { path = "support/catalog.xproj", version = "1.0.0" }
