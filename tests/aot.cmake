@@ -73,7 +73,10 @@ func readSecond() -> int32 { return second; }
 func main() -> int32 { return first; }
 ]=])
 file(WRITE "${work}/unsupported.x" [=[
-func main() -> int32 { var items: int32[][] = [[42]]; return items[0][0]; }
+class Box {
+	public func value() -> int32 { return 42; }
+}
+func main() -> int32 { return (new Box()).value(); }
 ]=])
 file(WRITE "${work}/arrays.x" [=[
 var shared = [0, 0];
@@ -105,6 +108,33 @@ func main() -> int32 {
 ]=])
 file(WRITE "${work}/array-failure.x" [=[
 func main() -> int32 { var items = [42]; return items[-1]; }
+]=])
+file(WRITE "${work}/aggregates.x" [=[
+struct Entry { label: string; data: int32[][]; }
+struct Batch { entry: Entry; enabled: bool; }
+var row = [40];
+var matrix = [row, row];
+var shared = [Batch(Entry("原始", matrix), true)];
+func create(input: int32[][]) -> Batch {
+	var other = new int32[][](2);
+	other[0] = input[0];
+	other[1] = input[1];
+	other[0][0] += 2;
+	var result = Batch(Entry("更" + "新", other), true);
+	shared[0] = result;
+	return result;
+}
+func main() -> int32 {
+	var result = create(matrix);
+	if (result != shared[0] || result != Batch(Entry("更新", result.entry.data), true)) { return 2; }
+	if (result == Batch(Entry("更新", matrix), true)) { return 3; }
+	if (result == Batch(Entry("原始", result.entry.data), true)) { return 6; }
+	if (result.entry.data[0] != result.entry.data[1] || matrix[1][0] != 42) { return 4; }
+	var entry = result.entry;
+	entry.label = "副本";
+	if (result.entry.label != "更新" || entry.label != "副本") { return 5; }
+	return result.entry.data[1][0];
+}
 ]=])
 file(WRITE "${work}/tuples.x" [=[
 struct Point { x: int32; label: string; offset: float64; }
@@ -162,10 +192,11 @@ run(0 "^$" "${XC}" --aot floating.x)
 run(0 "^$" "${XC}" --aot strings.x)
 run(0 "^$" "${XC}" --aot arrays.x)
 run(0 "^$" "${XC}" --aot array-failure.x)
+run(0 "^$" "${XC}" --aot aggregates.x)
 run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
 run(0 "^$" "${XC}" --aot uninitialized.x)
-run(1 "unsupported native bytecode" "${XC}" --aot unsupported.x)
+run(1 "unsupported native function signature" "${XC}" --aot unsupported.x)
 if(EXISTS "${work}/unsupported.${object_ext}")
 	message(FATAL_ERROR "An unsupported program produced a native object")
 endif()
@@ -173,7 +204,7 @@ endif()
 set(link_project [=[
 cmake_minimum_required(VERSION 3.14)
 project(xlang_native_fixture C)
-foreach(name IN ITEMS program binary floating strings arrays array-failure tuples failure uninitialized)
+foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates tuples failure uninitialized)
 	set_source_files_properties("${name}.@object_ext@" PROPERTIES EXTERNAL_OBJECT TRUE)
 	add_executable(${name} "${name}.@object_ext@")
 	set_target_properties(${name} PROPERTIES LINKER_LANGUAGE C)
@@ -197,6 +228,7 @@ file(READ "${work}/linked/floating-${CONFIG}.txt" floating)
 file(READ "${work}/linked/strings-${CONFIG}.txt" strings)
 file(READ "${work}/linked/arrays-${CONFIG}.txt" arrays)
 file(READ "${work}/linked/array-failure-${CONFIG}.txt" array_failure)
+file(READ "${work}/linked/aggregates-${CONFIG}.txt" aggregates)
 file(READ "${work}/linked/tuples-${CONFIG}.txt" tuples)
 file(READ "${work}/linked/failure-${CONFIG}.txt" failure)
 file(READ "${work}/linked/uninitialized-${CONFIG}.txt" uninitialized)
@@ -208,6 +240,7 @@ run(42 "^$" "${strings}")
 unset(expected_output)
 run(42 "^$" "${arrays}")
 run(1 "^$" "${array_failure}")
+run(42 "^$" "${aggregates}")
 run(42 "^$" "${tuples}")
 run(1 "^$" "${failure}")
 run(1 "^$" "${uninitialized}")

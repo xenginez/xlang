@@ -2915,6 +2915,11 @@ namespace
 			jit_aggregate_view view{};
 		};
 
+		static bool jit_reference_type(std::uint64_t type)
+		{
+			return type == static_cast<std::uint64_t>(basetype_t::string_) || type >= jit_array_type_base;
+		}
+
 		static void release_jit_value(jit_value item)
 		{
 			const auto address = static_cast<std::uintptr_t>(item.bits);
@@ -2929,7 +2934,7 @@ namespace
 				auto *view = reinterpret_cast<jit_aggregate_view *>(address);
 				if (view->references != jit_string_view::borrowed && --view->references == 0)
 				{
-					if (item.type >= jit_tuple_type_base || view->element_type == static_cast<std::uint64_t>(basetype_t::string_))
+					if (item.type >= jit_tuple_type_base || jit_reference_type(view->element_type))
 						for (std::uint64_t i = 0; i < view->size; ++i)
 							release_jit_value(view->data[i]);
 					std::free(view);
@@ -2945,7 +2950,7 @@ namespace
 			~jit_inputs()
 			{
 				for (const auto &[array, snapshot] : arrays)
-					if (snapshot.view.modified && snapshot.view.element_type == static_cast<std::uint64_t>(basetype_t::string_))
+					if (snapshot.view.modified && jit_reference_type(snapshot.view.element_type))
 						for (const auto element : snapshot.elements)
 							release_jit_value(element);
 			}
@@ -2994,7 +2999,7 @@ namespace
 				}
 				return {reinterpret_cast<std::uintptr_t>(&snapshot.view), static_cast<std::uint64_t>(basetype_t::string_)};
 			}
-			const auto aggregate = [&](auto reference, auto &snapshots, std::uint64_t tag, basetype_t element_type) {
+			const auto aggregate = [&](auto reference, auto &snapshots, std::uint64_t tag, std::uint64_t element_type) {
 				const auto [stored, inserted] = snapshots.try_emplace(reference);
 				auto &snapshot = stored->second;
 				if (inserted)
@@ -3004,14 +3009,19 @@ namespace
 					for (const auto &element : elements)
 						snapshot.elements.push_back(encode_jit_value(element, inputs));
 					snapshot.view = {.size = elements.size(), .data = snapshot.elements.data(),
-						.element_type = static_cast<std::uint64_t>(element_type), .origin = &stored->first};
+						.element_type = element_type, .origin = &stored->first};
 				}
 				return jit_value{reinterpret_cast<std::uintptr_t>(&snapshot.view), tag + reference->type_index};
 			};
 			if (const auto *array = std::get_if<array_ref>(&input))
-				return aggregate(*array, inputs.arrays, jit_array_type_base, (*array)->element_type.base);
+			{
+				const auto &element = (*array)->element_type;
+				const auto tag = element.array_index ? jit_array_type_base + *element.array_index :
+					element.tuple_index ? jit_tuple_type_base + *element.tuple_index : static_cast<std::uint64_t>(element.base);
+				return aggregate(*array, inputs.arrays, jit_array_type_base, tag);
+			}
 			if (const auto *tuple = std::get_if<tuple_ref>(&input))
-				return aggregate(*tuple, inputs.tuples, jit_tuple_type_base, basetype_t::void_);
+				return aggregate(*tuple, inputs.tuples, jit_tuple_type_base, static_cast<std::uint64_t>(basetype_t::void_));
 			return {std::get<bool>(input), static_cast<std::uint64_t>(basetype_t::bool_)};
 		}
 
@@ -3119,7 +3129,8 @@ namespace
 					invalid("cannot write standard output");
 			};
 			if (!native_required && (status == jit_status::stack_limit || status == jit_status::string_limit ||
-				status == jit_status::output_limit || status == jit_status::array_limit || status == jit_status::tuple_limit))
+				status == jit_status::output_limit || status == jit_status::array_limit || status == jit_status::tuple_limit ||
+				status == jit_status::comparison_limit))
 				return false;
 			if (status != jit_status::success)
 				write_output();
@@ -3146,8 +3157,10 @@ namespace
 			case jit_status::negative_array_length: invalid("array length cannot be negative");
 			case jit_status::array_limit: invalid("array allocation limit exceeded");
 			case jit_status::array_bounds: invalid("array index out of bounds");
+			case jit_status::uninitialized_array_element: invalid("read of uninitialized array element");
 			case jit_status::tuple_limit: invalid("tuple allocation limit exceeded");
 			case jit_status::tuple_bounds: invalid("invalid tuple element index");
+			case jit_status::comparison_limit: invalid("native aggregate comparison limit exceeded");
 			default:
 			{
 				const auto code = static_cast<std::uint32_t>(status);

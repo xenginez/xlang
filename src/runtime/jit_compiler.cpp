@@ -270,6 +270,10 @@ namespace
 			guard(compare(LLVMIntUGE, limit, constant(_i32, count)), jit_status::stack_limit);
 			_remaining_slots = LLVMBuildSub(builder(), limit, constant(_i32, count), "");
 			_slots = LLVMBuildArrayAlloca(builder(), _slot_type, constant(_i32, count), "slots");
+			if (_support.tuple_equals && std::ranges::any_of(instructions, [](const auto &instruction) {
+				return instruction.opcode == op::eq_ || instruction.opcode == op::ne_;
+			}))
+				_comparison_budget = LLVMBuildAlloca(builder(), _i64, "comparison.budget");
 			if (_support.assign)
 			{
 				for (std::uint32_t i = 0; i < count; ++i)
@@ -703,8 +707,13 @@ namespace
 						compare(LLVMIntUGE, type, constant(_i64, jit_tuple_type_base)), "");
 					LLVMBuildCondBr(builder(), tuples, tuple, other);
 					at(tuple);
-					LLVMValueRef args[] = {payload(left), payload(right)};
-					tuple_result = LLVMBuildCall2(builder(), _support.comparison_type, _support.tuple_equals, args, 2, "");
+					LLVMBuildStore(builder(), constant(_i64, native_aggregate_slot_limit), _comparison_budget);
+					LLVMValueRef args[] = {payload(left), payload(right), _comparison_budget};
+					const auto status = LLVMBuildCall2(builder(), LLVMGlobalGetValueType(_support.tuple_equals),
+						_support.tuple_equals, args, 3, "");
+					guard(compare(LLVMIntULT, status, constant(_i32, 2)), jit_status::comparison_limit);
+					tuple_result = compare(LLVMIntEQ, status, constant(_i32, 1));
+					tuple = LLVMGetInsertBlock(builder());
 					LLVMBuildBr(builder(), joined);
 					at(other);
 				}
@@ -830,7 +839,9 @@ namespace
 			case op::ldelem_:
 			{
 				const auto element = array_element(array(load(top - 2)), load(top - 1));
-				store(top - 2, LLVMBuildLoad2(builder(), _slot_type, element, ""));
+				const auto value = LLVMBuildLoad2(builder(), _slot_type, element, "");
+				guard(compare(LLVMIntNE, type_tag(value), tag(basetype_t::void_)), jit_status::uninitialized_array_element);
+				store(top - 2, value);
 				break;
 			}
 			case op::stelem_:
@@ -992,6 +1003,7 @@ namespace
 		LLVMValueRef _function;
 		LLVMValueRef _slots;
 		LLVMValueRef _remaining_slots;
+		LLVMValueRef _comparison_budget = nullptr;
 		LLVMBasicBlockRef _cleanup = nullptr;
 		LLVMValueRef _exit_status = nullptr;
 		std::vector<LLVMBasicBlockRef> _blocks;
@@ -1028,62 +1040,85 @@ namespace
 		return std::nullopt;
 	}
 
-	std::optional<basetype_t> native_array_element(const module &source, std::uint32_t index)
+	class native_types
 	{
-		const auto *array = std::get_if<module::type_section::array_type>(&source._type.entries.at(index).info);
-		if (array && array->dimensions == 1)
-			return scalar_type(source, array->type_index);
-		return {};
-	}
-
-	std::optional<std::vector<basetype_t>> native_tuple_fields(const module &source, std::uint32_t index)
-	{
-		const auto &type = source._type.entries.at(index).info;
-		const std::vector<std::uint32_t> *fields = nullptr;
-		if (const auto *tuple = std::get_if<module::type_section::tuple_type>(&type))
-			fields = &tuple->element_types;
-		else if (const auto *structure = std::get_if<module::type_section::struct_type>(&type))
-			fields = &structure->element_types;
-		if (!fields || fields->size() > 1024)
-			return {};
-		std::vector<basetype_t> result;
-		result.reserve(fields->size());
-		for (const auto index : *fields)
+		struct layout
 		{
-			const auto field = scalar_type(source, index);
-			if (!field)
-				return {};
-			result.push_back(*field);
+			std::optional<basetype_t> type;
+			std::vector<basetype_t> elements;
+			std::uint32_t depth = 0;
+			bool visiting = false;
+		};
+
+	public:
+		explicit native_types(const module &source) : _source(source), _layouts(source._type.entries.size()) {}
+
+		const layout &get(std::uint32_t index, std::uint32_t level = 0)
+		{
+			auto &result = _layouts.at(index);
+			if (result.visiting || level > max_inheritance_depth)
+				throw std::runtime_error("unsupported native aggregate nesting");
+			if (result.depth != 0)
+				return result;
+			result.depth = 1;
+			if (const auto scalar = scalar_type(_source, index))
+			{
+				result.type = scalar;
+				return result;
+			}
+
+			const auto &info = _source._type.entries[index].info;
+			std::span<const std::uint32_t> elements;
+			auto tag = native_tuple_type(index);
+			if (const auto *array = std::get_if<module::type_section::array_type>(&info); array && array->dimensions == 1)
+			{
+				elements = std::span(&array->type_index, 1);
+				tag = native_array_type(index);
+			}
+			else if (const auto *tuple = std::get_if<module::type_section::tuple_type>(&info))
+				elements = tuple->element_types;
+			else if (const auto *record = std::get_if<module::type_section::struct_type>(&info))
+				elements = record->element_types;
+			if (elements.empty() || elements.size() > 1024)
+				return result;
+
+			result.visiting = true;
+			for (const auto element : elements)
+			{
+				const auto &child = get(element, level + 1);
+				if (!child.type)
+					break;
+				result.depth = std::max(result.depth, child.depth + 1);
+				result.elements.push_back(*child.type);
+			}
+			result.visiting = false;
+			if (result.depth > max_inheritance_depth + 1)
+				throw std::runtime_error("unsupported native aggregate nesting");
+			if (result.elements.size() == elements.size())
+				result.type = tag;
+			return result;
 		}
-		return result;
-	}
 
-	std::optional<basetype_t> native_value_type(const module &source, std::uint32_t index)
-	{
-		if (const auto type = scalar_type(source, index))
-			return *type;
-		if (native_array_element(source, index))
-			return native_array_type(index);
-		if (native_tuple_fields(source, index))
-			return native_tuple_type(index);
-		return {};
-	}
+		basetype_t signature_type(std::uint32_t index)
+		{
+			if (const auto type = get(index).type)
+				return *type;
+			throw std::runtime_error("unsupported native function signature");
+		}
 
-	basetype_t signature_type(const module &source, std::uint32_t index)
-	{
-		if (const auto type = native_value_type(source, index))
-			return *type;
-		throw std::runtime_error("unsupported native function signature");
-	}
+	private:
+		const module &_source;
+		std::vector<layout> _layouts;
+	};
 
-	std::optional<basetype_t> native_global_type(const module &source, const module::global_section::entry &entry)
+	std::optional<basetype_t> native_global_type(native_types &types, const module::global_section::entry &entry)
 	{
 		if (entry.is_thread || entry.data_index != no_module_index)
 			return std::nullopt;
-		return native_value_type(source, entry.type_index);
+		return types.get(entry.type_index).type;
 	}
 
-	bytecode_function read_bytecode_function(const module &source, std::uint32_t index)
+	bytecode_function read_bytecode_function(const module &source, native_types &types, std::uint32_t index)
 	{
 		const auto &entry = source._function.entries.at(index);
 		const auto &signature = std::get<module::type_section::function_type>(source._type.entries.at(entry.type_index).info);
@@ -1091,9 +1126,9 @@ namespace
 			throw std::runtime_error("unsupported native function signature");
 		bytecode_function function;
 		for (auto parameter : signature.params)
-			function.parameters.push_back(signature_type(source, parameter));
+			function.parameters.push_back(types.signature_type(parameter));
 		if (!signature.results.empty())
-			function.result = signature_type(source, signature.results.front());
+			function.result = types.signature_type(signature.results.front());
 		const auto &code = source._code.entries.at(entry.code_index).code;
 		int position = module::read_u32(code, 0, function.locals);
 		while (position < static_cast<int>(code.size()))
@@ -1105,24 +1140,24 @@ namespace
 			auto extra = instruction.extra;
 			if (instruction.op == op::newarr_)
 			{
-				const auto element = native_array_element(source, instruction.operand);
-				if (!element)
+				const auto &array = types.get(instruction.operand);
+				if (!array.type || !is_native_array(*array.type))
 					throw std::runtime_error("unsupported native bytecode for array element type");
-				extra = static_cast<std::uint32_t>(*element);
+				extra = static_cast<std::uint32_t>(array.elements.front());
 			}
 			else if (instruction.op == op::newtuple_)
 			{
-				const auto fields = native_tuple_fields(source, instruction.operand);
-				if (!fields)
+				const auto &tuple = types.get(instruction.operand);
+				if (!tuple.type || !is_native_tuple(*tuple.type))
 					throw std::runtime_error("unsupported native bytecode for tuple field type");
-				extra = static_cast<std::uint32_t>(fields->size());
+				extra = static_cast<std::uint32_t>(tuple.elements.size());
 			}
 			function.instructions.push_back({offset, instruction.op, instruction.operand, extra, instruction.literal});
 		}
 		return function;
 	}
 
-	std::vector<std::optional<bytecode_function>> read_call_graph(const module &source, std::uint32_t entry)
+	std::vector<std::optional<bytecode_function>> read_call_graph(const module &source, native_types &types, std::uint32_t entry)
 	{
 		std::vector<std::optional<bytecode_function>> functions(source._function.entries.size());
 		std::vector<std::uint32_t> pending{entry};
@@ -1131,7 +1166,7 @@ namespace
 			const auto index = pending[i];
 			if (functions.at(index))
 				continue;
-			functions[index] = read_bytecode_function(source, index);
+			functions[index] = read_bytecode_function(source, types, index);
 			for (const auto &instruction : functions[index]->instructions)
 				if (instruction.opcode == op::call_)
 					pending.push_back(instruction.operand);
@@ -1219,8 +1254,9 @@ namespace
 		at(elements);
 		const auto element_type = load(i64, LLVMBuildStructGEP2(builder, strings.aggregate_descriptor, object, 3, ""));
 		const auto clean_elements = block(adjust, "clean.elements");
-		const auto owns_references = LLVMBuildOr(builder, is_tuple,
-			cmp(LLVMIntEQ, element_type, c64(static_cast<std::uint64_t>(basetype_t::string_))), "");
+		const auto owns_references = LLVMBuildOr(builder, is_tuple, LLVMBuildOr(builder,
+			cmp(LLVMIntEQ, element_type, c64(static_cast<std::uint64_t>(basetype_t::string_))),
+			cmp(LLVMIntUGE, element_type, c64(jit_array_type_base)), ""), "");
 		LLVMBuildCondBr(builder, owns_references, clean_elements, free_memory);
 		at(clean_elements);
 		call(strings.clean, {load(pointer, field(object, 1)), LLVMBuildTrunc(builder, size, i32, ""), used});
@@ -1362,7 +1398,9 @@ namespace
 		LLVMBuildStore(builder, live, usage);
 		const auto is_string = cmp(LLVMIntEQ, type, c64(static_cast<std::uint64_t>(basetype_t::string_)));
 		const auto bits = LLVMBuildSelect(builder, is_string, LLVMConstPtrToInt(empty_string, i64), c64(0), "");
-		const auto initial = LLVMBuildInsertValue(builder, LLVMBuildInsertValue(builder, LLVMConstNull(slot), bits, 0, ""), type, 1, "");
+		const auto initial_type = LLVMBuildSelect(builder, cmp(LLVMIntUGE, type, c64(jit_array_type_base)),
+			c64(static_cast<std::uint64_t>(basetype_t::void_)), type, "");
+		const auto initial = LLVMBuildInsertValue(builder, LLVMBuildInsertValue(builder, LLVMConstNull(slot), bits, 0, ""), initial_type, 1, "");
 		LLVMBuildCondBr(builder, empty, done, loop);
 		at(loop);
 		auto index = LLVMBuildPhi(builder, i64, "index");
@@ -1382,10 +1420,12 @@ namespace
 	{
 		const auto i64 = LLVMInt64TypeInContext(context);
 		const auto f64 = LLVMDoubleTypeInContext(context);
-		const auto boolean = LLVMInt1TypeInContext(context);
+		const auto i32 = LLVMInt32TypeInContext(context);
 		const auto pointer = LLVMPointerTypeInContext(context, 0);
 		const auto slot = slot_type(context);
-		const auto equals = LLVMAddFunction(module, "xlang_native_tuple_equal", support.comparison_type);
+		LLVMTypeRef params[] = {i64, i64, pointer};
+		const auto comparison_type = LLVMFunctionType(i32, params, 3, false);
+		const auto equals = LLVMAddFunction(module, "xlang_native_tuple_equal", comparison_type);
 		LLVMSetLinkage(equals, LLVMInternalLinkage);
 		support.tuple_equals = equals;
 		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> owner(
@@ -1398,16 +1438,22 @@ namespace
 		const auto entry = block("entry");
 		const auto layout = block("layout");
 		const auto loop = block("compare.fields");
+		const auto budget = block("check.budget");
 		const auto field = block("field");
 		const auto compare_value = block("compare.value");
 		const auto text = block("string.field");
+		const auto non_text = block("non.string.field");
+		const auto tuple = block("tuple.field");
+		const auto nested_compare = block("compare.nested");
 		const auto scalar = block("scalar.field");
 		const auto advance = block("next.field");
 		const auto equal = block("equal");
 		const auto different = block("different");
+		const auto limit = block("limit");
 		at(entry);
 		const auto left_bits = LLVMGetParam(equals, 0);
 		const auto right_bits = LLVMGetParam(equals, 1);
+		const auto remaining = LLVMGetParam(equals, 2);
 		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, left_bits, right_bits), equal, layout);
 		at(layout);
 		const auto left = LLVMBuildIntToPtr(builder, left_bits, pointer, "");
@@ -1421,8 +1467,14 @@ namespace
 		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, count, descriptor(right, 0, i64)), loop, different);
 		at(loop);
 		auto index = LLVMBuildPhi(builder, i64, "index");
-		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, index, count), equal, field);
+		const auto last_left = LLVMBuildPhi(builder, i64, "last.left.tuple");
+		const auto last_right = LLVMBuildPhi(builder, i64, "last.right.tuple");
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, index, count), equal, budget);
+		at(budget);
+		const auto available = LLVMBuildLoad2(builder, i64, remaining, "");
+		LLVMBuildCondBr(builder, cmp(LLVMIntNE, available, c64(0)), field, limit);
 		at(field);
+		LLVMBuildStore(builder, LLVMBuildSub(builder, available, c64(1), ""), remaining);
 		const auto read = [&](LLVMValueRef data) {
 			return LLVMBuildLoad2(builder, slot, LLVMBuildInBoundsGEP2(builder, slot, data, &index, 1, ""), "");
 		};
@@ -1434,11 +1486,23 @@ namespace
 		at(compare_value);
 		const auto a = LLVMBuildExtractValue(builder, lhs, 0, "");
 		const auto b = LLVMBuildExtractValue(builder, rhs, 0, "");
-		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, type, c64(static_cast<std::uint64_t>(basetype_t::string_))), text, scalar);
+		const auto is_tuple = cmp(LLVMIntUGE, type, c64(jit_tuple_type_base));
+		LLVMBuildCondBr(builder, cmp(LLVMIntEQ, type, c64(static_cast<std::uint64_t>(basetype_t::string_))), text, non_text);
 		at(text);
 		LLVMValueRef args[] = {a, b};
 		const auto same = LLVMBuildCall2(builder, support.comparison_type, support.equals, args, 2, "");
 		LLVMBuildCondBr(builder, same, advance, different);
+		at(non_text);
+		LLVMBuildCondBr(builder, is_tuple, tuple, scalar);
+		at(tuple);
+		const auto repeated = LLVMBuildAnd(builder, cmp(LLVMIntEQ, a, last_left), cmp(LLVMIntEQ, b, last_right), "");
+		LLVMBuildCondBr(builder, repeated, advance, nested_compare);
+		at(nested_compare);
+		LLVMValueRef nested_args[] = {a, b, remaining};
+		const auto nested = LLVMBuildCall2(builder, comparison_type, equals, nested_args, 3, "");
+		const auto branch = LLVMBuildSwitch(builder, nested, limit, 2);
+		LLVMAddCase(branch, LLVMConstInt(i32, 0, false), different);
+		LLVMAddCase(branch, LLVMConstInt(i32, 1, false), advance);
 		at(scalar);
 		const auto floating = LLVMBuildAnd(builder, cmp(LLVMIntUGE, type, c64(static_cast<std::uint64_t>(basetype_t::float16_))),
 			cmp(LLVMIntULE, type, c64(static_cast<std::uint64_t>(basetype_t::float64_))), "");
@@ -1446,14 +1510,23 @@ namespace
 		LLVMBuildCondBr(builder, LLVMBuildSelect(builder, floating, numbers, cmp(LLVMIntEQ, a, b), ""), advance, different);
 		at(advance);
 		const auto next = LLVMBuildAdd(builder, index, c64(1), "");
+		// Shared fields can reference the same nested tuple pair multiple times.
+		const auto next_left = LLVMBuildSelect(builder, is_tuple, a, last_left, "");
+		const auto next_right = LLVMBuildSelect(builder, is_tuple, b, last_right, "");
 		LLVMBuildBr(builder, loop);
 		LLVMValueRef indices[] = {c64(0), next};
+		LLVMValueRef left_pairs[] = {c64(0), next_left};
+		LLVMValueRef right_pairs[] = {c64(0), next_right};
 		LLVMBasicBlockRef previous[] = {layout, advance};
 		LLVMAddIncoming(index, indices, previous, 2);
+		LLVMAddIncoming(last_left, left_pairs, previous, 2);
+		LLVMAddIncoming(last_right, right_pairs, previous, 2);
 		at(equal);
-		LLVMBuildRet(builder, LLVMConstInt(boolean, 1, false));
+		LLVMBuildRet(builder, LLVMConstInt(i32, 1, false));
 		at(different);
-		LLVMBuildRet(builder, LLVMConstNull(boolean));
+		LLVMBuildRet(builder, LLVMConstNull(i32));
+		at(limit);
+		LLVMBuildRet(builder, LLVMConstInt(i32, 2, false));
 	}
 
 	jit_status append_native_output(std::string *output, std::uint64_t bits, std::uint32_t newline) noexcept
@@ -1534,7 +1607,7 @@ namespace
 	}
 
 	native_support declare_native_support(LLVMContextRef context, LLVMModuleRef module, const x::module &source,
-		const std::vector<std::optional<bytecode_function>> &functions, bool jit)
+		native_types &types, const std::vector<std::optional<bytecode_function>> &functions, bool jit)
 	{
 		const auto i8 = LLVMInt8TypeInContext(context);
 		const auto i64 = LLVMInt64TypeInContext(context);
@@ -1560,7 +1633,9 @@ namespace
 			{
 				uses_tuples |= is_native_tuple(function->result) || std::ranges::any_of(function->parameters, is_native_tuple);
 				for (const auto &instruction : function->instructions)
-					if (instruction.opcode == op::concat_str_)
+					if (instruction.opcode == op::ldelem_ || instruction.opcode == op::ldtuple_)
+						uses_tuples = true;
+					else if (instruction.opcode == op::concat_str_)
 						uses_concat = true;
 					else if (instruction.opcode == op::newarr_)
 						uses_arrays = true;
@@ -1572,12 +1647,12 @@ namespace
 						uses_tuples = true;
 						if (strings.tuple_fields.empty())
 							strings.tuple_fields.resize(source._type.entries.size());
-						strings.tuple_fields[instruction.operand] = *native_tuple_fields(source, instruction.operand);
+						strings.tuple_fields[instruction.operand] = types.get(instruction.operand).elements;
 					}
 					else if ((instruction.opcode == op::ldglobal_ || instruction.opcode == op::stglobal_) &&
 						instruction.operand < source._global.entries.size())
 					{
-						const auto type = native_global_type(source, source._global.entries[instruction.operand]);
+						const auto type = native_global_type(types, source._global.entries[instruction.operand]);
 						uses_tuples |= type && is_native_tuple(*type);
 					}
 					else if (output_newline(instruction))
@@ -1735,7 +1810,8 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 		throw std::runtime_error("native compilation requires an application without binary module imports");
 
 	const auto names = module_function_names(source);
-	const auto functions = read_call_graph(source, *entry);
+	native_types types(source);
+	const auto functions = read_call_graph(source, types, *entry);
 	const auto &entry_signature = *functions[*entry];
 	if (!entry_signature.parameters.empty() ||
 		(entry_signature.result != basetype_t::int32_ && entry_signature.result != basetype_t::void_))
@@ -1778,7 +1854,7 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 	for (std::size_t i = 0; i < globals.size(); ++i)
 	{
 		const auto &entry = source._global.entries[i];
-		if (const auto type = native_global_type(source, entry))
+		if (const auto type = native_global_type(types, entry))
 		{
 			const auto name = "xlang_global_" + std::to_string(i);
 			const auto storage = LLVMAddGlobal(module.get(), slot, name.c_str());
@@ -1789,7 +1865,7 @@ std::vector<std::byte> x::emit_native_object(const module &source)
 	}
 
 	const auto calls = declare_call_graph(context.get(), module.get(), functions);
-	const auto strings = declare_native_support(context.get(), module.get(), source, functions, false);
+	const auto strings = declare_native_support(context.get(), module.get(), source, types, functions, false);
 	if (const auto unsupported = emit_call_graph(context.get(), functions, calls, strings, globals))
 		throw std::runtime_error("unsupported native bytecode in function '" + std::string(names[*unsupported]) + "'");
 	define_main(context.get(), module.get(), calls[*entry], globals, strings);
@@ -1862,10 +1938,11 @@ x::jit_compiler::jit_compiler() : _state(std::make_unique<state>())
 
 x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 {
+	native_types types(source);
 	std::vector<std::optional<bytecode_function>> functions;
 	try
 	{
-		functions = read_call_graph(source, id);
+		functions = read_call_graph(source, types, id);
 	}
 	catch (const std::runtime_error &)
 	{
@@ -1894,13 +1971,13 @@ x::jit_entry x::jit_compiler::compile(const module &source, std::uint32_t id)
 					if (slot.argument != no_module_index)
 						continue;
 					const auto &entry = source._global.entries[index];
-					const auto type = native_global_type(source, entry);
+					const auto type = native_global_type(types, entry);
 					if (!type)
 						return {};
 					slot = {nullptr, *type, entry.is_mutable, static_cast<std::uint32_t>(compiled.globals.size())};
 					compiled.globals.push_back(index);
 				}
-	const auto strings = declare_native_support(_state->context, module.get(), source, functions, true);
+	const auto strings = declare_native_support(_state->context, module.get(), source, types, functions, true);
 	if (emit_call_graph(_state->context, functions, calls, strings, globals))
 		return {};
 

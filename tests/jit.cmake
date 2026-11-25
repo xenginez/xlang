@@ -2,6 +2,9 @@ set(work "${CMAKE_CURRENT_BINARY_DIR}/jit")
 file(MAKE_DIRECTORY "${work}")
 
 function(expect_command expected_code expected_output expected_error)
+	if(NOT DEFINED command_timeout)
+		set(command_timeout 10)
+	endif()
 	execute_process(
 		COMMAND ${ARGN}
 		WORKING_DIRECTORY "${work}"
@@ -9,7 +12,7 @@ function(expect_command expected_code expected_output expected_error)
 		OUTPUT_VARIABLE output
 		ERROR_VARIABLE error
 		ENCODING UTF-8
-		TIMEOUT 10
+		TIMEOUT "${command_timeout}"
 	)
 	if(NOT code STREQUAL expected_code OR NOT output STREQUAL expected_output OR NOT error MATCHES "${expected_error}")
 		message(FATAL_ERROR "Command failed: ${ARGN}\nExit: ${code}\nOutput: ${output}\nError: ${error}")
@@ -65,11 +68,10 @@ expect_command(42 "" "^$" "${X}" run --jit depth.xmod)
 expect_command(1 "" "native call stack limit exceeded" "${X}" run --jit-only depth.xmod)
 
 file(WRITE "${work}/fallback.x" [=[
-func read() -> int32 {
-	var items: int32[][] = [[42]];
-	return items[0][0];
+class Box {
+	public func value() -> int32 { return 42; }
 }
-func main() -> int32 { return read(); }
+func main() -> int32 { return (new Box()).value(); }
 ]=])
 expect_command(0 "" "^$" "${XC}" fallback.x)
 expect_command(42 "" "^$" "${X}" run --jit fallback.xmod)
@@ -94,6 +96,9 @@ expect_command(42 "" "^$" "${X}" run arrays.xmod)
 expect_command(42 "" "^$" "${X}" run --jit-only arrays.xmod)
 
 file(WRITE "${work}/array-boundary.x" [=[
+class Interpreted {
+	public func value() -> int32 { return 1; }
+}
 var shared = [40, 0];
 var messages = ["已有" + "字符串", ""];
 func update(first: int32[], second: int32[]) -> int32[] {
@@ -132,8 +137,7 @@ func buildMany() -> string[] {
 	return result;
 }
 func main() -> int32 {
-	var interpreted: int32[][] = [[1]];
-	if (interpreted[0][0] != 1) { return 1; }
+	if ((new Interpreted()).value() != 1) { return 1; }
 	var original = shared;
 	if (update(original, original) != original || original[0] != 42) { return 2; }
 	var fresh = create();
@@ -176,6 +180,9 @@ expect_command(42 "" "^$" "${X}" run --jit-only tuples.xmod)
 
 file(WRITE "${work}/tuple-boundary.x" [=[
 struct Record { name: string; count: int32; }
+class Interpreted {
+	public func value() -> int32 { return 1; }
+}
 var record = Record("旧" + "值", 40);
 func same(left: Record, right: Record) -> bool { return left == right; }
 func advance(input: Record) -> Record {
@@ -185,15 +192,83 @@ func advance(input: Record) -> Record {
 	return record;
 }
 func main() -> int32 {
-	var fallback: int32[][] = [[1]];
+	if ((new Interpreted()).value() != 1) { return 2; }
 	var old = record;
 	var newRecord = advance(old);
-	if (old.name != "旧值" || !same(newRecord, record) || newRecord.name != "旧值更新" || fallback[0][0] != 1) { return 0; }
+	if (old.name != "旧值" || !same(newRecord, record) || newRecord.name != "旧值更新") { return 0; }
 	return record.count;
 }
 ]=])
 expect_command(0 "" "^$" "${XC}" tuple-boundary.x)
 expect_command(42 "" "^$" "${X}" run --jit tuple-boundary.xmod)
+
+file(WRITE "${work}/aggregate-boundary.x" [=[
+struct Leaf { label: string; values: int32[]; }
+struct Report { first: Leaf; second: Leaf; matrix: int32[][]; }
+class Interpreted {
+	public func value() -> int32 { return 1; }
+}
+var row = [39];
+var published = [row, row];
+var reports = [Report(Leaf("start", row), Leaf("start", row), published)];
+
+func equalAt(input: Report[]) -> bool { return input[0].first == input[0].second; }
+func update(input: int32[][], alias: int32[][]) -> Report {
+	input[0][0] += 1;
+	var fresh = [41];
+	input[0] = fresh;
+	var leaf = Leaf("re" + "port", fresh);
+	reports[0] = Report(leaf, Leaf("report", fresh), alias);
+	return reports[0];
+}
+func descend(input: int32[][], count: int32) {
+	input[0][0] += 1;
+	if (count > 0) { descend(input, count - 1); }
+}
+func replace(input: int32[][]) {
+	input[0] = [42];
+}
+func vacant() -> int32[][] { return new int32[][](1); }
+func main() -> int32 {
+	if ((new Interpreted()).value() != 1 || !equalAt(reports)) { return 2; }
+	var old = reports[0];
+	var updated = update(published, published);
+	if (row[0] != 40 || old.first.label != "start" || old.first.values != row) { return 3; }
+	if (updated != reports[0] || updated.first != updated.second || updated.first.label != "report") { return 4; }
+	if (updated.first.values != published[0] || updated.matrix != published || published[1] != row) { return 5; }
+	if (updated.first == Leaf("report", [41])) { return 6; }
+	var temporary = vacant();
+	replace(temporary);
+	if (temporary[0][0] != 42) { return 7; }
+	descend(published, 200);
+	if (updated.second.values[0] != 242 || row[0] != 40) { return 8; }
+	return temporary[0][0];
+}
+]=])
+expect_command(0 "" "^$" "${XC}" aggregate-boundary.x)
+expect_command(42 "" "^$" "${X}" run aggregate-boundary.xmod)
+expect_command(42 "" "^$" "${X}" run --jit aggregate-boundary.xmod)
+expect_command(1 "" "entry function is not supported by LLVM JIT" "${X}" run --jit-only aggregate-boundary.xmod)
+
+set(declarations "struct Level0 { label: string; }\n")
+set(construction "var left0 = Level0(\"same\");\nvar right0 = Level0(\"sa\" + \"me\");\n")
+foreach(level RANGE 1 10)
+	math(EXPR prior "${level} - 1")
+	string(APPEND declarations "struct Level${level} { a: Level${prior}; b: Level${prior}; c: Level${prior}; d: Level${prior}; }\n")
+	string(APPEND construction "var left${level} = Level${level}(left${prior}, left${prior}, left${prior}, left${prior});\n")
+	string(APPEND construction "var right${level} = Level${level}(right${prior}, right${prior}, right${prior}, right${prior});\n")
+endforeach()
+file(WRITE "${work}/shared-tuple-comparison.x" "${declarations}
+func main() -> int32 {
+	${construction}
+	var rows = [[left10, right10]];
+	if (rows[0][0] != rows[0][1]) { return 2; }
+	return 42;
+}")
+expect_command(0 "" "^$" "${XC}" shared-tuple-comparison.x)
+set(command_timeout 30)
+expect_command(42 "" "^$" "${X}" run --jit-only shared-tuple-comparison.xmod)
+unset(command_timeout)
 
 file(WRITE "${work}/strings.x" [=[
 import "std.io" as io;
@@ -297,6 +372,9 @@ expect_command(1 "" "read of uninitialized global variable" "${X}" run --jit-onl
 
 file(WRITE "${work}/mixed.x" [=[
 import "std.io" as io;
+class Interpreted {
+	public func value() -> int32 { return 1; }
+}
 var count = 0;
 func bump() { count += 1; }
 func keep(value: string) -> string { return value; }
@@ -304,8 +382,7 @@ func doubleIf(n: int32, enabled: bool) -> int32 { if (enabled) { return n * 2; }
 func matches(a: bool, b: bool) -> bool { return a == b; }
 func main() -> int32 {
 	var words = ["mixed ", "mode"];
-	var fallback: int32[][] = [[1]];
-	if (fallback[0][0] != 1) { return 0; }
+	if ((new Interpreted()).value() != 1) { return 0; }
 	io.println(keep(words[0] + words[1]));
 	bump();
 	return count - 1 + doubleIf(14, matches(true, true)) + doubleIf(14, matches(true, false));
@@ -336,3 +413,4 @@ expect_runtime_error(int8_shift "var n: int8 = 1; return cast<int32>(n << 8);" "
 expect_runtime_error(uint8_cast "var n: int64 = -1; return cast<int32>(cast<uint8>(n));" "uint8 arithmetic overflow")
 expect_runtime_error(array_index "var items = [42]; return items[-1];" "array index out of bounds")
 expect_runtime_error(array_length "var items = new int32[](-1); return len(items);" "array length cannot be negative")
+expect_runtime_error(array_uninitialized_element "var items = new int32[][](1); return len(items[0]);" "read of uninitialized array element")

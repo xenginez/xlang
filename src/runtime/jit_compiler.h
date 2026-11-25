@@ -38,6 +38,8 @@ namespace x
 		array_bounds,
 		tuple_limit,
 		tuple_bounds,
+		uninitialized_array_element,
+		comparison_limit,
 		integer_overflow_base = 0x100
 	};
 
