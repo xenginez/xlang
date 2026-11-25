@@ -19,6 +19,13 @@ if(XLANG_ENABLE_HTTP)
 	target_link_libraries(xlang_runtime PRIVATE CURL::libcurl)
 endif()
 
+option(XLANG_ENABLE_TLS_SERVER "Enable TLS listeners and HTTPS servers with OpenSSL" OFF)
+if(XLANG_ENABLE_TLS_SERVER)
+	find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL)
+	target_compile_definitions(xlang_runtime PRIVATE XLANG_ENABLE_TLS_SERVER)
+	target_link_libraries(xlang_runtime PRIVATE OpenSSL::SSL)
+endif()
+
 option(XLANG_ENABLE_FFI "Enable C ABI calls into native libraries with libffi" OFF)
 if(XLANG_ENABLE_FFI)
 	find_path(XLANG_LIBFFI_INCLUDE_DIR ffi.h PATH_SUFFIXES ${CMAKE_LIBRARY_ARCHITECTURE})

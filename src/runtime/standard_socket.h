@@ -19,9 +19,11 @@ namespace x
 		std::int32_t port;
 	};
 
-	enum class socket_action { accept, send, receive, receive_datagram, send_datagram, resolve, connect };
+	enum class socket_action { accept, send, receive, receive_datagram, send_datagram, resolve, connect,
+		accept_tls, send_tls, receive_tls };
 	struct socket_destination;
 	struct socket_lookup;
+	struct socket_tls_handshake;
 
 	struct socket_operation
 	{
@@ -32,6 +34,9 @@ namespace x
 		std::size_t offset = 0;
 		std::shared_ptr<const socket_destination> destination;
 		std::shared_ptr<socket_lookup> lookup;
+		std::shared_ptr<socket_tls_handshake> handshake;
+		std::shared_ptr<bool> tls_operation;
+		bool wait_write = false;
 	};
 
 	using socket_result = std::variant<std::monostate, std::int32_t, std::vector<std::byte>, udp_datagram,
@@ -44,6 +49,12 @@ namespace x
 		~socket_network();
 		std::vector<std::string> resolve(const std::string &host);
 		std::int32_t listen(const std::string &address, std::int32_t port);
+		static bool tls_server_available();
+		std::int32_t listen_tls(const std::string &address, std::int32_t port, const std::string &certificate,
+			const std::string &key);
+		socket_operation start_tls_accept(std::int32_t handle, std::int32_t timeout_ms);
+		bool is_open(std::int32_t handle) const;
+		void cancel(const socket_operation &operation);
 		std::int32_t connect(const std::string &address, std::int32_t port, std::int32_t timeout_ms);
 		std::int32_t accept(std::int32_t handle);
 		std::int32_t local_port(std::int32_t handle);
@@ -68,6 +79,7 @@ namespace x
 		struct state;
 		state &network();
 		std::optional<socket_result> poll_lookup(socket_operation &operation);
+		std::optional<socket_result> poll_tls(socket_operation &operation);
 		socket_result run(socket_operation operation);
 		std::unique_ptr<state> _state;
 	};

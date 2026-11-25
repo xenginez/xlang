@@ -43,14 +43,22 @@ if(BUILD_TESTING)
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> "-DLIB=${PROJECT_SOURCE_DIR}/lib"
 		-DHTTP=${XLANG_ENABLE_HTTP} -DJIT=${XLANG_ENABLE_JIT} -DPROCESS_FIXTURE=$<TARGET_FILE:xlang_process_fixture>
 		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
-	if(XLANG_ENABLE_HTTP)
+	if(XLANG_ENABLE_HTTP OR XLANG_ENABLE_TLS_SERVER)
 		find_program(XLANG_TEST_NODE node)
 		find_program(XLANG_TEST_OPENSSL openssl)
-		if(XLANG_TEST_NODE AND XLANG_TEST_OPENSSL)
+	endif()
+	if(XLANG_TEST_NODE AND XLANG_TEST_OPENSSL)
+		if(XLANG_ENABLE_HTTP)
 			add_test(NAME xlang.tls_socket
 				COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/tls_socket.cjs"
 				$<TARGET_FILE:xc> $<TARGET_FILE:x> "${XLANG_TEST_OPENSSL}")
 			set_tests_properties(xlang.tls_socket PROPERTIES TIMEOUT 25)
+		endif()
+		if(XLANG_ENABLE_TLS_SERVER)
+			add_test(NAME xlang.tls_server
+				COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/tls_server.cjs"
+				$<TARGET_FILE:xc> $<TARGET_FILE:x> "${XLANG_TEST_OPENSSL}")
+			set_tests_properties(xlang.tls_server PROPERTIES TIMEOUT 25)
 		endif()
 	endif()
 	add_test(NAME xlang.formatter

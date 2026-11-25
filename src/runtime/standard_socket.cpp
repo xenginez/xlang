@@ -30,6 +30,11 @@
 #include <unistd.h>
 #endif
 
+#ifdef XLANG_ENABLE_TLS_SERVER
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#endif
+
 namespace
 {
 	using namespace std::chrono;
@@ -49,6 +54,12 @@ namespace
 	bool interrupted(int error) { return error == EINTR; }
 	bool waiting(int error) { return error == EWOULDBLOCK || error == EAGAIN || error == EINPROGRESS; }
 	void close_socket(socket_id handle) { ::close(handle); }
+#endif
+
+#ifdef MSG_NOSIGNAL
+	constexpr int send_flags = MSG_NOSIGNAL;
+#else
+	constexpr int send_flags = 0;
 #endif
 
 	[[noreturn]] void fail(const char *message, int error = socket_error())
@@ -333,7 +344,71 @@ namespace
 		}
 	}
 
-	enum class socket_kind { listener, stream, datagram };
+	enum class socket_kind { listener, stream, datagram, tls_listener, tls_stream };
+
+#ifdef XLANG_ENABLE_TLS_SERVER
+	using tls_context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+	using tls_socket = std::unique_ptr<SSL, decltype(&SSL_free)>;
+
+	std::runtime_error tls_failure(std::string message)
+	{
+		if (const auto code = ERR_get_error())
+		{
+			char buffer[256];
+			ERR_error_string_n(code, buffer, sizeof(buffer));
+			message += ": ";
+			message += buffer;
+		}
+		return std::runtime_error(std::move(message));
+	}
+
+	// Winsock handles are pointer-sized. The BIO borrows the socket owned by the network table.
+	BIO *make_socket_bio(socket_id socket)
+	{
+		using bio_method = std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)>;
+		static const auto methods = [] {
+			bio_method method(BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "xlang TCP socket"), BIO_meth_free);
+			if (!method || BIO_meth_set_read(method.get(), [](BIO *bio, char *buffer, int length) {
+				BIO_clear_retry_flags(bio);
+				const auto handle = static_cast<socket_id>(reinterpret_cast<std::uintptr_t>(BIO_get_data(bio)));
+				const auto count = ::recv(handle, buffer, length, 0);
+				if (count < 0)
+				{
+					const auto error = socket_error();
+					if (waiting(error) || interrupted(error)) BIO_set_retry_read(bio);
+				}
+				return static_cast<int>(count);
+			}) != 1 || BIO_meth_set_write(method.get(), [](BIO *bio, const char *buffer, int length) {
+				BIO_clear_retry_flags(bio);
+				const auto handle = static_cast<socket_id>(reinterpret_cast<std::uintptr_t>(BIO_get_data(bio)));
+				const auto count = ::send(handle, buffer, length, send_flags);
+				if (count < 0)
+				{
+					const auto error = socket_error();
+					if (waiting(error) || interrupted(error)) BIO_set_retry_write(bio);
+				}
+				return static_cast<int>(count);
+			}) != 1 || BIO_meth_set_ctrl(method.get(), [](BIO *, int command, long, void *) -> long {
+				return command == BIO_CTRL_FLUSH ? 1 : 0;
+			}) != 1)
+				throw tls_failure("cannot configure TLS socket BIO");
+			return method;
+		}();
+		auto *bio = BIO_new(methods.get());
+		if (!bio) throw tls_failure("cannot create TLS socket BIO");
+		BIO_set_data(bio, reinterpret_cast<void *>(static_cast<std::uintptr_t>(socket)));
+		BIO_set_init(bio, 1);
+		return bio;
+	}
+
+	struct tls_session
+	{
+		tls_socket ssl{nullptr, SSL_free};
+		std::weak_ptr<bool> read;
+		std::weak_ptr<bool> write;
+		std::weak_ptr<bool> retry;
+	};
+#endif
 
 	struct connection
 	{
@@ -342,6 +417,10 @@ namespace
 		int family;
 		milliseconds timeout;
 		bool write_closed = false;
+#ifdef XLANG_ENABLE_TLS_SERVER
+		tls_context tls{nullptr, SSL_CTX_free};
+		std::unique_ptr<tls_session> session;
+#endif
 	};
 
 	constexpr auto tcp_timeout_error = "TCP operation timed out";
@@ -355,6 +434,9 @@ namespace
 
 	const char *timeout_message(x::socket_action action)
 	{
+		if (action == x::socket_action::accept_tls) return "TLS accept timed out";
+		if (action == x::socket_action::send_tls) return "TLS send timed out";
+		if (action == x::socket_action::receive_tls) return "TLS receive timed out";
 		return action == x::socket_action::receive_datagram || action == x::socket_action::send_datagram
 			? udp_timeout_error : tcp_timeout_error;
 	}
@@ -405,6 +487,14 @@ struct x::socket_lookup
 	std::size_t next = 0;
 	std::optional<socket_handle> pending;
 };
+
+#ifdef XLANG_ENABLE_TLS_SERVER
+struct x::socket_tls_handshake
+{
+	socket_handle socket;
+	tls_socket ssl;
+};
+#endif
 
 struct x::socket_network::state
 {
@@ -470,6 +560,61 @@ std::int32_t x::socket_network::listen(const std::string &address, std::int32_t 
 	if (::listen(socket.get(), 32) != 0)
 		fail("cannot listen on TCP socket");
 	return context.store(std::move(socket), socket_kind::listener, endpoint.family, milliseconds{5000});
+}
+
+bool x::socket_network::tls_server_available()
+{
+#ifdef XLANG_ENABLE_TLS_SERVER
+	return true;
+#else
+	return false;
+#endif
+}
+
+std::int32_t x::socket_network::listen_tls(const std::string &address, std::int32_t port,
+	const std::string &certificate, const std::string &key)
+{
+#ifdef XLANG_ENABLE_TLS_SERVER
+	if (certificate.empty() || key.empty() || certificate.find('\0') != std::string::npos || key.find('\0') != std::string::npos)
+		throw std::runtime_error("invalid TLS certificate or key path");
+	ERR_clear_error();
+	tls_context context(SSL_CTX_new(TLS_server_method()), SSL_CTX_free);
+	if (!context || SSL_CTX_set_min_proto_version(context.get(), TLS1_2_VERSION) != 1)
+		throw tls_failure("cannot configure TLS server");
+	SSL_CTX_set_options(context.get(), SSL_OP_NO_RENEGOTIATION);
+	SSL_CTX_set_mode(context.get(), SSL_MODE_ENABLE_PARTIAL_WRITE);
+	SSL_CTX_set_default_passwd_cb(context.get(), [](char *, int, int, void *) { return 0; });
+	if (SSL_CTX_use_certificate_chain_file(context.get(), certificate.c_str()) != 1)
+		throw tls_failure("cannot load TLS server certificate");
+	if (SSL_CTX_use_PrivateKey_file(context.get(), key.c_str(), SSL_FILETYPE_PEM) != 1 ||
+		SSL_CTX_check_private_key(context.get()) != 1)
+		throw tls_failure("cannot load matching TLS server private key");
+	auto handle = listen(address, port);
+	auto &listener = network().get(handle);
+	listener.kind = socket_kind::tls_listener;
+	listener.tls = std::move(context);
+	return handle;
+#else
+	throw std::runtime_error("TLS server support is disabled");
+#endif
+}
+
+x::socket_operation x::socket_network::start_tls_accept(std::int32_t handle, std::int32_t timeout_ms)
+{
+	if (network().get(handle).kind != socket_kind::tls_listener)
+		throw std::runtime_error("socket is not a TLS listener");
+	return {socket_action::accept_tls, handle, steady_clock::now() + checked_timeout(timeout_ms)};
+}
+
+bool x::socket_network::is_open(std::int32_t handle) const
+{
+	return _state && _state->sockets.contains(handle);
+}
+
+void x::socket_network::cancel(const socket_operation &operation)
+{
+	if (operation.tls_operation && _state)
+		_state->sockets.erase(operation.handle);
 }
 
 std::int32_t x::socket_network::connect(const std::string &address, std::int32_t port, std::int32_t timeout_value)
@@ -650,7 +795,7 @@ std::optional<x::socket_result> x::socket_network::poll_lookup(socket_operation 
 x::socket_operation x::socket_network::start(socket_action action, std::int32_t handle,
 	std::int32_t count, std::vector<std::byte> bytes)
 {
-	const auto &connection = network().get(handle);
+	auto &connection = network().get(handle);
 	switch (action)
 	{
 	case socket_action::accept:
@@ -678,6 +823,30 @@ x::socket_operation x::socket_network::start(socket_action action, std::int32_t 
 		throw std::logic_error("UDP send requires a destination");
 	case socket_action::resolve: case socket_action::connect:
 		throw std::logic_error("socket lookup requires a host");
+	case socket_action::accept_tls:
+		throw std::logic_error("TLS accept requires a timeout");
+	case socket_action::receive_tls: case socket_action::send_tls:
+	{
+#ifdef XLANG_ENABLE_TLS_SERVER
+		if (!connection.session) throw std::runtime_error("socket is not a connected TLS socket");
+		const bool sending = action == socket_action::send_tls;
+		auto &lease = sending ? connection.session->write : connection.session->read;
+		if (!lease.expired()) throw std::runtime_error(sending ? "another TLS write is pending" : "another TLS read is pending");
+		if (!sending)
+		{
+			if (count < 1 || count > 1024 * 1024)
+				throw std::runtime_error("TLS receive size must be 1 to 1048576 bytes");
+			bytes.resize(static_cast<std::size_t>(count));
+		}
+		socket_operation operation{action, handle, steady_clock::now() + connection.timeout, std::move(bytes)};
+		operation.tls_operation = std::make_shared<bool>();
+		operation.wait_write = sending;
+		lease = operation.tls_operation;
+		return operation;
+#else
+		throw std::runtime_error("TLS server support is disabled");
+#endif
+	}
 	}
 	return {action, handle, steady_clock::now() + connection.timeout, std::move(bytes)};
 }
@@ -690,6 +859,8 @@ std::optional<x::socket_result> x::socket_network::poll(socket_operation &operat
 			throw std::runtime_error(operation.action == socket_action::resolve ? "DNS lookup timed out" : tcp_timeout_error);
 		return poll_lookup(operation);
 	}
+	if (operation.action == socket_action::accept_tls || operation.tls_operation)
+		return poll_tls(operation);
 	auto &context = network();
 	const auto &connection = context.get(operation.handle);
 	if (steady_clock::now() >= operation.deadline)
@@ -716,13 +887,8 @@ std::optional<x::socket_result> x::socket_network::poll(socket_operation &operat
 	{
 		if (operation.offset == bytes.size())
 			return std::monostate{};
-#ifdef MSG_NOSIGNAL
-		constexpr int flags = MSG_NOSIGNAL;
-#else
-		constexpr int flags = 0;
-#endif
 		const auto sent = ::send(socket, reinterpret_cast<const char *>(bytes.data() + operation.offset),
-			static_cast<int>(bytes.size() - operation.offset), flags);
+			static_cast<int>(bytes.size() - operation.offset), send_flags);
 		if (sent < 0)
 			return pending("cannot send TCP data");
 		if (sent == 0)
@@ -763,9 +929,98 @@ std::optional<x::socket_result> x::socket_network::poll(socket_operation &operat
 			throw std::runtime_error("UDP socket sent an incomplete datagram");
 		return std::monostate{};
 	}
-	case socket_action::resolve: case socket_action::connect: break;
+	case socket_action::resolve: case socket_action::connect:
+	case socket_action::accept_tls: case socket_action::send_tls: case socket_action::receive_tls: break;
 	}
 	throw std::logic_error("unknown socket operation");
+}
+
+std::optional<x::socket_result> x::socket_network::poll_tls(socket_operation &operation)
+{
+#ifdef XLANG_ENABLE_TLS_SERVER
+	auto &context = network();
+	auto &connection = context.get(operation.handle);
+	if (steady_clock::now() >= operation.deadline)
+	{
+		cancel(operation);
+		throw std::runtime_error(timeout_message(operation.action));
+	}
+	if (operation.action == socket_action::accept_tls)
+	{
+		if (!operation.handshake)
+		{
+			socket_handle socket(::accept(connection.socket.get(), nullptr, nullptr));
+			if (socket.get() == invalid_socket)
+			{
+				const auto error = socket_error();
+				if (!waiting(error) && !interrupted(error)) fail("cannot accept TLS connection", error);
+				return std::nullopt;
+			}
+			configure(socket.get());
+			ERR_clear_error();
+			tls_socket ssl(SSL_new(connection.tls.get()), SSL_free);
+			if (!ssl) throw tls_failure("cannot create TLS session");
+			auto *bio = make_socket_bio(socket.get());
+			SSL_set_bio(ssl.get(), bio, bio);
+			operation.handshake = std::make_shared<socket_tls_handshake>(socket_tls_handshake{std::move(socket), std::move(ssl)});
+		}
+		auto &handshake = *operation.handshake;
+		ERR_clear_error();
+		const auto result = SSL_accept(handshake.ssl.get());
+		if (result == 1)
+		{
+			auto session = std::make_unique<tls_session>();
+			session->ssl = std::move(handshake.ssl);
+			const auto handle = context.store(std::move(handshake.socket), socket_kind::tls_stream, connection.family,
+				connection.timeout);
+			context.get(handle).session = std::move(session);
+			return handle;
+		}
+		const auto error = SSL_get_error(handshake.ssl.get(), result);
+		if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+			throw tls_failure("TLS handshake failed");
+		operation.wait_write = error == SSL_ERROR_WANT_WRITE;
+		return std::nullopt;
+	}
+
+	auto &session = *connection.session;
+	if (auto retry = session.retry.lock(); retry && retry != operation.tls_operation)
+		return std::nullopt;
+	const bool sending = operation.action == socket_action::send_tls;
+	auto &bytes = operation.bytes;
+	if (sending && operation.offset == bytes.size()) return std::monostate{};
+	std::size_t count = 0;
+	ERR_clear_error();
+	const auto result = sending
+		? SSL_write_ex(session.ssl.get(), bytes.data() + operation.offset, bytes.size() - operation.offset, &count)
+		: SSL_read_ex(session.ssl.get(), bytes.data(), bytes.size(), &count);
+	const auto error = result == 1 ? SSL_ERROR_NONE : SSL_get_error(session.ssl.get(), result);
+	session.retry.reset();
+	if (error == SSL_ERROR_NONE)
+	{
+		if (!sending)
+		{
+			bytes.resize(count);
+			return std::move(bytes);
+		}
+		operation.offset += count;
+		operation.wait_write = true;
+		if (operation.offset == bytes.size()) return std::monostate{};
+		return std::nullopt;
+	}
+	if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)
+	{
+		operation.wait_write = error == SSL_ERROR_WANT_WRITE;
+		if (sending || operation.wait_write) session.retry = operation.tls_operation;
+		return std::nullopt;
+	}
+	if (!sending && error == SSL_ERROR_ZERO_RETURN) return std::vector<std::byte>{};
+	const auto failure = tls_failure(sending ? "TLS send failed" : "TLS receive failed");
+	cancel(operation);
+	throw failure;
+#else
+	throw std::runtime_error("TLS server support is disabled");
+#endif
 }
 
 x::socket_result x::socket_network::run(socket_operation operation)
@@ -795,7 +1050,20 @@ void x::socket_network::wait(std::span<const socket_operation *const> operations
 				interests.push_back({operation->lookup->pending->get(), true});
 		}
 		else
-			interests.push_back({network().get(operation->handle).socket.get(), writes(operation->action)});
+		{
+			if (!is_open(operation->handle)) return;
+			const auto &connection = network().get(operation->handle);
+#ifdef XLANG_ENABLE_TLS_SERVER
+			if (operation->handshake)
+			{
+				interests.push_back({operation->handshake->socket.get(), operation->wait_write});
+				continue;
+			}
+			if (operation->tls_operation)
+				if (auto retry = connection.session->retry.lock(); retry && retry != operation->tls_operation) continue;
+#endif
+			interests.push_back({connection.socket.get(), operation->tls_operation ? operation->wait_write : writes(operation->action)});
+		}
 	}
 	if (interests.empty())
 	{
@@ -820,6 +1088,14 @@ void x::socket_network::wait(std::span<const socket_operation *const> operations
 
 void x::socket_network::close(std::int32_t handle)
 {
-	if (_state)
-		_state->sockets.erase(handle);
+	if (!is_open(handle)) return;
+#ifdef XLANG_ENABLE_TLS_SERVER
+	const auto &entry = _state->sockets.at(handle);
+	if (entry.session && entry.session->retry.expired())
+	{
+		ERR_clear_error();
+		SSL_shutdown(entry.session->ssl.get());
+	}
+#endif
+	_state->sockets.erase(handle);
 }

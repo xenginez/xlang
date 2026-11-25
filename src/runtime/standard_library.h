@@ -23,6 +23,7 @@ namespace x
 		standard_value invoke(standard_function function, std::span<standard_value> arguments);
 		socket_operation start_socket(standard_function function, std::span<standard_value> arguments);
 		std::optional<socket_result> poll_socket(socket_operation &operation) { return _network.poll(operation); }
+		void cancel_socket(const socket_operation &operation) { _network.cancel(operation); }
 		void wait_sockets(std::span<const socket_operation *const> operations, std::chrono::steady_clock::time_point deadline)
 		{
 			_network.wait(operations, deadline);

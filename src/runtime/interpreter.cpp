@@ -2255,7 +2255,10 @@ namespace
 			if (timer != _timers.end())
 				_timers.erase(timer);
 			else if (socket != _socket_tasks.end())
+			{
+				_standard_library.cancel_socket(socket->second);
 				_socket_tasks.erase(socket);
+			}
 			else if (file != _file_tasks.end() && _file_io->discard_pending(file->first))
 				_file_tasks.erase(file);
 			else if (web != _http_tasks.end())

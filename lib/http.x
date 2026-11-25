@@ -264,7 +264,7 @@ class ExchangeState {
 }
 
 public class ServerRequest {
-	var socket: net.TcpSocket;
+	var socket: net.ByteStream;
 	var input: SocketReader;
 	var requestMethod: string;
 	var requestTarget: string;
@@ -277,7 +277,7 @@ public class ServerRequest {
 	var responded: bool;
 	var continuePending: bool;
 
-	construct(socket: net.TcpSocket, input: SocketReader, method: string, target: string,
+	construct(socket: net.ByteStream, input: SocketReader, method: string, target: string,
 		headers: Header[], remaining: int64, chunked: bool, continuePending: bool, exchange: ExchangeState, persistent: bool) {
 		this.socket = socket;
 		this.input = input;
@@ -418,14 +418,14 @@ func async writeBody(socket: net.ByteStream, data: byte[], chunked: bool) {
 }
 
 public class ServerResponse {
-	var socket: net.TcpSocket;
+	var socket: net.ByteStream;
 	var remaining: int64;
 	var exchange: ExchangeState;
 	var persistent: bool;
 	var busy: bool;
 	var finished: bool;
 
-	construct(socket: net.TcpSocket, length: int64, exchange: ExchangeState, persistent: bool) {
+	construct(socket: net.ByteStream, length: int64, exchange: ExchangeState, persistent: bool) {
 		this.socket = socket;
 		this.remaining = length;
 		this.exchange = exchange;
@@ -467,7 +467,7 @@ public class ServerResponse {
 	}
 }
 
-func async readRequest(socket: net.TcpSocket, input: SocketReader, exchange: ExchangeState, persistent: bool) -> ServerRequest {
+func async readRequest(socket: net.ByteStream, input: SocketReader, exchange: ExchangeState, persistent: bool) -> ServerRequest {
 	var line = await input.line();
 	var parts = text.split(line, " ");
 	if (len(parts) != 3 || !isToken(parts[0]) || parts[1] == "" || parts[2] != "HTTP/1.1") {
@@ -516,7 +516,7 @@ func async readRequest(socket: net.TcpSocket, input: SocketReader, exchange: Exc
 		length < 0 ? 0 : length, chunked, continuePending && (chunked || length > 0), exchange, persistent);
 }
 
-func async checkedRequest(socket: net.TcpSocket, input: SocketReader, exchange: ExchangeState, persistent: bool) -> ServerRequest {
+func async checkedRequest(socket: net.ByteStream, input: SocketReader, exchange: ExchangeState, persistent: bool) -> ServerRequest {
 	try { return await readRequest(socket, input, exchange, persistent); }
 	catch (error: string) {
 		var status = error == "unsupported HTTP expectation" ? "417 Expectation Failed" : "400 Bad Request";
@@ -528,12 +528,12 @@ func async checkedRequest(socket: net.TcpSocket, input: SocketReader, exchange: 
 }
 
 public class ServerConnection {
-	var socket: net.TcpSocket;
+	var socket: net.ByteStream;
 	var input: SocketReader;
 	var exchange: ExchangeState;
 	var reading: bool;
 
-	construct(socket: net.TcpSocket) {
+	construct(socket: net.ByteStream) {
 		this.socket = socket;
 		this.input = SocketReader(socket);
 	}
@@ -562,28 +562,14 @@ public class ServerConnection {
 }
 
 public class Server {
-	var listener: net.TcpSocket;
+	var listener: net.StreamListener;
 
-	construct(listener: net.TcpSocket) { this.listener = listener; }
+	construct(listener: net.StreamListener) { this.listener = listener; }
 
 	public func port() -> int32 { return this.listener.localPort(); }
 
-	func async acceptSocket(timeoutMs: int32) -> net.TcpSocket {
-		var accepting = this.listener.acceptAsync();
-		var transferred = false;
-		defer {
-			if (!transferred && !tasks.cancel(accepting)) {
-				try { var abandoned = await accepting; abandoned.close(); } catch (ignored: string) {}
-			}
-		}
-		var socket = await accepting;
-		socket.setTimeout(timeoutMs);
-		transferred = true;
-		return socket;
-	}
-
 	public func async accept(timeoutMs: int32) -> ServerRequest {
-		var pending = this.acceptSocket(timeoutMs);
+		var pending = this.listener.acceptStream(timeoutMs);
 		var transferred = false;
 		defer {
 			if (!transferred && !tasks.cancel(pending)) {
@@ -597,7 +583,7 @@ public class Server {
 	}
 
 	public func async acceptConnection(timeoutMs: int32) -> ServerConnection {
-		var pending = this.acceptSocket(timeoutMs);
+		var pending = this.listener.acceptStream(timeoutMs);
 		var transferred = false;
 		defer {
 			if (!transferred && !tasks.cancel(pending)) {
@@ -614,6 +600,10 @@ public class Server {
 
 public func listen(address: string, port: int32) -> Server {
 	return Server(net.listen(address, port));
+}
+
+public func listenTls(address: string, port: int32, certificateFile: string, keyFile: string) -> Server {
+	return Server(net.listenTls(address, port, certificateFile, keyFile));
 }
 
 func rotateLeft(word: uint64, count: int32) -> uint64 {

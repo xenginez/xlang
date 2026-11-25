@@ -348,6 +348,9 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 		return first == std::string::npos ? std::string{} : input.substr(first, input.find_last_not_of(whitespace) - first + 1);
 	}
 	case fn::http_available: return http_client::available();
+	case fn::tls_server_available: return socket_network::tls_server_available();
+	case fn::tls_listen: return _network.listen_tls(text(0), integer(1), text(2), text(3));
+	case fn::tls_server_open: return _network.is_open(integer(0));
 	case fn::random_bytes: return secure_random(integer(0));
 	case fn::slice_bytes:
 	{
@@ -364,6 +367,7 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::create_signal: case fn::notify_signal: case fn::cancel_task:
 	case fn::tcp_accept_async: case fn::tcp_send_async: case fn::tcp_receive_async: case fn::udp_receive_async:
 	case fn::udp_send_async: case fn::net_resolve_async: case fn::tcp_connect_async:
+	case fn::tls_accept: case fn::tls_server_read: case fn::tls_server_write:
 	case fn::http_request: case fn::run_parallel:
 	case fn::parallel_channel_create: case fn::parallel_channel_send: case fn::parallel_channel_receive:
 	case fn::parallel_channel_close: case fn::parallel_atomic_create: case fn::parallel_atomic_load:
@@ -385,6 +389,10 @@ x::socket_operation x::standard_library::start_socket(standard_function function
 	case fn::tcp_connect_async:
 		return _network.start_lookup(socket_action::connect, std::get<std::string>(std::move(arguments[0])), integer(1), integer(2));
 	case fn::tcp_accept_async: return _network.start(socket_action::accept, integer(0));
+	case fn::tls_accept: return _network.start_tls_accept(integer(0), integer(1));
+	case fn::tls_server_read: return _network.start(socket_action::receive_tls, integer(0), integer(1));
+	case fn::tls_server_write:
+		return _network.start(socket_action::send_tls, integer(0), 0, std::move(std::get<std::vector<std::byte>>(arguments[1])));
 	case fn::tcp_send_async:
 		return _network.start(socket_action::send, integer(0), 0, std::move(std::get<std::vector<std::byte>>(arguments[1])));
 	case fn::tcp_receive_async:

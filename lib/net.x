@@ -18,6 +18,12 @@ public interface ByteStream {
 	func close();
 }
 
+public interface StreamListener {
+	func localPort() -> int32;
+	func async acceptStream(timeoutMs: int32) -> ByteStream;
+	func close();
+}
+
 public func resolve(hostname: string) -> string[] { return host.netResolve(hostname); }
 public func resolveAsync(hostname: string) -> task<string[]> { return host.netResolveAsync(hostname, 5000); }
 public func resolveAsync(hostname: string, timeoutMs: int32) -> task<string[]> {
@@ -51,7 +57,7 @@ func async receiveDatagram(handle: int32) -> Datagram {
 	return datagramFrom(await pending);
 }
 
-public class TcpSocket : ByteStream {
+public class TcpSocket : ByteStream, StreamListener {
 	var handle: int32;
 
 	private construct(handle: int32) { this.handle = handle; }
@@ -74,6 +80,19 @@ public class TcpSocket : ByteStream {
 		var listener = this.handle;
 		return wrapSocket(func([listener]) -> task<int32> { return host.tcpAcceptAsync(listener); },
 			func(handle: int32) -> TcpSocket { return TcpSocket(handle); });
+	}
+	public func async acceptStream(timeoutMs: int32) -> ByteStream {
+		var pending = this.acceptAsync();
+		var transferred = false;
+		defer {
+			if (!transferred && !tasks.cancel(pending)) {
+				try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+			}
+		}
+		var socket = await pending;
+		socket.setTimeout(timeoutMs);
+		transferred = true;
+		return socket;
 	}
 	public func localPort() -> int32 { return host.tcpPort(this.handle); }
 	public func setTimeout(milliseconds: int32) { host.tcpTimeout(this.handle, milliseconds); }
@@ -198,4 +217,57 @@ public func connectTls(hostname: string, port: int32, timeoutMs: int32, caFile: 
 
 public func connectTls(hostname: string, port: int32) -> TlsSocket {
 	return await connectTlsAsync(hostname, port);
+}
+
+public class TlsServerSocket : ByteStream, StreamListener {
+	var handle: int32;
+
+	private construct(handle: int32) { this.handle = handle; }
+
+	public func static listen(address: string, port: int32, certificateFile: string, keyFile: string) -> TlsServerSocket {
+		return TlsServerSocket(host.tlsListen(address, port, certificateFile, keyFile));
+	}
+
+	public func async acceptAsync(timeoutMs: int32) -> TlsServerSocket {
+		var pending = host.tlsAccept(this.handle, timeoutMs);
+		var transferred = false;
+		defer {
+			if (!transferred && !tasks.cancel(pending)) {
+				try { host.tcpClose(await pending); } catch (ignored: string) {}
+			}
+		}
+		var socket = TlsServerSocket(await pending);
+		socket.setTimeout(timeoutMs);
+		transferred = true;
+		return socket;
+	}
+
+	public func async acceptStream(timeoutMs: int32) -> ByteStream {
+		var pending = this.acceptAsync(timeoutMs);
+		var transferred = false;
+		defer {
+			if (!transferred && !tasks.cancel(pending)) {
+				try { var abandoned = await pending; abandoned.close(); } catch (ignored: string) {}
+			}
+		}
+		var socket = await pending;
+		transferred = true;
+		return socket;
+	}
+
+	public func localPort() -> int32 { return host.tcpPort(this.handle); }
+	public func setTimeout(milliseconds: int32) { host.tcpTimeout(this.handle, milliseconds); }
+	public func receiveAsync(maximum: int32) -> task<byte[]> { return host.tlsServerRead(this.handle, maximum); }
+	public func sendAllAsync(data: byte[]) -> task<void> { return host.tlsServerWrite(this.handle, data); }
+	public func closed() -> bool { return this.handle == 0 || !host.tlsServerOpen(this.handle); }
+	public func close() {
+		host.tcpClose(this.handle);
+		this.handle = 0;
+	}
+}
+
+public func tlsServerAvailable() -> bool { return host.tlsServerAvailable(); }
+
+public func listenTls(address: string, port: int32, certificateFile: string, keyFile: string) -> TlsServerSocket {
+	return TlsServerSocket.listen(address, port, certificateFile, keyFile);
 }
