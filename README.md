@@ -45,6 +45,8 @@ output = "build/hello.xmod"
 
 AOT 可链接预编译的 `.xmod` 库及其传递依赖。编译器在构建时解析相对导入，并将依赖初始化和调用代码编入产物。生成的原生程序可以独立于这些模块文件运行。
 
+`xb build --aot project.xproj` 按项目文件选择入口、版本约束和依赖。编译器在内存中链接项目依赖，直接在配置的输出路径生成 `.obj` 或 `.o`，可交给系统链接器生成可执行程序。
+
 AOT 和 JIT 支持 `std.io.print` 与 `std.io.println`。JIT 在原生调用成功时提交缓冲的输出，触发解释器回退时会在解释执行中输出一次。
 
 `std.numeric` 的 `sqrt`、`pow`、`floor`、`ceil`、`round`、`exp` 和 `log` 也可在原生代码中执行，有限值域检查仍会抛出可捕获的语言异常。使用这些函数的 AOT 对象在 Unix 系统上链接时需要系统数学库 `-lm`。

@@ -184,7 +184,8 @@ namespace
 	class module_linker
 	{
 	public:
-		module_linker(fs_path root, std::size_t size) : _root_directory(root.parent_path()), _decoded_size(size) {}
+		module_linker(fs_path root, std::size_t size, const std::map<fs_path, const module *> *artifacts)
+			: _root_directory(root.parent_path()), _decoded_size(size), _artifacts(artifacts) {}
 
 		std::shared_ptr<module> link(module &root, const fs_path &path, std::vector<fs_path> *dependencies)
 		{
@@ -245,7 +246,19 @@ namespace
 		const library &load_library(const fs_path &path, unsigned depth)
 		{
 			const auto embedded = _embedded.find(path.lexically_normal());
-			const auto key = embedded == _embedded.end() ? std::filesystem::canonical(path) : embedded->first;
+			const module *artifact = nullptr;
+			fs_path key;
+			if (embedded != _embedded.end())
+				key = embedded->first;
+			else
+			{
+				if (_artifacts)
+				{
+					key = std::filesystem::weakly_canonical(path);
+					if (const auto known = _artifacts->find(key); known != _artifacts->end()) artifact = known->second;
+				}
+				if (!artifact) key = std::filesystem::canonical(path);
+			}
 			const auto [entry, fresh] = _loaded.try_emplace(key);
 			auto &result = entry->second;
 			if (!fresh)
@@ -257,8 +270,8 @@ namespace
 			if (depth >= 128 || _loaded.size() > 512)
 				throw std::runtime_error("xlang module dependency limit exceeded");
 			std::size_t size;
-			auto input = embedded == _embedded.end() ? decode_module(read_file(path), &size) :
-				decode_module(embedded->second, &size);
+			auto input = embedded != _embedded.end() ? decode_module(embedded->second, &size) :
+				decode_module(artifact ? module::save_to_memory(*artifact) : read_file(path), &size);
 			if (size > 4 * module::max_file_size - _decoded_size)
 				throw std::runtime_error("linked xlang modules exceed 64 MiB");
 			_decoded_size += size;
@@ -584,6 +597,7 @@ namespace
 
 		fs_path _root_directory;
 		std::size_t _decoded_size;
+		const std::map<fs_path, const module *> *_artifacts;
 		std::shared_ptr<module> _result = std::make_shared<module>();
 		module_type_pool _type_pool;
 		std::map<module_type_ref, std::uint32_t> _canonical_types;
@@ -600,14 +614,15 @@ std::shared_ptr<x::module> x::load_module(const std::filesystem::path &path)
 }
 
 std::shared_ptr<x::module> x::load_module(const std::vector<std::byte> &bytes,
-	const std::filesystem::path &origin, std::vector<std::filesystem::path> *dependencies)
+	const std::filesystem::path &origin, std::vector<std::filesystem::path> *dependencies,
+	const std::map<std::filesystem::path, const module *> *artifacts)
 {
 	std::size_t decoded_size;
 	auto mod = decode_module(bytes, &decoded_size);
 	if (mod->_import.modules.empty())
 		return mod;
 	const auto root = std::filesystem::absolute(origin).lexically_normal();
-	return module_linker(root, decoded_size).link(*mod, root, dependencies);
+	return module_linker(root, decoded_size, artifacts).link(*mod, root, dependencies);
 }
 
 std::vector<std::byte> x::reload_module_signature(const module &image, bool ignore_class_layout)

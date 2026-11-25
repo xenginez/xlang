@@ -324,6 +324,40 @@ run(0 "^$" "${XC}" --aot coroutines.x)
 run(0 "^$" "${XC}" --aot "${CMAKE_CURRENT_LIST_DIR}/native_async_methods.x" -o "async-methods.${object_ext}")
 run(0 "^$" "${XC}" --aot "${CMAKE_CURRENT_LIST_DIR}/native_generators.x" -o "generators.${object_ext}")
 run(0 "^$" "${XC}" --aot "${CMAKE_CURRENT_LIST_DIR}/native_math.x" -o "native-math.${object_ext}")
+
+file(WRITE "${work}/project/lib.x" "var number = 40; public func result() -> int32 { return number + 2; }")
+file(WRITE "${work}/project/lib.xproj" [=[
+[project]
+name = "native-library"
+version = "1.2.0"
+sources = "."
+root = "lib.x"
+[build]
+type = "library"
+output = "out/native-library.xmod"
+]=])
+file(WRITE "${work}/project/main.x" [=[
+import "answer", type=package as answer;
+namespace app { func start() -> int32 { return answer.result(); } }
+]=])
+file(WRITE "${work}/project/app.xproj" [=[
+[project]
+name = "native-project"
+sources = "."
+root = "main.x"
+entry = "app.start"
+[build]
+type = "module"
+output = "../native-project.xmod"
+[dependencies]
+answer = { path = "lib.xproj", version = ">=1.0.0,<2.0.0" }
+]=])
+run(0 "^$" "${XB}" build --aot project/app.xproj)
+run(1 "native project builds require an executable project" "${XB}" build --aot project/lib.xproj)
+if(EXISTS "${work}/native-project.xmod" OR EXISTS "${work}/project/out/native-library.xmod")
+	message(FATAL_ERROR "The native project build wrote intermediate bytecode modules")
+endif()
+
 run(0 "^$" "${XC}" --aot tuples.x)
 run(0 "^$" "${XC}" --aot failure.x)
 run(0 "^$" "${XC}" --aot uninitialized.x)
@@ -336,7 +370,7 @@ set(link_project [=[
 cmake_minimum_required(VERSION 3.14)
 project(xlang_native_fixture C CXX)
 find_package(Threads REQUIRED)
-foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures objects exceptions coroutines async-methods generators native-math tuples failure uninitialized)
+foreach(name IN ITEMS program binary floating strings arrays array-failure aggregates closures objects exceptions coroutines async-methods generators native-math native-project tuples failure uninitialized)
 	set_source_files_properties("${name}.@object_ext@" PROPERTIES EXTERNAL_OBJECT TRUE)
 	add_executable(${name} "${name}.@object_ext@")
 	set_target_properties(${name} PROPERTIES LINKER_LANGUAGE C)
@@ -375,6 +409,7 @@ file(READ "${work}/linked/coroutines-${CONFIG}.txt" coroutines)
 file(READ "${work}/linked/async-methods-${CONFIG}.txt" async_methods)
 file(READ "${work}/linked/generators-${CONFIG}.txt" generators)
 file(READ "${work}/linked/native-math-${CONFIG}.txt" native_math)
+file(READ "${work}/linked/native-project-${CONFIG}.txt" native_project)
 file(READ "${work}/linked/tuples-${CONFIG}.txt" tuples)
 file(READ "${work}/linked/failure-${CONFIG}.txt" failure)
 file(READ "${work}/linked/uninitialized-${CONFIG}.txt" uninitialized)
@@ -394,6 +429,7 @@ run(42 "^$" "${coroutines}")
 run(42 "^$" "${async_methods}")
 run(42 "^$" "${generators}")
 run(42 "^$" "${native_math}")
+run(42 "^$" "${native_project}")
 run(42 "^$" "${tuples}")
 run(1 "^$" "${failure}")
 run(1 "^$" "${uninitialized}")

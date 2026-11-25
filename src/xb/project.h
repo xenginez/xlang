@@ -30,5 +30,5 @@ namespace x
 	};
 
 	project_config load_project(const std::filesystem::path &manifest, const std::string &display_name);
-	project_config build_project(const std::filesystem::path &manifest, bool check_only);
+	project_config build_project(const std::filesystem::path &manifest, bool check_only, bool native = false);
 }

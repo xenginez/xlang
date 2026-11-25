@@ -9,6 +9,10 @@
 #include "common/module_file.h"
 #include "common/module_interface.h"
 #include "frontend/compiler.h"
+#ifdef XLANG_ENABLE_AOT
+#include "runtime/jit_compiler.h"
+#include "runtime/loader.h"
+#endif
 
 namespace
 {
@@ -24,8 +28,11 @@ namespace
 	class project_build
 	{
 	public:
-		project_config run(const path &manifest, bool check_only)
+		project_config run(const path &manifest, bool check_only, bool native)
 		{
+#ifndef XLANG_ENABLE_AOT
+			if (native) throw std::runtime_error("native project compilation requires a build with XLANG_ENABLE_AOT");
+#endif
 			const auto &root = compile_project(manifest, false, {}, 0, check_only);
 			for (const auto *project : _pending)
 			{
@@ -34,6 +41,9 @@ namespace
 				if (_prebuilt.contains(std::filesystem::weakly_canonical(output)))
 					throw std::runtime_error("project output refers to a precompiled dependency '" + display(output) + "'");
 			}
+#ifdef XLANG_ENABLE_AOT
+			if (native) return emit_native_project(root);
+#endif
 			if (!check_only)
 				for (const auto *project : _pending)
 				{
@@ -52,6 +62,34 @@ namespace
 			project_config config;
 			std::optional<compiled_module> artifact;
 		};
+
+#ifdef XLANG_ENABLE_AOT
+		project_config emit_native_project(const project_node &root) const
+		{
+			if (root.config.library) throw std::runtime_error("native project builds require an executable project");
+			auto config = root.config;
+#ifdef _WIN32
+			config.output.replace_extension(".obj");
+#else
+			config.output.replace_extension(".o");
+#endif
+			validate_output(*root.artifact, config.output);
+			const auto &bytecode = root.artifact->bytecode;
+			std::shared_ptr<module> linked;
+			if (!bytecode._import.modules.empty())
+			{
+				std::map<path, const module *> artifacts;
+				for (const auto *dependency : _pending)
+					if (dependency->config.library)
+						artifacts.emplace(std::filesystem::weakly_canonical(dependency->config.output), &dependency->artifact->bytecode);
+				linked = load_module(module::save_to_memory(bytecode), root.config.output, nullptr, &artifacts);
+			}
+			const auto object = emit_native_object(linked ? *linked : bytecode);
+			std::filesystem::create_directories(config.output.parent_path());
+			write_file_atomically(config.output, object);
+			return config;
+		}
+#endif
 
 		const module *read_prebuilt(const path &file)
 		{
@@ -153,7 +191,7 @@ namespace
 	};
 }
 
-x::project_config x::build_project(const std::filesystem::path &manifest, bool check_only)
+x::project_config x::build_project(const std::filesystem::path &manifest, bool check_only, bool native)
 {
-	return project_build().run(manifest, check_only);
+	return project_build().run(manifest, check_only, native);
 }
