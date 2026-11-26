@@ -41,6 +41,9 @@ extern "C" std::int32_t invoke_then_write(std::int32_t (*)(std::int32_t), std::u
 extern "C" void store_callback(std::int32_t (*)(std::int32_t));
 extern "C" std::int32_t invoke_stored(std::int32_t);
 extern "C" std::int32_t notify_on_thread(void (*)(std::int32_t, const char *), std::int32_t);
+extern "C" void *start_result_on_thread(std::int32_t (*)(std::int32_t, const void *), std::int32_t);
+extern "C" std::int32_t finish_result_on_thread(void *);
+extern "C" std::int32_t call_result_on_thread(std::int32_t (*)(std::int32_t, const void *), std::int32_t);
 
 std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 {
@@ -64,6 +67,9 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 		{"math", "store_callback", reinterpret_cast<native_function>(store_callback)},
 		{"math", "invoke_stored", reinterpret_cast<native_function>(invoke_stored)},
 		{"math", "notify_on_thread", reinterpret_cast<native_function>(notify_on_thread)},
+		{"math", "start_result_on_thread", reinterpret_cast<native_function>(start_result_on_thread)},
+		{"math", "finish_result_on_thread", reinterpret_cast<native_function>(finish_result_on_thread)},
+		{"math", "call_result_on_thread", reinterpret_cast<native_function>(call_result_on_thread)},
 	};
 	return symbols;
 }

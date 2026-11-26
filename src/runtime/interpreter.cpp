@@ -1552,7 +1552,7 @@ namespace
 					{
 						if (_timers.empty() && _file_tasks.empty() && _socket_tasks.empty() && _http_tasks.empty() &&
 							_parallel_tasks.empty() && _instruction_slices.empty() && _shared_tasks.empty() && _process_tasks.empty() &&
-							(_deferred_foreign_callbacks == 0 || _pending_tasks.empty()))
+							(_queued_foreign_callbacks == 0 || _pending_tasks.empty()))
 							return finish_run();
 						wait_for_pending_work();
 						continue;
@@ -2882,7 +2882,7 @@ namespace
 			const bool instructions = !_instruction_slices.empty();
 			const bool shared = !_shared_tasks.empty();
 			auto deadline = _timers.empty() ? clock::time_point::max() : _timers.begin()->first;
-			if (_worker_stop.stop_possible() || !_process_tasks.empty() || _deferred_foreign_callbacks != 0 ||
+			if (_worker_stop.stop_possible() || !_process_tasks.empty() || _queued_foreign_callbacks != 0 ||
 				static_cast<int>(files) + static_cast<int>(sockets) + static_cast<int>(http) +
 					static_cast<int>(parallel) + static_cast<int>(instructions) + static_cast<int>(shared) > 1)
 				deadline = std::min(deadline, clock::now() + std::chrono::milliseconds(2));
@@ -4206,7 +4206,7 @@ namespace
 			return result;
 		}
 
-		void *retain_foreign_callback(const value &input, bool deferred)
+		void *retain_foreign_callback(const value &input, bool deferred, std::int32_t timeout_ms = 0)
 		{
 			const auto *closure = std::get_if<closure_ref>(&input);
 			if (!closure || !*closure) throw std::runtime_error("retained C callbacks require a function value");
@@ -4226,14 +4226,15 @@ namespace
 					return references_pointer(references_pointer, parameter);
 				})) throw std::runtime_error("deferred C callbacks cannot borrow opaque pointers");
 			}
-			const auto serial = deferred ? std::optional(_next_foreign_callback++) : std::nullopt;
+			const bool queued = deferred || timeout_ms != 0;
+			const auto serial = queued ? std::optional(_next_foreign_callback++) : std::nullopt;
 			foreign_value target{.callback = [this, function = *closure, signature](std::span<const foreign_value> arguments) {
 				return call_foreign_callback(function, *signature, arguments);
 			}};
-		const auto address = _foreign.retain_callback(signature, std::move(target), serial);
-		try { _retained_foreign_callbacks.emplace(address, retained_foreign_callback{*closure, signature, serial.value_or(0)}); }
-		catch (...) { _foreign.release_callback(address, serial.value_or(0)); throw; }
-		_deferred_foreign_callbacks += deferred;
+			const auto address = _foreign.retain_callback(signature, std::move(target), serial, timeout_ms);
+			try { _retained_foreign_callbacks.emplace(address, retained_foreign_callback{*closure, signature, serial.value_or(0)}); }
+			catch (...) { _foreign.release_callback(address, serial.value_or(0)); throw; }
+			_queued_foreign_callbacks += queued;
 			return address;
 		}
 
@@ -4242,22 +4243,41 @@ namespace
 			const auto found = _retained_foreign_callbacks.find(address);
 			if (found == _retained_foreign_callbacks.end()) return false;
 			_foreign.release_callback(address, found->second.serial);
-			_deferred_foreign_callbacks -= found->second.serial != 0;
+			_queued_foreign_callbacks -= found->second.serial != 0;
 			_retained_foreign_callbacks.erase(found);
 			return true;
 		}
 
 		void complete_foreign_callbacks()
 		{
-			if (_deferred_foreign_callbacks == 0) return;
+			if (_queued_foreign_callbacks == 0) return;
 			for (const auto &event : _foreign.take_callback_events())
 			{
+				if (event.reply && !event.reply->claim()) continue;
 				const auto found = std::ranges::find_if(_retained_foreign_callbacks,
 					[&](const auto &entry) { return entry.second.serial == event.serial; });
-				if (found == _retained_foreign_callbacks.end()) continue;
+				if (found == _retained_foreign_callbacks.end())
+				{
+					if (event.reply) event.reply->finish({});
+					continue;
+				}
 				const auto signature = found->second.type;
-				try { call_foreign_callback(found->second.function, *signature, event.arguments); }
-				catch (const foreign_callback_exception &failure) { report_uncaught("uncaught deferred C callback exception", failure.error); }
+				try
+				{
+					auto result = call_foreign_callback(found->second.function, *signature, event.arguments);
+					if (event.reply) event.reply->finish(std::move(result));
+				}
+				catch (const foreign_callback_exception &failure)
+				{
+					if (event.reply) event.reply->finish({});
+					report_uncaught(event.reply ? "uncaught synchronous C callback exception" :
+						"uncaught deferred C callback exception", failure.error);
+				}
+				catch (...)
+				{
+					if (event.reply) event.reply->finish({});
+					throw;
+				}
 			}
 		}
 
@@ -4596,7 +4616,8 @@ namespace
 				}
 				return;
 			}
-			if (function >= standard_function::ffi_callbacks_available && function <= standard_function::ffi_release_callback)
+			if ((function >= standard_function::ffi_callbacks_available && function <= standard_function::ffi_release_callback) ||
+				function == standard_function::ffi_retain_synchronous)
 			{
 				try
 				{
@@ -4605,6 +4626,12 @@ namespace
 					{
 						const auto deferred = pop_as<bool>();
 						push(c_pointer{retain_foreign_callback(pop(), deferred)});
+					}
+					else if (function == standard_function::ffi_retain_synchronous)
+					{
+						const auto timeout = pop_as<std::int32_t>();
+						if (timeout <= 0) throw std::runtime_error("synchronous C callback timeout must be positive");
+						push(c_pointer{retain_foreign_callback(pop(), false, timeout)});
 					}
 					else
 					{
@@ -4738,7 +4765,7 @@ namespace
 		std::vector<task_ref> _foreign_callback_callers;
 		std::map<void *, retained_foreign_callback> _retained_foreign_callbacks;
 		std::uint64_t _next_foreign_callback = 1;
-		std::size_t _deferred_foreign_callbacks = 0;
+		std::size_t _queued_foreign_callbacks = 0;
 		task_ref _root = nullptr;
 		task_ref _active = nullptr;
 		std::set<task_ref> _pending_tasks;

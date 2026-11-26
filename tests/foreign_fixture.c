@@ -189,3 +189,64 @@ EXPORT int32_t notify_on_thread(void (*callback)(int32_t, const char *), int32_t
 	return pthread_join(thread, NULL) == 0 ? 0 : -2;
 #endif
 }
+
+typedef int32_t (*result_callback)(int32_t, const void *);
+
+struct callback_job
+{
+	result_callback callback;
+	int32_t argument, result;
+#ifdef _WIN32
+	HANDLE thread;
+#else
+	pthread_t thread;
+#endif
+};
+
+#ifdef _WIN32
+static DWORD WINAPI result_thread(void *opaque)
+#else
+static void *result_thread(void *opaque)
+#endif
+{
+	struct callback_job *job = opaque;
+	const int32_t borrowed = job->argument + 1;
+	job->result = job->callback(job->argument, &borrowed);
+	return 0;
+}
+
+EXPORT void *start_result_on_thread(result_callback callback, int32_t value)
+{
+	struct callback_job *job = malloc(sizeof(*job));
+	if (!job) return NULL;
+	job->callback = callback;
+	job->argument = value;
+#ifdef _WIN32
+	job->thread = CreateThread(NULL, 0, result_thread, job, 0, NULL);
+	if (job->thread) return job;
+#else
+	if (pthread_create(&job->thread, NULL, result_thread, job) == 0) return job;
+#endif
+	free(job);
+	return NULL;
+}
+
+EXPORT int32_t finish_result_on_thread(void *opaque)
+{
+	struct callback_job *job = opaque;
+	if (!job) return -1;
+#ifdef _WIN32
+	if (WaitForSingleObject(job->thread, INFINITE) != WAIT_OBJECT_0) return -2;
+	CloseHandle(job->thread);
+#else
+	if (pthread_join(job->thread, NULL) != 0) return -2;
+#endif
+	const int32_t result = job->result;
+	free(job);
+	return result;
+}
+
+EXPORT int32_t call_result_on_thread(result_callback callback, int32_t value)
+{
+	return finish_result_on_thread(start_result_on_thread(callback, value));
+}

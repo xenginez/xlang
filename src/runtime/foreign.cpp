@@ -1,6 +1,7 @@
 #include "foreign.h"
 
 #include <atomic>
+#include <chrono>
 
 #include <stdexcept>
 #include <utility>
@@ -539,6 +540,13 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &, std::span<c
 x::foreign_runtime::~foreign_runtime()
 {
 #ifdef XLANG_ENABLE_FFI
+#if FFI_CLOSURES
+	{
+		const std::lock_guard lock(_state->event_mutex);
+		for (auto &event : _state->events)
+			if (event.reply) event.reply->finish({});
+	}
+#endif
 	_state->libraries.clear();
 #endif
 }
@@ -552,29 +560,80 @@ bool x::foreign_runtime::callbacks_available() const
 #endif
 }
 
+bool x::foreign_callback_reply::claim()
+{
+	const std::lock_guard lock(_mutex);
+	if (_status != status::queued)
+		return false;
+	_status = status::running;
+	_changed.notify_one();
+	return true;
+}
+
+void x::foreign_callback_reply::finish(foreign_value value)
+{
+	const std::lock_guard lock(_mutex);
+	if (_status == status::expired)
+		return;
+	_result = std::move(value);
+	_status = status::finished;
+	_changed.notify_one();
+}
+
+x::foreign_value x::foreign_callback_reply::wait(std::int32_t timeout_ms)
+{
+	std::unique_lock lock(_mutex);
+	if (!_changed.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this] { return _status != status::queued; }))
+	{
+		_status = status::expired;
+		return {};
+	}
+	// Once the VM starts, it may read pointers borrowed from the C caller.
+	_changed.wait(lock, [this] { return _status == status::finished; });
+	return std::move(_result);
+}
+
 void *x::foreign_runtime::retain_callback(std::shared_ptr<const foreign_callback_type> type, foreign_value callback,
-	std::optional<std::uint64_t> deferred)
+	std::optional<std::uint64_t> queued, std::int32_t timeout_ms)
 {
 #if defined(XLANG_ENABLE_FFI) && FFI_CLOSURES
 	if (_state->callbacks.size() >= 128) throw std::runtime_error("retained C callback limit exceeded");
 	std::unique_ptr<callback_trampoline> trampoline;
-	if (deferred)
+	if (queued)
 	{
-		callback.callback = [state = _state.get(), serial = *deferred](std::span<const foreign_value> arguments) -> foreign_value {
+		auto direct = std::move(callback.callback);
+		callback.callback = [state = _state.get(), serial = *queued, timeout_ms, direct = std::move(direct)]
+			(std::span<const foreign_value> arguments) -> foreign_value {
+			if (timeout_ms && state->owner == std::this_thread::get_id())
+				return direct(arguments);
 			std::size_t text_remaining = 65536;
 			const auto check = [&](const auto &self, const foreign_value &item) -> void {
-				if (item.text.size() > text_remaining) throw std::runtime_error("deferred C callback arguments exceed size limit");
+				if (item.text.size() > text_remaining)
+					throw std::runtime_error(timeout_ms ? "synchronous C callback arguments exceed size limit" :
+						"deferred C callback arguments exceed size limit");
 				text_remaining -= item.text.size();
 				for (const auto &field : item.fields) self(self, field);
 			};
 			for (const auto &item : arguments) check(check, item);
-			const std::lock_guard lock(state->event_mutex);
-			if (state->events.size() >= 128) throw std::runtime_error("too many deferred C callback events");
-			state->events.push_back({serial, {arguments.begin(), arguments.end()}});
-			return {};
+			auto reply = timeout_ms ? std::make_shared<foreign_callback_reply>() : nullptr;
+			{
+				const std::lock_guard lock(state->event_mutex);
+				if (state->events.size() >= 128)
+					throw std::runtime_error(timeout_ms ? "too many queued C callback events" : "too many deferred C callback events");
+				state->events.push_back({serial, {arguments.begin(), arguments.end()}, reply});
+			}
+			return reply ? reply->wait(timeout_ms) : foreign_value{};
 		};
-		trampoline = std::make_unique<callback_trampoline>(std::move(type), std::move(callback), [] { return true; },
-			[state = _state.get()](std::exception_ptr error) {
+		trampoline = std::make_unique<callback_trampoline>(std::move(type), std::move(callback),
+			[state = _state.get(), timeout_ms] {
+				return !timeout_ms || state->owner != std::this_thread::get_id() ||
+					(state->calling && !state->calling->error());
+			}, [state = _state.get(), timeout_ms](std::exception_ptr error) {
+				if (timeout_ms && state->owner == std::this_thread::get_id() && state->calling)
+				{
+					state->calling->remember_failure(std::move(error));
+					return;
+				}
 				const std::lock_guard lock(state->event_mutex);
 				if (!state->event_failure) state->event_failure = std::move(error);
 			});
@@ -618,7 +677,13 @@ std::vector<x::foreign_callback_event> x::foreign_runtime::take_callback_events(
 {
 #if defined(XLANG_ENABLE_FFI) && FFI_CLOSURES
 	const std::lock_guard lock(_state->event_mutex);
-	if (auto failure = std::exchange(_state->event_failure, {})) std::rethrow_exception(failure);
+	if (auto failure = std::exchange(_state->event_failure, {}))
+	{
+		for (auto &event : _state->events)
+			if (event.reply) event.reply->finish({});
+		_state->events.clear();
+		std::rethrow_exception(failure);
+	}
 	return std::exchange(_state->events, {});
 #else
 	return {};

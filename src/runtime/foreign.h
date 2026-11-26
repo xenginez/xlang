@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstddef>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -52,10 +54,26 @@ namespace x
 		std::function<foreign_value(std::span<const foreign_value>)> callback;
 	};
 
+	class foreign_callback_reply
+	{
+	public:
+		bool claim();
+		void finish(foreign_value value);
+		foreign_value wait(std::int32_t timeout_ms);
+
+	private:
+		enum class status { queued, running, finished, expired };
+		std::mutex _mutex;
+		std::condition_variable _changed;
+		status _status = status::queued;
+		foreign_value _result;
+	};
+
 	struct foreign_callback_event
 	{
 		std::uint64_t serial;
 		std::vector<foreign_value> arguments;
+		std::shared_ptr<foreign_callback_reply> reply;
 	};
 
 	class foreign_runtime
@@ -69,7 +87,7 @@ namespace x
 		foreign_value call(const foreign_signature &signature, std::span<const foreign_value> arguments);
 		bool callbacks_available() const;
 		void *retain_callback(std::shared_ptr<const foreign_callback_type> type, foreign_value callback,
-			std::optional<std::uint64_t> deferred);
+			std::optional<std::uint64_t> queued, std::int32_t timeout_ms = 0);
 		bool release_callback(void *address, std::uint64_t serial);
 		std::vector<foreign_callback_event> take_callback_events();
 

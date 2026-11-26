@@ -5,6 +5,10 @@ import "std.concurrent" as concurrent;
 [extern = "native.store_callback"] func store(callback: cptr);
 [extern = "native.invoke_stored"] func invoke(input: int32) -> int32;
 [extern = "native.notify_on_thread"] func notifyOnThread(callback: cptr, input: int32) -> int32;
+[extern = "native.start_result_on_thread"] func startResult(callback: cptr, input: int32) -> cptr;
+[extern = "native.finish_result_on_thread"] func finishResult(job: cptr) -> int32;
+[extern = "native.call_result_on_thread"] func callOnThread(callback: cptr, input: int32) -> int32;
+[extern = "native.read_opaque"] func read(value: cptr) -> int32;
 
 class Box { var n: int32; construct(n: int32) { this.n = n; } public func value() -> int32 { return this.n; } }
 
@@ -36,5 +40,29 @@ func async main() -> int32 {
 	});
 	defer { ffi.release(event); }
 	if (notifyOnThread(event, 40) != 0 || notifyOnThread(event, 2) != 0) { return 8; }
-	return await channel.receive() + await channel.receive();
+	var total = await channel.receive() + await channel.receive();
+	var received = concurrent.Channel<int32>(1);
+	var reply = ffi.retainSynchronous(func([received], value: int32, borrowed: cptr) -> int32 {
+		var number = read(borrowed);
+		received.trySend(number);
+		return value + number;
+	}, 2000);
+	defer { ffi.release(reply); }
+	var job = startResult(reply, 20);
+	if (job == null) { return 9; }
+	var argument = await received.receive();
+	if (finishResult(job) != 41 || argument != 21) { return 10; }
+	var timeout = concurrent.Channel<int32>(1);
+	var expires = ffi.retainSynchronous(func([timeout], value: int32, borrowed: cptr) -> int32 {
+		timeout.trySend(value);
+		return read(borrowed);
+	}, 20);
+	defer { ffi.release(expires); }
+	if (callOnThread(expires, 3) != 0) { return 11; }
+	// The owning VM drains the expired callback when it wakes the next task.
+	var second = startResult(reply, 10);
+	if (second == null) { return 12; }
+	if (await received.receive() != 11 || finishResult(second) != 21) { return 13; }
+	if (timeout.length() != 0) { return 14; }
+	return total;
 }
