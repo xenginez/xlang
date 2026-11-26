@@ -316,7 +316,8 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::time_zone_resolve: return resolve_local_time(std::get<std::int64_t>(arguments[0]), text(1), integer(2));
 	case fn::fs_watch_available: return directory_watches::available();
 	case fn::fs_watch_open: return _watches.open(text(0));
-	case fn::fs_watch_open_file: return _watches.open(text(0), true);
+	case fn::fs_watch_open_file: return _watches.open(text(0), directory_watches::scope::file);
+	case fn::fs_watch_open_tree: return _watches.open(text(0), directory_watches::scope::tree);
 	case fn::fs_watch_poll: return _watches.poll(integer(0));
 	case fn::fs_watch_close: _watches.close(integer(0)); return {};
 	case fn::thread_id: return thread_id();

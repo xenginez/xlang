@@ -166,6 +166,7 @@ ctest --test-dir build -C Debug -R xlang.standard_library --output-on-failure
 - `foreach (change : fs.watch(path, intervalMilliseconds))` 读取路径的创建、修改和删除事件。监听在首次迭代时建立基线，按间隔检查指定路径的元数据。两次检查之间的多次变更可能合并为一次事件。
 - `fs.openDirectoryWatcher(path)` 在 Windows 和 Linux 上监听目录直属条目。`watcher.poll()` 取出一批系统事件，重命名以旧路径删除、新路径创建表示。`foreach (change : fs.watchDirectory(path, intervalMilliseconds))` 在没有事件时异步等待，并在退出迭代时释放监听。`fs.directoryWatchAvailable()` 查询平台支持，直接打开的监听器用 `close()` 释放。
 - `fs.openFileWatcher(path)` 和 `fs.watchFileEvents(path, intervalMilliseconds)` 监听父目录中的单个文件名，支持目标文件后续创建或原子替换。事件中的路径沿用调用者传入的路径。父目录需在打开监听时存在。
+- 给 `fs.openDirectoryWatcher(path, true)` 或 `fs.watchDirectory(path, intervalMilliseconds, true)` 传入 `true` 可监听整棵目录树。Linux 在收到新增或移入目录的通知后开始监听其子目录，并报告扫描到的新增条目。收到队列溢出错误时重新扫描目录并创建监听器。
 
 ## 日历
 

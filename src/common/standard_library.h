@@ -54,6 +54,7 @@ namespace x
 		http3_disconnect, http3_take_request, http3_take_headers, http3_take_body, http3_respond,
 		http3_response_pending, http3_cancel_response,
 		fs_watch_open_file,
+		fs_watch_open_tree,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -267,6 +268,7 @@ namespace x
 		{"http3ResponsePending", standard_type::bool_, {standard_type::int32_, standard_type::int32_, standard_type::int64_}},
 		{"http3CancelResponse", standard_type::void_, {standard_type::int32_, standard_type::int32_, standard_type::int64_}},
 		{"fsWatchOpenFile", standard_type::int32_, {standard_type::string_}},
+		{"fsWatchOpenTree", standard_type::int32_, {standard_type::string_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

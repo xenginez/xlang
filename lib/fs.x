@@ -73,10 +73,10 @@ public class FileSystemWatcher {
 	var path: string;
 	var singleFile: bool;
 
-	protected construct(path: string, singleFile: bool) {
+	protected construct(path: string, handle: int32, singleFile: bool) {
 		this.path = path;
 		this.singleFile = singleFile;
-		this.handle = singleFile ? host.fsWatchOpenFile(path) : host.fsWatchOpen(path);
+		this.handle = handle;
 	}
 
 	public func closed() -> bool { return this.handle == 0; }
@@ -100,26 +100,32 @@ public class FileSystemWatcher {
 }
 
 public class DirectoryWatcher : FileSystemWatcher {
-	private construct(path: string) { super(path, false); }
-	public func static open(path: string) -> DirectoryWatcher { return DirectoryWatcher(path); }
+	private construct(path: string, handle: int32) { super(path, handle, false); }
+	public func static open(path: string) -> DirectoryWatcher { return DirectoryWatcher.open(path, false); }
+	public func static open(path: string, recursive: bool) -> DirectoryWatcher {
+		return DirectoryWatcher(path, recursive ? host.fsWatchOpenTree(path) : host.fsWatchOpen(path));
+	}
 }
 
 public class FileWatcher : FileSystemWatcher {
-	private construct(path: string) { super(path, true); }
+	private construct(path: string) { super(path, host.fsWatchOpenFile(path), true); }
 	public func static open(path: string) -> FileWatcher { return FileWatcher(path); }
 }
 
 public func directoryWatchAvailable() -> bool { return host.fsWatchAvailable(); }
 public func openDirectoryWatcher(path: string) -> DirectoryWatcher { return DirectoryWatcher.open(path); }
+public func openDirectoryWatcher(path: string, recursive: bool) -> DirectoryWatcher {
+	return DirectoryWatcher.open(path, recursive);
+}
 public func openFileWatcher(path: string) -> FileWatcher { return FileWatcher.open(path); }
 
-func async generator watchNative(path: string, intervalMilliseconds: int32, singleFile: bool) -> FileChange {
+func async generator watchNative(path: string, intervalMilliseconds: int32, singleFile: bool, recursive: bool) -> FileChange {
 	if (intervalMilliseconds <= 0) {
 		throw singleFile ? "file watch interval must be positive" : "directory watch interval must be positive";
 	}
 	var watcher: FileSystemWatcher = null;
 	if (singleFile) { watcher = openFileWatcher(path); }
-	else { watcher = openDirectoryWatcher(path); }
+	else { watcher = openDirectoryWatcher(path, recursive); }
 	defer { watcher.close(); }
 	while (true) {
 		var events = watcher.poll();
@@ -134,11 +140,15 @@ func async generator watchNative(path: string, intervalMilliseconds: int32, sing
 }
 
 public func watchDirectory(path: string, intervalMilliseconds: int32) -> generator<FileChange> {
-	return watchNative(path, intervalMilliseconds, false);
+	return watchDirectory(path, intervalMilliseconds, false);
+}
+
+public func watchDirectory(path: string, intervalMilliseconds: int32, recursive: bool) -> generator<FileChange> {
+	return watchNative(path, intervalMilliseconds, false, recursive);
 }
 
 public func watchFileEvents(path: string, intervalMilliseconds: int32) -> generator<FileChange> {
-	return watchNative(path, intervalMilliseconds, true);
+	return watchNative(path, intervalMilliseconds, true, false);
 }
 
 public func async generator watch(path: string, intervalMilliseconds: int32) -> FileChange {

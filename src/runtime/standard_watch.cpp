@@ -42,8 +42,8 @@ namespace
 	class watcher
 	{
 	public:
-		watcher(const std::filesystem::path &path, std::filesystem::path file)
-			: _file(std::move(file))
+		watcher(const std::filesystem::path &path, std::filesystem::path file, bool recursive)
+			: _file(std::move(file)), _recursive(recursive)
 		{
 			const auto directory = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY,
 				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -128,7 +128,7 @@ namespace
 			ResetEvent(_event.get());
 			_operation = {};
 			_operation.hEvent = _event.get();
-			if (!ReadDirectoryChangesW(_directory.get(), _buffer.data(), static_cast<DWORD>(_buffer.size()), FALSE,
+			if (!ReadDirectoryChangesW(_directory.get(), _buffer.data(), static_cast<DWORD>(_buffer.size()), _recursive,
 				FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
 				FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_ATTRIBUTES, nullptr, &_operation, nullptr))
 				watch_error("cannot monitor directory changes");
@@ -141,6 +141,7 @@ namespace
 		alignas(DWORD) std::array<std::byte, 65536> _buffer;
 		bool _pending = false;
 		bool _case_sensitive = false;
+		bool _recursive;
 	};
 #elif defined(__linux__)
 	[[noreturn]] void watch_error(const char *message)
@@ -151,20 +152,112 @@ namespace
 	class watcher
 	{
 	public:
-		watcher(const std::filesystem::path &path, std::filesystem::path file)
-			: _file(std::move(file))
+		watcher(const std::filesystem::path &path, std::filesystem::path file, bool recursive)
+			: _root(std::filesystem::absolute(path)), _file(std::move(file)), _recursive(recursive)
 		{
 			_descriptor = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 			if (_descriptor < 0) watch_error("cannot open directory watcher");
-			if (inotify_add_watch(_descriptor, path.c_str(), IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB |
-				IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF) >= 0) return;
-			const auto error = errno;
-			::close(_descriptor);
-			throw std::system_error(error, std::generic_category(), "cannot monitor directory changes");
+			try
+			{
+				_root_watch = add_directory({});
+				if (_recursive) add_children({}, nullptr);
+			}
+			catch (...)
+			{
+				::close(_descriptor);
+				throw;
+			}
 		}
 		~watcher() { ::close(_descriptor); }
 
 		std::vector<std::string> poll()
+		{
+			if (_failed)
+				throw std::runtime_error("recursive directory watcher needs to be reopened");
+			try { return read_events(); }
+			catch (...)
+			{
+				_failed = _recursive;
+				throw;
+			}
+		}
+
+	private:
+		static constexpr std::size_t max_directories = 4096;
+		static constexpr std::size_t max_events = 32768;
+
+		int add_directory(const std::filesystem::path &relative)
+		{
+			const auto directory = relative.empty() ? _root : _root / relative;
+			auto mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB |
+				IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF;
+			if (!relative.empty()) mask |= IN_DONT_FOLLOW;
+			const auto watch = inotify_add_watch(_descriptor, directory.c_str(), mask);
+			if (watch < 0)
+			{
+				if (!relative.empty() && (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)) return -1;
+				watch_error("cannot monitor directory changes");
+			}
+			if (_paths.contains(watch)) return -1;
+			if (_paths.size() == max_directories)
+			{
+				inotify_rm_watch(_descriptor, watch);
+				throw std::runtime_error("recursive directory watch limit exceeded");
+			}
+			_paths.emplace(watch, relative);
+			return watch;
+		}
+
+		void add_children(std::filesystem::path directory, std::vector<std::string> *events)
+		{
+			std::vector<std::filesystem::path> pending{std::move(directory)};
+			while (!pending.empty())
+			{
+				auto relative = std::move(pending.back());
+				pending.pop_back();
+				std::error_code error;
+				auto current = std::filesystem::directory_iterator(_root / relative, error);
+				const auto disappeared = [](const std::error_code &error) {
+					return error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory;
+				};
+				if (disappeared(error)) continue;
+				if (error) throw std::system_error(error, "cannot enumerate watched directory");
+				for (; current != std::filesystem::directory_iterator{}; current.increment(error))
+				{
+					const auto child = relative / current->path().filename();
+					const auto type = current->symlink_status(error).type();
+					if (disappeared(error)) { error.clear(); continue; }
+					if (error) throw std::system_error(error, "cannot inspect watched directory entry");
+					if (events && type != std::filesystem::file_type::not_found) append(*events, "create", child);
+					if (type == std::filesystem::file_type::directory && add_directory(child) >= 0)
+						pending.push_back(child);
+				}
+				if (error && !disappeared(error)) throw std::system_error(error, "cannot enumerate watched directory");
+			}
+		}
+
+		void remove_tree(const std::filesystem::path &relative)
+		{
+			for (auto it = _paths.begin(); it != _paths.end();)
+			{
+				const auto &path = it->second;
+				if (std::mismatch(relative.begin(), relative.end(), path.begin(), path.end()).first == relative.end())
+				{
+					inotify_rm_watch(_descriptor, it->first);
+					it = _paths.erase(it);
+				}
+				else ++it;
+			}
+		}
+
+		static void append(std::vector<std::string> &events, const char *kind, const std::filesystem::path &path)
+		{
+			if (events.size() >= max_events * 2)
+				throw std::runtime_error("directory watch event queue overflowed");
+			append_event(events, kind, path);
+		}
+
+		std::vector<std::string> read_events()
 		{
 			alignas(inotify_event) std::array<std::byte, 65536> buffer;
 			ssize_t bytes;
@@ -180,22 +273,39 @@ namespace
 				const auto &event = *reinterpret_cast<const inotify_event *>(buffer.data() + offset);
 				offset += sizeof(inotify_event) + event.len;
 				if (event.mask & IN_Q_OVERFLOW) throw std::runtime_error("directory watch event queue overflowed");
+				const auto watched = _paths.find(event.wd);
+				if (watched == _paths.end()) continue;
 				if (event.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT | IN_IGNORED))
-					throw std::runtime_error("watched directory is no longer available");
+				{
+					if (event.wd == _root_watch) throw std::runtime_error("watched directory is no longer available");
+					const auto path = watched->second;
+					remove_tree(path);
+					continue;
+				}
 				if (event.len == 0) continue;
 				const auto length = std::find(event.name, event.name + event.len, '\0') - event.name;
 				const std::string_view name(event.name, length);
 				if (!_file.empty() && name != _file.native()) continue;
+				const auto path = watched->second / name;
 				const char *kind = event.mask & (IN_CREATE | IN_MOVED_TO) ? "create" :
 					event.mask & (IN_DELETE | IN_MOVED_FROM) ? "delete" : "modify";
-				append_event(events, kind, name);
+				append(events, kind, path);
+				if (_recursive && (event.mask & IN_ISDIR))
+				{
+					if (event.mask & (IN_DELETE | IN_MOVED_FROM)) remove_tree(path);
+					else if ((event.mask & (IN_CREATE | IN_MOVED_TO)) && add_directory(path) >= 0)
+						add_children(path, &events);
+				}
 			}
 			return events;
 		}
 
-	private:
-		std::filesystem::path _file;
+		std::filesystem::path _root, _file;
+		std::map<int, std::filesystem::path> _paths;
 		int _descriptor;
+		int _root_watch = -1;
+		bool _recursive;
+		bool _failed = false;
 	};
 #endif
 }
@@ -220,13 +330,13 @@ bool x::directory_watches::available()
 #endif
 }
 
-std::int32_t x::directory_watches::open(const std::string &path, bool single_file)
+std::int32_t x::directory_watches::open(const std::string &path, scope watch_scope)
 {
 #if defined(_WIN32) || defined(__linux__)
 	if (path.empty() || path.find('\0') != std::string::npos) throw std::runtime_error("invalid directory watch path");
 	auto root = utf8_path(path);
 	std::filesystem::path file;
-	if (single_file)
+	if (watch_scope == scope::file)
 	{
 		file = root.filename();
 		if (file.empty() || file == "." || file == "..")
@@ -238,7 +348,7 @@ std::int32_t x::directory_watches::open(const std::string &path, bool single_fil
 	if (_state->open_watches.size() >= 32 || _state->next > std::numeric_limits<std::int32_t>::max())
 		throw std::runtime_error("directory watch limit exceeded");
 	const auto handle = static_cast<std::int32_t>(_state->next);
-	_state->open_watches.emplace(handle, std::make_unique<watcher>(root, std::move(file)));
+	_state->open_watches.emplace(handle, std::make_unique<watcher>(root, std::move(file), watch_scope == scope::tree));
 	++_state->next;
 	return handle;
 #else

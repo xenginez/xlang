@@ -1483,6 +1483,64 @@ file(WRITE "${work}/native_file_watch.x" "${native_file_watch}")
 expect_command(0 "^$" "^$" "${XC}" native_file_watch.x)
 expect_command(42 "^$" "^$" "${X}" run native_file_watch.xmod)
 
+file(MAKE_DIRECTORY "${work}/watch-tree/existing/nested")
+file(REMOVE
+	"${work}/watch-tree/existing/nested/child.tmp"
+	"${work}/watch-tree/added/first.tmp"
+	"${work}/watch-tree/moved/first.tmp"
+	"${work}/watch-tree/moved/second.tmp")
+set(native_tree_watch [=[
+import "std.fs" as fs;
+import "std.async" as tasks;
+import "std.processing" as process;
+
+func async find(watcher: fs.DirectoryWatcher, path: string, kind: fs.ChangeKind) -> bool {
+	foreach (attempt : 0..200) {
+		foreach (event : watcher.poll()) {
+			if (event.path == path && event.kind == kind) { return true; }
+		}
+		await tasks.sleep(5);
+	}
+	return false;
+}
+
+func async main() -> int32 {
+	if (!fs.directoryWatchAvailable()) { return 42; }
+	var root = "watch-tree";
+	var deep = fs.join(fs.join(fs.join(root, "existing"), "nested"), "child.tmp");
+	var added = fs.join(root, "added");
+	var moved = fs.join(root, "moved");
+	if (fs.isDirectory(added)) { fs.remove(added); }
+	if (fs.isDirectory(moved)) { fs.remove(moved); }
+	var tree = fs.openDirectoryWatcher(root, true);
+	defer { tree.close(); }
+	var immediate = fs.openDirectoryWatcher(root);
+	defer { immediate.close(); }
+	fs.writeText(deep, "child");
+	if (!await find(tree, deep, fs.ChangeKind.Created)) { return 1; }
+	foreach (event : immediate.poll()) { if (event.path == deep) { return 2; } }
+	fs.createDirectories(added);
+	if (!await find(tree, added, fs.ChangeKind.Created)) { return 3; }
+	var first = fs.join(added, "first.tmp");
+	fs.writeText(first, "first");
+	if (!await find(tree, first, fs.ChangeKind.Created)) { return 4; }
+	if (process.run("@cmake_executable@", ["-E", "rename", added, moved]) != 0) { return 5; }
+	if (!await find(tree, moved, fs.ChangeKind.Created)) { return 6; }
+	var second = fs.join(moved, "second.tmp");
+	fs.writeText(second, "second");
+	if (!await find(tree, second, fs.ChangeKind.Created)) { return 7; }
+	fs.remove(second);
+	if (!await find(tree, second, fs.ChangeKind.Deleted)) { return 8; }
+	fs.remove(fs.join(moved, "first.tmp"));
+	fs.remove(moved);
+	return 42;
+}
+]=])
+string(CONFIGURE "${native_tree_watch}" native_tree_watch @ONLY)
+file(WRITE "${work}/native_tree_watch.x" "${native_tree_watch}")
+expect_command(0 "^$" "^$" "${XC}" native_tree_watch.x)
+expect_command(42 "^$" "^$" "${X}" run native_tree_watch.xmod)
+
 if(DEFINED PROCESS_FIXTURE)
 	file(TO_CMAKE_PATH "${PROCESS_FIXTURE}" executable)
 	set(process_fixture [=[
