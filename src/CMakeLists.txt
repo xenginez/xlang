@@ -46,8 +46,14 @@ if(BUILD_TESTING)
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> "-DLIB=${PROJECT_SOURCE_DIR}/lib"
 		-DHTTP=${XLANG_ENABLE_HTTP} -DJIT=${XLANG_ENABLE_JIT} -DPROCESS_FIXTURE=$<TARGET_FILE:xlang_process_fixture>
 		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
+	find_program(XLANG_TEST_NODE node)
+	if(XLANG_TEST_NODE)
+		add_test(NAME xlang.websocket_compression
+			COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/websocket_compression.cjs"
+			$<TARGET_FILE:xc> $<TARGET_FILE:x>)
+		set_tests_properties(xlang.websocket_compression PROPERTIES TIMEOUT 30)
+	endif()
 	if(XLANG_ENABLE_HTTP OR XLANG_ENABLE_TLS_SERVER OR XLANG_ENABLE_HTTP2)
-		find_program(XLANG_TEST_NODE node)
 		find_program(XLANG_TEST_OPENSSL openssl)
 	endif()
 	if(XLANG_ENABLE_HTTP2 AND XLANG_TEST_NODE)

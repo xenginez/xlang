@@ -4,11 +4,11 @@ target_link_libraries(xlang_loader PUBLIC xlang_module)
 add_library(xlang_runtime STATIC ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
 	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp
 	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp ../runtime/standard_http2.cpp ../runtime/standard_time.cpp
-	../runtime/standard_watch.cpp
+	../runtime/standard_watch.cpp ../runtime/standard_websocket.cpp
 	../runtime/parallel_workers.cpp ../runtime/parallel_shared.cpp)
 add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
 target_link_libraries(xlang_native PRIVATE xlang_module)
-target_link_libraries(xlang_runtime PUBLIC xlang_loader PRIVATE Threads::Threads xlang_native xlang_process)
+target_link_libraries(xlang_runtime PUBLIC xlang_loader PRIVATE Threads::Threads xlang_native xlang_process ZLIB::ZLIBSTATIC)
 if(WIN32)
 	target_link_libraries(xlang_runtime PRIVATE ws2_32 bcrypt)
 endif()

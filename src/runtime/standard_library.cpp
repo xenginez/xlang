@@ -379,6 +379,14 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 			std::get<std::vector<std::string>>(std::move(arguments[3])), std::get<std::vector<std::byte>>(std::move(arguments[4])));
 		return {};
 	case fn::http2_response_pending: return _http2.response_pending(integer(0), integer(1));
+	case fn::ws_deflate: return websocket_deflate(std::get<std::vector<std::byte>>(arguments[0]));
+	case fn::ws_inflate_open: return _websocket.open();
+	case fn::ws_inflate_close: _websocket.close(integer(0)); return {};
+	case fn::ws_inflate_feed:
+		_websocket.feed(integer(0), std::get<std::vector<std::byte>>(std::move(arguments[1])), std::get<bool>(arguments[2]));
+		return {};
+	case fn::ws_inflate_pull: return _websocket.pull(integer(0));
+	case fn::ws_inflate_pending: return _websocket.pending(integer(0));
 	case fn::tls_server_open: return _network.is_open(integer(0));
 	case fn::random_bytes: return secure_random(integer(0));
 	case fn::slice_bytes:

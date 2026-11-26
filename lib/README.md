@@ -103,6 +103,8 @@ func async main() {
 
 握手与帧格式遵循 [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)。
 
+在 `request.upgradeWebSocket(subprotocol, true)` 或 `connectWebSocket(url, subprotocol, headers, options, true)` 中开启 `permessage-deflate` 协商，使用 `ws.compressionEnabled()` 查询连接的协商结果。压缩字典按消息重置。`sendText` 和 `sendBinary` 在压缩能减小消息时使用压缩，`sendBinaryStream` 直接发送各段。`receiveFragments` 按最多 64 KiB 的解压块交付数据，`receive` 的 1 MiB 上限按解压后的长度计算。[RFC 7692](https://www.rfc-editor.org/rfc/rfc7692.html)
+
 ## HTTP/2
 
 用 `-DXLANG_ENABLE_HTTP2=ON` 和 nghttp2 1.61 或更新版本构建运行时。启用 `XLANG_ENABLE_TLS_SERVER` 后，`http2.listenTls(address, port, certificate, key)` 可通过 ALPN 接受 `h2`。明文 `http2.listen(address, port)` 接受直接发送 HTTP/2 连接前言的客户端。`http2.available()` 查询当前构建的支持状态。

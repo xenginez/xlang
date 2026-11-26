@@ -49,6 +49,7 @@ namespace x
 		tls_listen_protocols, tls_server_protocol,
 		http2_available, http2_open, http2_close, http2_active, http2_feed, http2_drain,
 		http2_take_request, http2_take_headers, http2_take_body, http2_respond, http2_response_pending,
+		ws_deflate, ws_inflate_open, ws_inflate_close, ws_inflate_feed, ws_inflate_pull, ws_inflate_pending,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -239,6 +240,12 @@ namespace x
 		{"http2Respond", standard_type::void_, {standard_type::int32_, standard_type::int32_,
 			standard_type::int32_, standard_type::strings, standard_type::bytes}},
 		{"http2ResponsePending", standard_type::bool_, {standard_type::int32_, standard_type::int32_}},
+		{"wsDeflate", standard_type::bytes, {standard_type::bytes}},
+		{"wsInflateOpen", standard_type::int32_, {}},
+		{"wsInflateClose", standard_type::void_, {standard_type::int32_}},
+		{"wsInflateFeed", standard_type::void_, {standard_type::int32_, standard_type::bytes, standard_type::bool_}},
+		{"wsInflatePull", standard_type::bytes, {standard_type::int32_}},
+		{"wsInflatePending", standard_type::bool_, {standard_type::int32_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

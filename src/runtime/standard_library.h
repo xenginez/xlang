@@ -12,6 +12,7 @@
 #include "standard_process.h"
 #include "standard_socket.h"
 #include "standard_watch.h"
+#include "standard_websocket.h"
 
 namespace x
 {
@@ -38,6 +39,7 @@ namespace x
 		file_streams _files;
 		socket_network _network;
 		http2_sessions _http2;
+		websocket_inflaters _websocket;
 		directory_watches _watches;
 		child_processes _processes;
 	};
