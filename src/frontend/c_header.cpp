@@ -80,7 +80,9 @@ namespace
 					if (matched.contains(name)) continue;
 					const auto signature = clang_getCanonicalType(clang_getCursorType(cursor));
 					const auto declaration = function(signature, name, true);
-					functions += "[extern=\"__c_header_library." + name + "\"] public " + declaration + ";\n";
+					functions += "[extern=\"__c_header_library." + name + "\"] ";
+					if (clang_isFunctionTypeVariadic(signature)) functions += "[variadic] ";
+					functions += "public " + declaration + ";\n";
 					matched.insert(name);
 				}
 				catch (const unsupported_declaration &) {}
@@ -93,11 +95,12 @@ namespace
 		std::string function(CXType signature, std::string_view name, bool outermost)
 		{
 			const auto convention = clang_getFunctionTypeCallingConv(signature);
-			if (signature.kind != CXType_FunctionProto || clang_isFunctionTypeVariadic(signature) ||
+			const auto variadic = clang_isFunctionTypeVariadic(signature);
+			if (signature.kind != CXType_FunctionProto || (variadic && !outermost) ||
 				(convention != CXCallingConv_C && convention != CXCallingConv_Default)) throw unsupported_declaration{};
 			std::string result = name.empty() ? "func(" : "func " + std::string(name) + "(";
 			const auto count = clang_getNumArgTypes(signature);
-			if (count < 0 || count > 256) throw unsupported_declaration{};
+			if (count < 0 || count > 256 || (variadic && count == 0)) throw unsupported_declaration{};
 			for (int index = 0; index < count; ++index)
 			{
 				if (index != 0) result += ", ";

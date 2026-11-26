@@ -201,7 +201,7 @@ C 可变参数函数用 `[variadic = N]` 声明前 `N` 个固定参数。每种�
 
 字段包含 C 兼容整数、`bool`、`float32`、`float64`、`cptr` 或其他 C 兼容结构体的非空 `struct` 可按值传入 C，也可作为返回值。xlang 字段的顺序和类型须与 C 声明一致，布局和填充由 libffi 按主机 C ABI 计算。
 
-使用 `-DXLANG_ENABLE_C_HEADERS=ON` 构建编译器后，可以写 `import "./sample.dll", type=dynamic, header="./sample.h" as sample;`，通过 `sample.some_function(...)` 调用头文件声明的原生函数。静态库使用 `type=static` 和已注册的库名。编译器通过 libclang 读取当前主机 ABI 下的声明，支持标量、指针、常规布局结构体和同步回调。C 可变参数、位字段、联合体、显式打包结构和其他不受支持的声明需要单独的绑定。运行 `.xmod` 时仍使用启用 FFI 的运行时。
+使用 `-DXLANG_ENABLE_C_HEADERS=ON` 构建编译器后，可以写 `import "./sample.dll", type=dynamic, header="./sample.h" as sample;`，通过 `sample.some_function(...)` 调用头文件声明的原生函数。静态库使用 `type=static` 和已注册的库名。编译器通过 libclang 读取当前主机 ABI 下的声明，支持标量、指针、常规布局结构体和同步回调。对于 C 可变参数函数，固定参数使用头文件中的类型，额外参数按调用处的 C 兼容标量类型推导并执行 C 的默认参数提升。位字段、联合体和显式打包结构需要单独的绑定。运行 `.xmod` 时仍使用启用 FFI 的运行时。
 
 对于链接进 `x` 的 C 静态库，使用 `import "math", type=static as native;`，并复用 `[extern = "native.add"]` 声明。库名 `math` 对应注册表中的逻辑名称。构建时启用 `XLANG_ENABLE_FFI`，用 `XLANG_STATIC_FFI_LIBRARIES` 指定静态库目标或文件路径，用 `XLANG_STATIC_FFI_REGISTRY_SOURCE` 指定注册表源码的绝对路径。注册表应引用静态库的真实 C 声明，并保证 xlang 声明与 C 签名一致。
 

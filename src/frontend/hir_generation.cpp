@@ -1345,6 +1345,13 @@ namespace
 					continue;
 				if (attribute->name != "variadic" || function.foreign_fixed_arguments)
 					fail(*attribute, "unsupported or duplicate extern function attribute");
+				if (!attribute->argument && !function.parameters.empty() &&
+					_sources[_source_index].foreign_libraries.contains("__c_header_library"))
+				{
+					function.foreign_fixed_arguments = static_cast<std::uint32_t>(function.parameters.size());
+					function.foreign_infer_arguments = true;
+					continue;
+				}
 				const auto *count = dynamic_cast<const integer_literal *>(attribute->argument.get());
 				if (!count || count->value <= 0 || static_cast<std::uint64_t>(count->value) > function.parameters.size())
 					fail(*attribute, "variadic requires the number of fixed arguments, from 1 to the parameter count");
@@ -2747,6 +2754,59 @@ namespace
 			std::size_t contextual_literals = 0;
 		};
 
+		resolved_overload resolve_foreign_variadic(const ast_node &source, hir_function &declaration,
+			std::span<const std::shared_ptr<x::expression>> arguments)
+		{
+			const auto fixed = declaration.parameters.size();
+			if (arguments.size() < fixed || arguments.size() > 256)
+				fail(source, std::format("C variadic function '{}' takes {} to 256 arguments",
+					declaration.name(), fixed));
+
+			resolved_overload result{&declaration, {}};
+			result.arguments.reserve(arguments.size());
+			for (std::size_t i = 0; i < fixed; ++i)
+			{
+				const auto &expected = declaration.parameters[i]->type;
+				auto argument = expression(*arguments[i], expected);
+				require_type(*arguments[i], argument->result_type, expected);
+				result.arguments.push_back(std::move(argument));
+			}
+			if (arguments.size() == fixed)
+				return result;
+
+			auto key = declaration.fullname() + "<";
+			for (std::size_t i = fixed; i < arguments.size(); ++i)
+			{
+				auto argument = expression(*arguments[i]);
+				const auto &type = argument->result_type;
+				if (!type->is_base() || !foreign_scalar(type->base_type))
+					fail(*arguments[i], "C variadic arguments require C-compatible scalar types");
+				if (i != fixed) key += ',';
+				key += type->fullname;
+				result.arguments.push_back(std::move(argument));
+			}
+			key += '>';
+			auto [instance, inserted] = _foreign_variadic_instances.try_emplace(key, nullptr);
+			if (inserted)
+			{
+				auto function = std::make_shared<hir_function>(declaration);
+				function->foreign_infer_arguments = false;
+				function->set_fullname(key);
+				for (std::size_t i = fixed; i < arguments.size(); ++i)
+				{
+					auto parameter = at<hir_parameter>(*arguments[i]);
+					parameter->name = "arg" + std::to_string(i);
+					parameter->index = static_cast<std::uint32_t>(i);
+					parameter->type = result.arguments[i]->result_type;
+					function->parameters.push_back(std::move(parameter));
+				}
+				instance->second = function.get();
+				_module->add_function(std::move(function));
+			}
+			result.function = instance->second;
+			return result;
+		}
+
 		static bool more_specific(const hir_function &left, const hir_function &right)
 		{
 			bool strict = false;
@@ -2765,6 +2825,8 @@ namespace
 			std::span<const std::shared_ptr<x::expression>> arguments,
 			std::span<const std::shared_ptr<hir_expression>> inferred_arguments = {}, bool optional_match = false)
 		{
+			if (!optional_match && functions.size() == 1 && functions.front()->foreign_infer_arguments)
+				return resolve_foreign_variadic(source, *functions.front(), arguments);
 			overload_set candidates;
 			for (auto *function : functions)
 				if (function->parameters.size() == arguments.size())
@@ -3919,6 +3981,7 @@ namespace
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
 		std::vector<std::map<std::string, overload_set>> _module_functions;
+		std::map<std::string, hir_function *> _foreign_variadic_instances;
 		std::map<const module_type *, std::shared_ptr<hir_type>> _imported_types;
 		std::filesystem::path _module_import_root;
 		std::map<const module_type *, const module_object_contract *> _object_contracts;

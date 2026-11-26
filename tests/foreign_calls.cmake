@@ -52,6 +52,9 @@ func main() -> int32 {
 		return label == "native" ? cast<int8>(c.read_opaque(pointer) + cast<int32>(start)) : 0;
 	});
 	if (returned != 14 || c.read_opaque(handle) != 19) { return 3; }
+	if (c.sum_variadic(0) != 0.0 || c.sum_variadic(1, 12) != 12.0) { return 4; }
+	if (c.sum_variadic(5, cast<int16>(-5), cast<float32>(2.5), cast<uint32>(23), handle, true) != 40.5) { return 5; }
+	if (c.sum_variadic(1, 7) != 7.0) { return 6; }
 	return 42;
 }
 ]=])
@@ -59,6 +62,9 @@ func main() -> int32 {
 	file(WRITE "${work}/headers.x" "${header_import}")
 	expect_command(0 "" "^$" "${XC}" headers.x -o modules/headers.xmod)
 	expect_command(42 "" "^$" "${X}" run modules/headers.xmod)
+	file(WRITE "${work}/header_varargs_array.x"
+		"import \"${library}\", type=${library_type}, header=\"abi.h\" as c; func main() { var extra = [1, 2]; c.sum_variadic(1, extra); }")
+	expect_command(1 "" "C variadic arguments require C-compatible scalar types" "${XC}" --check header_varargs_array.x)
 	file(WRITE "${work}/only-packed.h" "#pragma pack(push, 1)\nstruct Packed { unsigned char a; double b; };\n#pragma pack(pop)\nstruct Packed use_packed(struct Packed value);\n")
 	file(WRITE "${work}/packed.x" "import \"${library}\", type=${library_type}, header=\"only-packed.h\" as c; func main() {}")
 	expect_command(1 "" "C header has no supported externally linked function declarations" "${XC}" --check packed.x)
