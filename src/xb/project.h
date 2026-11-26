@@ -31,6 +31,7 @@ namespace x
 	};
 
 	project_config load_project(const std::filesystem::path &manifest, const std::string &display_name);
+	enum class dependency_lock_mode { off, write, verify };
 	project_config build_project(const std::filesystem::path &manifest, bool check_only, bool native = false,
-		std::string_view target = {});
+		std::string_view target = {}, dependency_lock_mode lock = dependency_lock_mode::off);
 }

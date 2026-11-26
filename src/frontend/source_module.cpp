@@ -156,6 +156,11 @@ namespace
 			if (!library.exports)
 			{
 				const auto disk_bytes = artifact || bundled != _local_bundles.end() ? std::vector<std::byte>{} : read_file(file);
+				if (!artifact && bundled == _local_bundles.end() && _environment && _environment->record_dependency)
+				{
+					const auto absolute = file.generic_u8string();
+					_environment->record_dependency("file", std::string(absolute.begin(), absolute.end()), sha256(disk_bytes));
+				}
 				const auto &bytes = bundled == _local_bundles.end() ? disk_bytes : bundled->second;
 				const auto compiled = artifact ? nullptr : module::load_from_memory(bytes);
 				if (_fingerprint)
@@ -314,6 +319,8 @@ namespace
 				if (redirected_request && !_remote_visiting.insert(downloaded.url).second)
 					throw std::runtime_error("cyclic remote binary module import");
 				const auto digest = sha256(downloaded.bytes);
+				if (_environment && _environment->record_dependency)
+					_environment->record_dependency("binary", address + "\n" + downloaded.url, digest);
 				if ((!expected.empty() && expected != digest) || (!package_hash.empty() && package_hash != digest))
 					throw std::runtime_error("remote binary module SHA-256 mismatch");
 				if (const auto redirected = _remote_libraries.find(downloaded.url); redirected != _remote_libraries.end())
@@ -445,6 +452,8 @@ namespace
 			if (remote)
 			{
 				auto downloaded = fetch_source(url, module::max_file_size - _source_bytes);
+				if (_environment && _environment->record_dependency)
+					_environment->record_dependency("source", url + "\n" + downloaded.url, sha256(downloaded.bytes));
 				url = std::move(downloaded.url);
 				name = url;
 				if (const auto known = _locations.find(url); known != _locations.end())

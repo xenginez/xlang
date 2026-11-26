@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -26,6 +27,7 @@ namespace x
 		std::map<std::string, package_module> packages;
 		std::map<std::filesystem::path, const module *> artifacts;
 		std::filesystem::path source_boundary;
+		std::function<void(std::string_view kind, std::string_view location, std::string_view identity)> record_dependency;
 	};
 
 	struct compilation

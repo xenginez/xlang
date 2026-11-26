@@ -37,6 +37,8 @@ output = "build/hello.xmod"
 
 构建 `xb` 时检测到 Git 后，项目依赖也可写成 `math = { git = "https://example.com/math.git", tag = "v1.2.3", version = "1.2.3" }`。可用完整的 `rev` 固定提交，也可同时写 `tag` 和 `rev` 来校验标签指向。`manifest` 默认为仓库根目录的 `xlang.xproj`。检出的仓库缓存在项目输出目录下的 `.xlang-git`，构建的库与应用按相对路径一起发布。
 
+`xb build --write-lock project.xproj` 在构建成功后生成同目录的 `project.xlock`。锁文件记录 Git 提交、远程源码和模块的内容摘要，以及预编译模块及其传递依赖的内容摘要。远程位置在锁文件中用摘要标识。`xb build --locked project.xproj` 和 `xb check --locked project.xproj` 要求锁文件完整匹配已解析的依赖，Git 标签移动后仍使用锁定的提交。工作区内源码可继续编辑。
+
 `xb check` 在内存中编译整条本地依赖链。`xb build` 在编译检查通过后写出产物，各模块的导入路径相对于模块的输出目录。发布时可以将应用和库输出到同一棵目录树，再按原布局一起复制。
 
 `xc` 和 `xb build` 会复用指纹匹配的已有 `.xmod`，保留其修改时间。编译器仍解析源码以发现导入，按项目对源码、库依赖和编译选项做内容校验，跳过未变化项目的类型检查和代码生成。删除产物后会完整重编译。

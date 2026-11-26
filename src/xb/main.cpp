@@ -13,17 +13,24 @@ int main(int argc, char **argv)
 	std::string manifest = "xlang.xproj";
 	std::string target;
 	bool native = false;
+	bool write_lock = false;
+	bool locked = false;
 	auto *build = app.add_subcommand("build", "Compile the project");
 	auto *check = app.add_subcommand("check", "Validate the project and source without writing a module");
 	build->add_option("project", manifest, "Project manifest (default: xlang.xproj)");
 	auto *native_flag = build->add_flag("--aot", native, "Emit a native object for the project and its dependencies");
 	build->add_option("--target", target, "LLVM target triple for native output")->needs(native_flag);
+	auto *locked_build = build->add_flag("--locked", locked, "Require the project's dependency lock");
+	build->add_flag("--write-lock", write_lock, "Write the resolved dependency lock")->excludes(locked_build);
 	check->add_option("project", manifest, "Project manifest (default: xlang.xproj)");
+	check->add_flag("--locked", locked, "Require the project's dependency lock");
 	CLI11_PARSE(app, argc, app.ensure_utf8(argv));
 
 	try
 	{
-		const auto project = x::build_project(x::utf8_path(manifest), static_cast<bool>(*check), native, target);
+		const auto lock = write_lock ? x::dependency_lock_mode::write :
+			(locked ? x::dependency_lock_mode::verify : x::dependency_lock_mode::off);
+		const auto project = x::build_project(x::utf8_path(manifest), static_cast<bool>(*check), native, target, lock);
 		if (*build)
 		{
 			const auto path = project.output.generic_u8string();

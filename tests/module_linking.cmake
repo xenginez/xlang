@@ -773,6 +773,9 @@ func main() {
 	respond(listener, "GET /moved/remote-binary-parent.xmod HTTP/", "200 OK", "", fs.readBytes("remote-binary-parent.xmod"));
 	respond(listener, "GET /moved/remote-binary-lib.xmod HTTP/", "200 OK", "", binary);
 	serve(listener, "GET /packaged.xmod HTTP/", "200 OK", "", [], "remote-binary-package.xmod");
+	respond(listener, "GET /locked-library.xmod HTTP/", "200 OK", "", binary);
+	respond(listener, "GET /locked-library.xmod HTTP/", "200 OK", "", binary);
+	respond(listener, "GET /locked-library.xmod HTTP/", "200 OK", "", fs.readBytes("remote-binary-parent.xmod"));
 }
 ]=])
 	expect_command(0 "" "^$" "${XC}" remote-server.x)
@@ -914,6 +917,27 @@ foreach(app IN ITEMS remote-binary-app remote-package remote-graph remote-bundle
 		message(FATAL_ERROR "Embedded binary application ${app} returned ${code}")
 	endif()
 endforeach()
+file(WRITE "${WORK}/remote-locked.xproj" "
+[project]
+name = \"remote-locked\"
+sources = \".\"
+root = \"remote-package.x\"
+[dependencies]
+library = {url = \"http://127.0.0.1:${port}/locked-library.xmod\"}
+")
+execute_process(COMMAND "${XB}" build --write-lock remote-locked.xproj WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE locked)
+if(NOT locked STREQUAL "0")
+	message(FATAL_ERROR "Could not lock the remote library")
+endif()
+execute_process(COMMAND "${XB}" check --locked remote-locked.xproj WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE verified)
+if(NOT verified STREQUAL "0")
+	message(FATAL_ERROR "The remote library lock did not verify")
+endif()
+execute_process(COMMAND "${XB}" check --locked remote-locked.xproj WORKING_DIRECTORY "${WORK}"
+	RESULT_VARIABLE rejected ERROR_VARIABLE diagnostic)
+if(NOT rejected STREQUAL "1" OR NOT diagnostic MATCHES "dependency changed since it was locked: binary")
+	message(FATAL_ERROR "A changed remote library passed the lock check: ${rejected}: ${diagnostic}")
+endif()
 ]=])
 	execute_process(
 		COMMAND "${X}" run remote-server.xmod

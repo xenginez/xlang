@@ -196,6 +196,43 @@ file(WRITE "${work}/graph/dry/cycle.xproj"
 file(WRITE "${work}/graph/core/cycle.xproj"
 	"[project]\nname='cycle-core'\n[build]\ntype='library'\n[dependencies]\nother={path='../dry/cycle.xproj'}\n")
 expect_command(1 "" "cyclic project dependency" "${XB}" check graph/dry/cycle.xproj)
+
+file(WRITE "${work}/graph/dist/libs/wrapper.x" [=[
+import "../vendor/answers.xmod", type=module as vendor;
+public func result() -> int32 { return vendor.answer(); }
+]=])
+expect_command(0 "" "^$" "${XC}" --library graph/dist/libs/wrapper.x)
+file(WRITE "${work}/graph/dry/src/lock.x" [=[
+import "wrapper", type=package as library;
+func main() -> int32 { return library.result(); }
+]=])
+file(WRITE "${work}/graph/dry/lock.xproj"
+	"[project]\nname='lock-app'\nroot='lock.x'\n[dependencies]\nwrapper={path='../dist/libs/wrapper.xmod'}\n")
+file(REMOVE "${work}/graph/dry/lock.xlock")
+expect_command(1 "" "dependency lock file is missing" "${XB}" check --locked graph/dry/lock.xproj)
+expect_command(0 "Built lock-app -> ${work}/graph/dry/build/lock-app.xmod\n" "^$" "${XB}" build --write-lock graph/dry/lock.xproj)
+file(READ "${work}/graph/dry/lock.xlock" first_lock)
+foreach(locked_file IN ITEMS "libs/wrapper.xmod" "vendor/answers.xmod")
+	if(NOT first_lock MATCHES "file ../dist/${locked_file}")
+		message(FATAL_ERROR "Lock omits the binary dependency ${locked_file}")
+	endif()
+endforeach()
+expect_command(0 "" "^$" "${XB}" check --locked graph/dry/lock.xproj)
+expect_command(0 "Built lock-app -> ${work}/graph/dry/build/lock-app.xmod\n" "^$" "${XB}" build --write-lock graph/dry/lock.xproj)
+file(READ "${work}/graph/dry/lock.xlock" second_lock)
+if(NOT first_lock STREQUAL second_lock)
+	message(FATAL_ERROR "Writing the same dependency lock changed it")
+endif()
+file(SHA256 "${work}/graph/dry/build/lock-app.xmod" original_binary)
+file(APPEND "${work}/graph/dist/vendor/answers.xmod" "changed")
+expect_command(1 "" "dependency changed since it was locked: file ../dist/vendor/answers.xmod"
+	"${XB}" build --locked graph/dry/lock.xproj)
+file(COPY "${work}/library/src/answers.xmod" DESTINATION "${work}/graph/dist/vendor")
+file(SHA256 "${work}/graph/dry/build/lock-app.xmod" final_binary)
+if(NOT original_binary STREQUAL final_binary)
+	message(FATAL_ERROR "A failed locked build changed the application")
+endif()
+
 if(GIT_EXECUTABLE AND EXISTS "${GIT_EXECUTABLE}")
 	# The local fixture supplies its own Git configuration.
 	set(ENV{GIT_CONFIG_COUNT} "0")
@@ -234,6 +271,7 @@ output = "../escape.xmod"
 	if(NOT resolved STREQUAL "0")
 		message(FATAL_ERROR "Could not resolve the Git fixture commit")
 	endif()
+	set(initial_revision "${revision}")
 	if(WIN32)
 		set(git_url "file:///${repository}")
 	else()
@@ -264,4 +302,19 @@ math = { git = "@git_url@", tag = "xlang-1.2.3", rev = "@revision@", manifest = 
 	string(CONFIGURE "${git_manifest}" document @ONLY)
 	file(WRITE "${work}/git-app/wrong-revision.xproj" "${document}")
 	expect_command(1 "" "Git dependency revision mismatch" "${XB}" check git-app/wrong-revision.xproj)
+
+	string(REPLACE [=[, rev = "@revision@"]=] "" git_tag_manifest "${git_manifest}")
+	string(CONFIGURE "${git_tag_manifest}" tag_document @ONLY)
+	file(WRITE "${work}/git-app/tag.xproj" "${tag_document}")
+	expect_command(0 "Built git-app -> ${work}/git-app/out/git-app.xmod\n" "^$" "${XB}" build --write-lock git-app/tag.xproj)
+	file(WRITE "${repository}/src/lib.x" "public func value() -> int32 { return 99; }")
+	fixture_git(add -- src/lib.x)
+	fixture_git(-c user.name=Fixture -c user.email=fixture@localhost -c commit.gpgsign=false commit --quiet -m moved)
+	fixture_git(tag -f xlang-1.2.3)
+	string(SUBSTRING "${initial_revision}" 0 10 short_revision)
+	set(pinned_dir "pinned-${short_revision}")
+	string(REPLACE "out/git-app.xmod" "${pinned_dir}/git-app.xmod" pinned_document "${tag_document}")
+	file(WRITE "${work}/git-app/tag.xproj" "${pinned_document}")
+	expect_command(0 "Built git-app -> ${work}/git-app/${pinned_dir}/git-app.xmod\n" "^$" "${XB}" build --locked git-app/tag.xproj)
+	expect_command(42 "" "^$" "${X}" run git-app/${pinned_dir}/git-app.xmod)
 endif()

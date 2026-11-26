@@ -1,4 +1,4 @@
-add_executable(xb main.cpp project.cpp build_project.cpp git_dependency.cpp)
+add_executable(xb main.cpp project.cpp build_project.cpp dependency_lock.cpp git_dependency.cpp)
 target_include_directories(xb SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/3rd/toml11/single_include)
 target_link_libraries(xb PRIVATE xlang_compiler CLI11::CLI11 xlang_process)
 if(XLANG_ENABLE_AOT)
