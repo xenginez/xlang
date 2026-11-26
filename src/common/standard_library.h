@@ -47,6 +47,8 @@ namespace x
 		run_shared_vm, shared_vm_instructions,
 		copy_bytes, mask_bytes,
 		tls_listen_protocols, tls_server_protocol,
+		http2_available, http2_open, http2_close, http2_active, http2_feed, http2_drain,
+		http2_take_request, http2_take_headers, http2_take_body, http2_respond, http2_response_pending,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -225,6 +227,18 @@ namespace x
 		{"tlsListenProtocols", standard_type::int32_, {standard_type::string_, standard_type::int32_,
 			standard_type::string_, standard_type::string_, standard_type::strings}},
 		{"tlsServerProtocol", standard_type::string_, {standard_type::int32_}},
+		{"http2Available", standard_type::bool_, {}},
+		{"http2Open", standard_type::int32_, {}},
+		{"http2Close", standard_type::void_, {standard_type::int32_}},
+		{"http2Active", standard_type::bool_, {standard_type::int32_}},
+		{"http2Feed", standard_type::void_, {standard_type::int32_, standard_type::bytes}},
+		{"http2Drain", standard_type::bytes, {standard_type::int32_}},
+		{"http2TakeRequest", standard_type::int32_, {standard_type::int32_}},
+		{"http2TakeHeaders", standard_type::strings, {standard_type::int32_, standard_type::int32_}},
+		{"http2TakeBody", standard_type::bytes, {standard_type::int32_, standard_type::int32_}},
+		{"http2Respond", standard_type::void_, {standard_type::int32_, standard_type::int32_,
+			standard_type::int32_, standard_type::strings, standard_type::bytes}},
+		{"http2ResponsePending", standard_type::bool_, {standard_type::int32_, standard_type::int32_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

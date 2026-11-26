@@ -365,6 +365,20 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::tls_listen_protocols:
 		return _network.listen_tls(text(0), integer(1), text(2), text(3), std::get<std::vector<std::string>>(arguments[4]));
 	case fn::tls_server_protocol: return _network.tls_application_protocol(integer(0));
+	case fn::http2_available: return http2_sessions::available();
+	case fn::http2_open: return _http2.open();
+	case fn::http2_close: _http2.close(integer(0)); return {};
+	case fn::http2_active: return _http2.active(integer(0));
+	case fn::http2_feed: _http2.feed(integer(0), std::get<std::vector<std::byte>>(arguments[1])); return {};
+	case fn::http2_drain: return _http2.drain(integer(0));
+	case fn::http2_take_request: return _http2.take_request(integer(0));
+	case fn::http2_take_headers: return _http2.take_headers(integer(0), integer(1));
+	case fn::http2_take_body: return _http2.take_body(integer(0), integer(1));
+	case fn::http2_respond:
+		_http2.respond(integer(0), integer(1), integer(2),
+			std::get<std::vector<std::string>>(std::move(arguments[3])), std::get<std::vector<std::byte>>(std::move(arguments[4])));
+		return {};
+	case fn::http2_response_pending: return _http2.response_pending(integer(0), integer(1));
 	case fn::tls_server_open: return _network.is_open(integer(0));
 	case fn::random_bytes: return secure_random(integer(0));
 	case fn::slice_bytes:

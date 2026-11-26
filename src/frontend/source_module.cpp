@@ -77,7 +77,8 @@ namespace
 	std::filesystem::path standard_source(std::string_view name)
 	{
 		const auto module = name.substr(4);
-		if (module.empty() || module.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string_view::npos)
+		if (module.empty() || module.front() < 'a' || module.front() > 'z' ||
+			module.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789") != std::string_view::npos)
 			throw std::runtime_error("unknown standard library module");
 		const auto filename = std::string(module) + ".x";
 	#ifdef _WIN32

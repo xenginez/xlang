@@ -32,6 +32,7 @@ func main() {
 | `std.concurrent` | 协作式任务组合、有界 `Channel<T>`，以及按输入顺序返回结果的 `parallelMapOrdered` |
 | `std.net` | 主机名解析、TCP、UDP 和 TLS 客户端套接字，提供可取消的异步建连与收发 |
 | `std.http` | HTTP/HTTPS 客户端、HTTP/1.1 流式服务端和 WebSocket 客户端与服务端 |
+| `std.http2` | HTTP/2 多路复用服务端，支持明文连接和协商了 `h2` 的 TLS 连接 |
 | `std.ffi` | 保留 C 回调、将其他线程的 C 通知交给原 VM、释放回调绑定 |
 | `std.runtime` | 在原 VM 内替换经过校验的兼容模块代码 |
 
@@ -101,6 +102,14 @@ func async main() {
 - `await socket.close(code, reason)` 发送关闭帧，然后可用 `receive()` 等待对端应答。`socket.abort()` 可立即释放连接，适合放在 `defer` 中。
 
 握手与帧格式遵循 [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html)。
+
+## HTTP/2
+
+用 `-DXLANG_ENABLE_HTTP2=ON` 和 nghttp2 1.61 或更新版本构建运行时。启用 `XLANG_ENABLE_TLS_SERVER` 后，`http2.listenTls(address, port, certificate, key)` 可通过 ALPN 接受 `h2`。明文 `http2.listen(address, port)` 接受直接发送 HTTP/2 连接前言的客户端。`http2.available()` 查询当前构建的支持状态。
+
+- `await server.accept(timeoutMs)` 返回一个 HTTP/2 连接，`await connection.accept()` 读取下一条完成上传的请求，连接正常结束时返回 `null`。同一连接可以连续接收请求，并把各个请求交给独立任务处理。
+- `request.method()`、`target()`、`scheme()`、`authority()`、`headers()` 和 `body()` 提供请求数据。通过 `await request.respond(status, headers, body)` 发送响应，发送会等待对端的流量窗口。
+- 请求和响应正文分别缓冲，单条正文上限为 1 MiB。请求超出正文上限时重置该流。用 `connection.close()` 和 `server.close()` 释放连接和监听器。
 
 ## 通道与取消
 

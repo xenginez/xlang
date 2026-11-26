@@ -46,9 +46,21 @@ if(BUILD_TESTING)
 		-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> "-DLIB=${PROJECT_SOURCE_DIR}/lib"
 		-DHTTP=${XLANG_ENABLE_HTTP} -DJIT=${XLANG_ENABLE_JIT} -DPROCESS_FIXTURE=$<TARGET_FILE:xlang_process_fixture>
 		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
-	if(XLANG_ENABLE_HTTP OR XLANG_ENABLE_TLS_SERVER)
+	if(XLANG_ENABLE_HTTP OR XLANG_ENABLE_TLS_SERVER OR XLANG_ENABLE_HTTP2)
 		find_program(XLANG_TEST_NODE node)
 		find_program(XLANG_TEST_OPENSSL openssl)
+	endif()
+	if(XLANG_ENABLE_HTTP2 AND XLANG_TEST_NODE)
+		add_test(NAME xlang.http2_server
+			COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/http2_server.cjs"
+			$<TARGET_FILE:xc> $<TARGET_FILE:x> plain)
+		set_tests_properties(xlang.http2_server PROPERTIES TIMEOUT 35)
+		if(XLANG_ENABLE_TLS_SERVER AND XLANG_TEST_OPENSSL)
+			add_test(NAME xlang.http2_tls_server
+				COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/http2_server.cjs"
+				$<TARGET_FILE:xc> $<TARGET_FILE:x> tls "${XLANG_TEST_OPENSSL}")
+			set_tests_properties(xlang.http2_tls_server PROPERTIES TIMEOUT 35)
+		endif()
 	endif()
 	if(XLANG_TEST_NODE AND XLANG_TEST_OPENSSL)
 		if(XLANG_ENABLE_HTTP)

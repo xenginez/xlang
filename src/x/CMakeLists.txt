@@ -3,7 +3,7 @@ target_link_libraries(xlang_loader PUBLIC xlang_module)
 
 add_library(xlang_runtime STATIC ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
 	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp
-	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp ../runtime/standard_time.cpp
+	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp ../runtime/standard_http2.cpp ../runtime/standard_time.cpp
 	../runtime/standard_watch.cpp
 	../runtime/parallel_workers.cpp ../runtime/parallel_shared.cpp)
 add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
@@ -25,6 +25,21 @@ if(XLANG_ENABLE_TLS_SERVER)
 	find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL)
 	target_compile_definitions(xlang_runtime PRIVATE XLANG_ENABLE_TLS_SERVER)
 	target_link_libraries(xlang_runtime PRIVATE OpenSSL::SSL)
+endif()
+
+option(XLANG_ENABLE_HTTP2 "Enable the HTTP/2 server with nghttp2" OFF)
+if(XLANG_ENABLE_HTTP2)
+	find_package(nghttp2 1.61 CONFIG QUIET)
+	target_compile_definitions(xlang_runtime PRIVATE XLANG_ENABLE_HTTP2)
+	if(TARGET nghttp2::nghttp2_static)
+		target_link_libraries(xlang_runtime PRIVATE nghttp2::nghttp2_static)
+	elseif(TARGET nghttp2::nghttp2)
+		target_link_libraries(xlang_runtime PRIVATE nghttp2::nghttp2)
+	else()
+		find_package(PkgConfig REQUIRED)
+		pkg_check_modules(XLANG_NGHTTP2 REQUIRED IMPORTED_TARGET libnghttp2>=1.61)
+		target_link_libraries(xlang_runtime PRIVATE PkgConfig::XLANG_NGHTTP2)
+	endif()
 endif()
 
 option(XLANG_ENABLE_FFI "Enable C ABI calls into native libraries with libffi" OFF)
