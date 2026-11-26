@@ -12,10 +12,12 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <ostream>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <streambuf>
@@ -961,6 +963,22 @@ namespace
 			invalid("unexpected operand type");
 		}
 
+		template<class T>
+		T peek_as(std::size_t offset = 0) const
+		{
+			if (offset >= stack.size() - base)
+				invalid("operand stack underflow");
+			if (const auto *typed = std::get_if<T>(&stack[stack.size() - offset - 1]))
+				return *typed;
+			invalid("unexpected operand type");
+		}
+
+		void replace(std::size_t count, value loaded)
+		{
+			stack.resize(stack.size() - count);
+			push(std::move(loaded));
+		}
+
 		bool execute(const decoded_instruction &instruction, std::span<value> locals, std::span<const value> arguments,
 			int &pc)
 		{
@@ -1213,7 +1231,8 @@ namespace
 		bool resume_on_vm = false;
 		std::exception_ptr error;
 
-		void run(std::stop_token stop)
+		template<class ReadManaged>
+		void run(std::stop_token stop, ReadManaged read_managed)
 		{
 			local_operands operands{stack, 0, stack_limit};
 			try
@@ -1222,7 +1241,7 @@ namespace
 				{
 					auto next = pc;
 					const auto instruction = decode_instruction(*code, next);
-					if (!operands.execute(instruction, locals, arguments, next))
+					if (!operands.execute(instruction, locals, arguments, next) && !read_managed(instruction, operands))
 					{
 						resume_on_vm = true;
 						break;
@@ -1346,6 +1365,7 @@ namespace
 			// Validate the complete candidate before any live call target or JIT entry changes.
 			interpreter validated(*replacement, _output, _module_directory);
 			auto jit = _jit ? std::make_unique<jit_compiler>() : nullptr;
+			const auto guard = lock_managed();
 			migrate_object_layouts(current, validated);
 			for (std::size_t i = 0; i < _functions.size(); ++i)
 			{
@@ -1464,7 +1484,7 @@ namespace
 
 			if (std::ranges::any_of(moves, &class_move::changed))
 			{
-				collect_heap(true);
+				collect_locked_heap(true);
 				using object_update = gc_movable_update<object_storage, object_field_values>;
 				std::vector<object_update> updates;
 				std::vector<std::vector<value>> contents;
@@ -1646,15 +1666,6 @@ namespace
 				case opcode::newobj_:
 					push(allocate_object(arg));
 					break;
-				case opcode::ldfield_:
-				{
-					const auto &image = frame.image ? *frame.image : _module;
-					auto &field = field_at(pop_as<object_ref>(), arg, image);
-					if (std::holds_alternative<std::monostate>(field))
-						invalid("read of uninitialized field");
-					push(field);
-					break;
-				}
 				case opcode::stfield_:
 				{
 					const auto input = pop();
@@ -1730,17 +1741,11 @@ namespace
 				case opcode::typeof_:
 					reflect_type(pop());
 					break;
-				case opcode::arrlen_:
-					push(static_cast<std::int32_t>(pop_as<array_ref>()->elements.size()));
-					break;
-				case opcode::ldelem_:
+				case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_:
 				{
-					const auto index = pop_as<std::int32_t>();
-					const auto array = pop_as<array_ref>();
-					const auto &element = element_at(array, index);
-					if (std::holds_alternative<std::monostate>(element))
-						invalid("read of uninitialized array element");
-					push(element);
+					local_operands operands{_active->stack, frame.stack_base, max_values};
+					auto [loaded, count] = load_managed_operand(instruction, operands, frame.image ? *frame.image : _module);
+					operands.replace(count, std::move(loaded));
 					break;
 				}
 				case opcode::stelem_:
@@ -1791,14 +1796,6 @@ namespace
 					_active = nullptr;
 					break;
 				case opcode::call_indirect_: call_indirect(arg); break;
-				case opcode::ldtuple_:
-				{
-					const auto tuple = pop_as<tuple_ref>();
-					if (arg >= tuple->elements.size())
-						invalid("invalid tuple element index");
-					push(tuple->elements[arg]);
-					break;
-				}
 				case opcode::ret_:
 				{
 					if (!frame.handlers.empty() || !frame.cleanups.empty())
@@ -2050,14 +2047,29 @@ namespace
 			_allocation_debt = 0;
 		}
 
-		void collect_heap(bool full, std::span<const value> extra_roots = {})
+		std::unique_lock<std::shared_mutex> lock_managed()
+		{
+			std::unique_lock guard(_managed_access, std::defer_lock);
+			if (!_instruction_slices.empty())
+				guard.lock();
+			return guard;
+		}
+
+		void collect_locked_heap(bool full, std::span<const value> extra_roots = {})
 		{
 			_heap.collect([&](const gc_visitor &visit) { trace_heap_roots(visit, extra_roots); }, full);
 			reset_collection_pressure();
 		}
 
+		void collect_heap(bool full, std::span<const value> extra_roots = {})
+		{
+			const auto guard = lock_managed();
+			collect_locked_heap(full, extra_roots);
+		}
+
 		void advance_heap(std::span<const value> extra_roots = {})
 		{
+			const auto guard = lock_managed();
 			constexpr std::size_t nodes_per_slice = 64;
 			if (_heap.collect_slice([&](const gc_visitor &visit) { trace_heap_roots(visit, extra_roots); }, nodes_per_slice))
 				reset_collection_pressure();
@@ -2088,6 +2100,7 @@ namespace
 
 		void write_managed(gc_node &owner, value &destination, value input)
 		{
+			const auto guard = lock_managed();
 			_heap.write_barrier(owner, heap_reference(input));
 			destination = std::move(input);
 		}
@@ -2461,7 +2474,7 @@ namespace
 			return object;
 		}
 
-		value &field_at(object_ref object, std::uint32_t index, const module &code_image)
+		value &field_at(object_ref object, std::uint32_t index, const module &code_image) const
 		{
 			if (!object)
 				invalid("field access requires a non-null object");
@@ -2476,6 +2489,60 @@ namespace
 			const auto found = _field_revisions.find(&code_image);
 			if (found == _field_revisions.end()) invalid("object field layout revision is unavailable");
 			return object->fields[found->second.offsets[object->type_index][offset]];
+		}
+
+		struct managed_operand
+		{
+			value loaded;
+			std::size_t count;
+		};
+
+		managed_operand load_managed_operand(const decoded_instruction &instruction, const local_operands &operands,
+			const module &image) const
+		{
+			const auto initialized = [](const value &input, const char *error) {
+				if (std::holds_alternative<std::monostate>(input))
+					invalid(error);
+				return input;
+			};
+			switch (instruction.op)
+			{
+			case opcode::arrlen_:
+				return {static_cast<std::int32_t>(operands.peek_as<array_ref>()->elements.size()), 1};
+			case opcode::ldelem_:
+			{
+				const auto index = operands.peek_as<std::int32_t>();
+				const auto array = operands.peek_as<array_ref>(1);
+				return {initialized(element_at(array, index), "read of uninitialized array element"), 2};
+			}
+			case opcode::ldtuple_:
+			{
+				const auto tuple = operands.peek_as<tuple_ref>();
+				if (instruction.operand >= tuple->elements.size())
+					invalid("invalid tuple element index");
+				return {tuple->elements[instruction.operand], 1};
+			}
+			case opcode::ldfield_:
+				return {initialized(field_at(operands.peek_as<object_ref>(), instruction.operand, image),
+					"read of uninitialized field"), 1};
+			default: invalid("unsupported managed operand read");
+			}
+		}
+
+		bool load_shared_operand(const decoded_instruction &instruction, local_operands &operands, const module &image) const
+		{
+			switch (instruction.op)
+			{
+			case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_: break;
+			default: return false;
+			}
+			const std::shared_lock guard(_managed_access);
+			auto [loaded, count] = load_managed_operand(instruction, operands, image);
+			// New heap references must be installed by the VM so every live slot is visible to GC.
+			if (heap_reference(loaded))
+				return false;
+			operands.replace(count, std::move(loaded));
+			return true;
 		}
 
 		void enter_cleanup(frame &target, int address, std::optional<value> exception)
@@ -3237,7 +3304,8 @@ namespace
 			switch (decode_instruction(*frame.code, pc).op)
 			{
 			case opcode::ldloc_: case opcode::ldarg_: case opcode::ldc_i32_: case opcode::ldc_wide_integer_:
-			case opcode::ldc_floating_: case opcode::jmp_: case opcode::jz_: break;
+			case opcode::ldc_floating_: case opcode::jmp_: case opcode::jz_:
+			case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_: break;
 			default: return false;
 			}
 
@@ -3254,8 +3322,10 @@ namespace
 			auto slice = std::make_shared<instruction_slice>(instruction_slice{frame.code, frame.pc,
 				max_values - frame.stack_base, std::min(limit, instruction_slice_limit), frame.locals, frame.arguments,
 				{task.stack.begin() + frame.stack_base, task.stack.end()}});
-			const auto id = _instruction_workers->submit([slice](std::stop_token stop) {
-				slice->run(stop);
+			const auto id = _instruction_workers->submit([this, slice, image = frame.image](std::stop_token stop) {
+				slice->run(stop, [&](const decoded_instruction &instruction, local_operands &operands) {
+					return load_shared_operand(instruction, operands, image ? *image : _module);
+				});
 				return worker_result{};
 			});
 			_instruction_slices.emplace(id, pending_instruction_slice{&task, std::move(slice)});
@@ -4604,6 +4674,7 @@ namespace
 		std::size_t _task_slots = 0;
 		std::size_t _slot_count = 0;
 		std::uint32_t _task_quantum = 0;
+		mutable std::shared_mutex _managed_access;
 		gc_heap _heap;
 		std::size_t _allocation_debt = 0;
 		std::size_t _collection_threshold = 1024;

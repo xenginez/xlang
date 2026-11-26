@@ -318,6 +318,8 @@ import "std.threading" as threading;
 import "std.async" as tasks;
 
 var baseline = 1;
+var readerStarted = false;
+var reloadFinished = false;
 class Place {
 	@FIELDS@
 	public var link: Place;
@@ -343,9 +345,17 @@ func async main() -> int32 {
 	defer { threading.close(channel); }
 	await threading.send(channel, place);
 	var oldFrame = paused(place);
-	yield;
+	var reader = threading.spawnShared<int32>(func([place]) -> int32 {
+		readerStarted = true;
+		var total = 0;
+		for (var i = 0; i < 30000; i++) { total += place.left * 10 + place.right; }
+		while (!reloadFinished) { await tasks.sleep(1); }
+		return total + place.left * 10 + place.right;
+	});
+	while (!readerStarted) { await tasks.sleep(1); }
 	if (read(place) != 18) { return 1; }
 	if (!runtime.reload("layout-new.xmod") || runtime.reload("layout-new.xmod")) { return 2; }
+	reloadFinished = true;
 	if (cast<Place>(alias) != place || place.link != other || other.link != place || read(place) != 117) { return 3; }
 	if (cast<int32>(alias.bonus) != 0) { return 4; }
 	alias.bonus = 3;
@@ -353,6 +363,7 @@ func async main() -> int32 {
 	var oldGraph = cast<Place>(await threading.receive(channel));
 	if (oldGraph == place || oldGraph.link.link != oldGraph || read(oldGraph) != 117) { return 6; }
 	if (await oldFrame != 117 || baseline != 1) { return 7; }
+	if (await reader != 3510117) { return 9; }
 	if (!runtime.reload("layout-old.xmod") || read(place) != 18) { return 8; }
 	return 42;
 }
@@ -939,6 +950,7 @@ file(WRITE "${work}/shared-vm.x" [=[
 import "std.threading" as threading;
 import "std.async" as tasks;
 import "std.sync" as sync;
+import "std.runtime" as runtime;
 
 var thread_local completed = 0;
 var lock = sync.Mutex();
@@ -973,6 +985,9 @@ func runUntilCancelled() {
 func async main() -> int32 {
 	var state = State();
 	state.link = state;
+	var beforeRead = threading.sharedInstructions();
+	if (await threading.spawnShared<int32>(func([state]) -> int32 { return state.count; }) != 0 ||
+		threading.sharedInstructions() - beforeRead < 2) { return 7; }
 	var first = threading.spawnShared<State>(func([state]) -> State {
 		var contribution = compute();
 		await sync.acquire(lock);
@@ -997,6 +1012,24 @@ func async main() -> int32 {
 	var b = await second;
 	if (a != state || b != state || state.link != state || state.count != 40 ||
 		completed != 2 || threading.sharedInstructions() < 100000 || text != "temporary 15999") { return 1; }
+
+	var holder = [state];
+	var numbers = [1, 2, 3];
+	var pair = (4, 5);
+	var reading = threading.spawnShared<int32>(func([holder, numbers, pair, state]) -> int32 {
+		var linked = holder[0];
+		if (linked != state) { throw "lost shared array reference"; }
+		var left = 0;
+		var right = 0;
+		tuple(left, right) = pair;
+		var sum = 0;
+		for (var i = 0; i < 24000; i++) { sum += numbers[i % len(numbers)] + linked.count + left + right; }
+		return sum;
+	});
+	var gcBefore = runtime.compactionSlices();
+	await tasks.sleep(0);
+	for (var i = 0; i < 12000; i++) { text = $"more temporary data {i}"; }
+	if (await reading != 1224000 || runtime.compactionSlices() <= gcBefore) { return 8; }
 
 	try { await threading.spawnShared(func([state]) { throw state; }); return 2; }
 	catch (error: State) { if (error != state) { return 3; } }
