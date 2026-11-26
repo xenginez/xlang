@@ -317,4 +317,40 @@ math = { git = "@git_url@", tag = "xlang-1.2.3", rev = "@revision@", manifest = 
 	file(WRITE "${work}/git-app/tag.xproj" "${pinned_document}")
 	expect_command(0 "Built git-app -> ${work}/git-app/${pinned_dir}/git-app.xmod\n" "^$" "${XB}" build --locked git-app/tag.xproj)
 	expect_command(42 "" "^$" "${X}" run git-app/${pinned_dir}/git-app.xmod)
+
+	foreach(tag IN ITEMS v1.2.3 v1.12.0 v1.13.0 v2.0.0)
+		fixture_git(update-ref -d "refs/tags/${tag}")
+	endforeach()
+	fixture_git(tag v1.2.3)
+	function(publish_fixture_version version value)
+		file(WRITE "${repository}/src/lib.x" "public func value() -> int32 { return ${value}; }")
+		file(WRITE "${repository}/xlang.xproj"
+			"[project]\nname='git-library'\nversion='${version}'\n[build]\ntype='library'\n")
+		fixture_git(add -- src/lib.x xlang.xproj)
+		fixture_git(-c user.name=Fixture -c user.email=fixture@localhost -c commit.gpgsign=false
+			commit --quiet -m "${version}")
+		fixture_git(-c user.name=Fixture -c user.email=fixture@localhost -c tag.gpgSign=false
+			tag -a "v${version}" -m "${version}")
+	endfunction()
+	publish_fixture_version("1.12.0" 42)
+	fixture_git(tag v2.0.0)
+	set(auto_manifest "
+[project]
+name = 'git-auto'
+[build]
+output = 'auto/git-auto.xmod'
+[dependencies]
+math = { git = '${git_url}', version = '>=1.2.0,<2.0.0' }
+")
+	file(WRITE "${work}/git-app/auto.xproj" "${auto_manifest}")
+	expect_command(0 "Built git-auto -> ${work}/git-app/auto/git-auto.xmod\n" "^$" "${XB}" build --write-lock git-app/auto.xproj)
+	expect_command(42 "" "^$" "${X}" run git-app/auto/git-auto.xmod)
+	publish_fixture_version("1.13.0" 99)
+	expect_command(0 "Built git-auto -> ${work}/git-app/auto/git-auto.xmod\n" "^$" "${XB}" build git-app/auto.xproj)
+	expect_command(99 "" "^$" "${X}" run git-app/auto/git-auto.xmod)
+	expect_command(0 "Built git-auto -> ${work}/git-app/auto/git-auto.xmod\n" "^$" "${XB}" build --locked git-app/auto.xproj)
+	expect_command(42 "" "^$" "${X}" run git-app/auto/git-auto.xmod)
+	string(REPLACE ">=1.2.0,<2.0.0" ">=3.0.0" missing_version "${auto_manifest}")
+	file(WRITE "${work}/git-app/auto-missing.xproj" "${missing_version}")
+	expect_command(1 "" "no Git semantic version tag matches" "${XB}" check git-app/auto-missing.xproj)
 endif()

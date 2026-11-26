@@ -107,8 +107,8 @@ x::project_config x::load_project(const std::filesystem::path &manifest, const s
 				throw std::runtime_error("Git dependency must use an HTTP, HTTPS or file URL for '" + setting + "'");
 			const auto tag = read_string(fields, "tag", setting + ".tag");
 			auto revision = read_string(fields, "rev", setting + ".rev");
-			if (tag.empty() && revision.empty())
-				throw std::runtime_error("Git dependency requires a tag or a full commit revision for '" + setting + "'");
+			if (tag.empty() && revision.empty() && version.empty())
+				throw std::runtime_error("Git dependency requires a version constraint, tag or full commit revision for '" + setting + "'");
 			if (!revision.empty() && ((revision.size() != 40 && revision.size() != 64) ||
 				revision.find_first_not_of("0123456789abcdefABCDEF") != revision.npos))
 				throw std::runtime_error("expected a full hexadecimal Git commit revision for '" + setting + "'");

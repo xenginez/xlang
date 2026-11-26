@@ -154,6 +154,12 @@ bool x::library_version_matches(std::string_view version, std::string_view const
 	}
 }
 
+std::optional<std::strong_ordering> x::compare_semantic_versions(std::string_view first, std::string_view second)
+{
+	try { return compare_version(parse_semantic_version(first), parse_semantic_version(second)); }
+	catch (const std::runtime_error &) { return {}; }
+}
+
 std::string x::read_library_version(const module &source)
 {
 	const auto *section = find_section(source, version_section);

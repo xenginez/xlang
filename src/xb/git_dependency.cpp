@@ -1,11 +1,14 @@
 #include "git_dependency.h"
 
 #include <chrono>
+#include <map>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 
 #include "common/digest.h"
+#include "common/library_version.h"
 #include "runtime/standard_process.h"
 
 #ifdef XLANG_GIT_EXECUTABLE
@@ -91,6 +94,54 @@ namespace
 			throw std::runtime_error("cached Git dependency has modified source files");
 		return commit;
 	}
+
+	struct versioned_git_ref
+	{
+		std::string reference;
+		std::string commit;
+		std::string version;
+	};
+
+	versioned_git_ref select_git_version(const x::project_dependency &dependency, const path &directory)
+	{
+		x::library_version_matches({}, dependency.version);
+		std::istringstream refs(git(directory, {"ls-remote", "--tags", "--", dependency.git}));
+		std::map<std::string, std::string> tags, peeled;
+		std::string line;
+		while (std::getline(refs, line))
+		{
+			if (line.ends_with('\r')) line.pop_back();
+			const auto tab = line.find('\t');
+			if (tab != 40 && tab != 64)
+				continue;
+			auto commit = line.substr(0, tab);
+			auto ref = line.substr(tab + 1);
+			if (!ref.starts_with("refs/tags/") || commit.find_first_not_of("0123456789abcdef") != commit.npos)
+				continue;
+			if (ref.ends_with("^{}"))
+			{
+				ref.resize(ref.size() - 3);
+				peeled.try_emplace(std::move(ref), std::move(commit));
+			}
+			else
+				tags.try_emplace(std::move(ref), std::move(commit));
+		}
+		versioned_git_ref selected;
+		for (const auto &[ref, object] : tags)
+		{
+			auto version = std::string_view(ref).substr(sizeof("refs/tags/") - 1);
+			if (version.starts_with('v')) version.remove_prefix(1);
+			const auto order = x::compare_semantic_versions(version, selected.version.empty() ? version : selected.version);
+			if (!order || (*order != std::strong_ordering::greater && !selected.version.empty()) ||
+				!x::library_version_matches(version, dependency.version))
+				continue;
+			const auto commit = peeled.find(ref);
+			selected = {ref, commit == peeled.end() ? object : commit->second, std::string(version)};
+		}
+		if (selected.version.empty())
+			throw std::runtime_error("no Git semantic version tag matches '" + dependency.version + "'");
+		return selected;
+	}
 }
 #endif
 
@@ -100,20 +151,24 @@ x::git_checkout x::checkout_git_dependency(const project_dependency &dependency,
 #ifdef XLANG_GIT_EXECUTABLE
 	if (!locked_revision.empty() && !dependency.revision.empty() && locked_revision != dependency.revision)
 		throw std::runtime_error("Git dependency revision differs from the lock");
-	const auto required = locked_revision.empty() ? std::string_view(dependency.revision) : locked_revision;
-	const auto reference = dependency.tag.empty() ? dependency.revision : "refs/tags/" + dependency.tag;
-	const auto key = dependency.git + "\n" + reference + "\n" + dependency.revision;
-	auto name = sha256(std::as_bytes(std::span(key)));
 	std::filesystem::create_directories(cache);
 	const auto directory = std::filesystem::canonical(cache);
+	const bool automatic = dependency.tag.empty() && dependency.revision.empty();
+	const auto selected = automatic && locked_revision.empty() ? select_git_version(dependency, directory) : versioned_git_ref{};
+	const auto required = !locked_revision.empty() ? std::string(locked_revision) :
+		(automatic ? selected.commit : dependency.revision);
+	const auto reference = automatic ? selected.reference :
+		(dependency.tag.empty() ? dependency.revision : "refs/tags/" + dependency.tag);
+	const auto key = dependency.git + "\n" + (automatic ? required : reference + "\n" + dependency.revision);
+	auto name = sha256(std::as_bytes(std::span(key)));
 	auto checkout = directory / name;
-	if (!locked_revision.empty())
+	if (!locked_revision.empty() && !automatic)
 	{
 		if (std::filesystem::exists(checkout))
 		{
 			const auto cached = check_checkout(checkout);
 			if (cached == locked_revision)
-				return {checkout, cached};
+				return {checkout, cached, {}};
 		}
 		const auto pinned_key = key + "\n" + std::string(locked_revision);
 		name = sha256(std::as_bytes(std::span(pinned_key)));
@@ -149,7 +204,7 @@ x::git_checkout x::checkout_git_dependency(const project_dependency &dependency,
 	const auto commit = check_checkout(checkout);
 	if (!required.empty() && commit != required)
 		throw std::runtime_error("cached Git dependency revision mismatch");
-	return {checkout, commit};
+	return {checkout, commit, selected.version};
 #else
 	throw std::runtime_error("Git project dependencies require an xb build with Git available");
 #endif

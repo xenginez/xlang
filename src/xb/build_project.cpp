@@ -262,8 +262,10 @@ namespace
 					{
 						const auto cache = config.output.parent_path() / ".xlang-git";
 						require_path_within(cache, checkout);
-						const auto identity = dependency.git + "\n" + dependency.tag + "\n" + dependency.revision +
+						auto identity = dependency.git + "\n" + dependency.tag + "\n" + dependency.revision +
 							"\n" + display(dependency.manifest);
+						if (dependency.tag.empty() && dependency.revision.empty())
+							identity += "\n" + dependency.version;
 						const auto repository = checkout_git_dependency(dependency, cache, _lock.expected("git", identity));
 						_lock.record("git", identity, repository.revision);
 						if (_lock_mode != dependency_lock_mode::off)
@@ -273,6 +275,9 @@ namespace
 						}
 						const auto &lib = compile_project(repository.path / dependency.manifest, true,
 							dependency.version, depth + 1, check_only, repository.path);
+						if (!repository.advertised_version.empty() && lib.config.version != repository.advertised_version)
+							throw std::runtime_error("Git tag advertises version '" + repository.advertised_version +
+								"', found '" + lib.config.version + "' in the project");
 						environment.packages.emplace(name, package_module{lib.config.output, &lib.artifact->bytecode, dependency.version});
 					}
 					else if (dependency.file.extension() == ".xproj")
