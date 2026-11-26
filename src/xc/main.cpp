@@ -19,6 +19,7 @@ int main(int argc, char **argv)
 	bool check_only = false;
 	bool library = false;
 	bool aot = false;
+	bool with_vm = false;
 	app.add_option("source", input_name, "Path to an xlang source file")->required();
 	auto *output_option = app.add_option("-o,--output", output_name, "Output module path (default: source.xmod)");
 	auto *check = app.add_flag("--check", check_only, "Validate the source without writing a module")->excludes(output_option);
@@ -27,6 +28,7 @@ int main(int argc, char **argv)
 	app.add_option("--entry", entry, "Qualified name of the application entry function")->excludes(library_flag);
 	auto *native_flag = app.add_flag("--aot", aot, "Emit a native object file for the system linker")
 		->excludes(check)->excludes(library_flag);
+	app.add_flag("--with-vm", with_vm, "Embed the linked bytecode for VM execution")->needs(native_flag);
 	app.add_option("--target", target_name, "LLVM target triple for native output")->needs(native_flag);
 	app.set_version_flag("--version", x::version);
 	CLI11_PARSE(app, argc, app.ensure_utf8(argv));
@@ -63,7 +65,7 @@ int main(int argc, char **argv)
 			}
 			x::validate_output(*artifact, *output);
 			x::write_file_atomically(*output, x::emit_native_object(linked ? *linked : artifact->bytecode,
-				target ? std::string_view(target->triple) : std::string_view{}));
+				target ? std::string_view(target->triple) : std::string_view{}, with_vm));
 			return 0;
 		}
 		return x::compile_file(input, input_name, output, {.library = library, .entry = entry, .library_version = library_version}) ? 0 : 1;

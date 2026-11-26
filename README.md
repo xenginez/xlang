@@ -53,6 +53,17 @@ AOT 可链接预编译的 `.xmod` 库及其传递依赖。编译器在构建时�
 
 `xc --aot source.x --target x86_64-unknown-linux-gnu` 和 `xb build --aot project.xproj --target x86_64-unknown-linux-gnu` 可生成其他平台的原生对象。显式目标同时决定源文件的 `arch`、`platform` 导入筛选、C 头文件 ABI 和原生对象的默认扩展名。目标架构需要 64 位指针和对应的 LLVM 后端，链接需要目标平台的工具链和库。
 
+使用 `xc --aot --with-vm source.x` 或 `xb build --aot --with-vm project.xproj` 生成混合 AOT 对象。对象内嵌完成链接的字节码，并预编译可独立执行的标量数值函数。将生成的对象与 CMake 目标 `xlang_vm_aot` 链接，得到包含 VM 的可执行文件。VM 直接读取内嵌模块并运行文件 I/O、协程等操作。启用的可选原生库按运行时构建方式部署，LLVM 用在生成原生对象的构建阶段。
+
+```cmake
+set_source_files_properties(app.obj PROPERTIES EXTERNAL_OBJECT TRUE)
+add_executable(app app.obj)
+set_target_properties(app PROPERTIES LINKER_LANGUAGE CXX)
+target_link_libraries(app PRIVATE xlang_vm_aot)
+```
+
+在定义 `xlang_vm_aot` 的同一 CMake 构建中链接上述目标。其他平台使用生成的 `.o`。C 动态库路径相对于最终可执行文件解析。
+
 AOT 和 JIT 支持 `std.io.print` 与 `std.io.println`。JIT 在原生调用成功时提交缓冲的输出，触发解释器回退时会在解释执行中输出一次。
 
 `std.numeric` 的 `sqrt`、`pow`、`floor`、`ceil`、`round`、`exp` 和 `log` 也可在原生代码中执行，有限值域检查仍会抛出可捕获的语言异常。使用这些函数的 AOT 对象在 Unix 系统上链接时需要系统数学库 `-lm`。

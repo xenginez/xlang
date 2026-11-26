@@ -2942,6 +2942,94 @@ namespace
 #ifdef XLANG_ENABLE_AOT
 namespace
 {
+	bool embedded_scalar(basetype_t type)
+	{
+		return type == basetype_t::void_ || type == basetype_t::bool_ ||
+			integer_format_of(type) || floating_format_of(type);
+	}
+
+	bool embedded_instruction(const jit_instruction &instruction)
+	{
+		switch (instruction.opcode)
+		{
+		case op::ldc_i32_: case op::ldc_true_: case op::ldc_false_: case op::ldc_wide_integer_: case op::ldc_floating_:
+		case op::ldarg_: case op::starg_: case op::ldloc_: case op::stloc_: case op::dup_: case op::dup2_: case op::swap_:
+		case op::pop_: case op::jmp_: case op::jz_: case op::ret_: case op::eq_: case op::ne_: case op::lt_: case op::le_:
+		case op::gt_: case op::ge_: case op::conv_i32_: case op::convert_integer_: case op::convert_floating_: case op::neg_i32_:
+		case op::not_: case op::add_i32_: case op::sub_i32_: case op::mul_i32_: case op::div_i32_: case op::mod_i32_:
+		case op::and_: case op::or_: case op::xor_: case op::shl_: case op::shr_: case op::wide_integer_unary_:
+		case op::wide_integer_binary_: case op::floating_negate_: case op::floating_binary_: return true;
+		case op::call_std_: return math_index(instruction).has_value();
+		default: return false;
+		}
+	}
+
+	std::vector<std::optional<bytecode_function>> embedded_functions(const x::module &source, native_types &types)
+	{
+		std::vector<std::optional<bytecode_function>> functions(source._function.entries.size());
+		for (std::uint32_t index = 0; index < functions.size(); ++index)
+		{
+			try
+			{
+				const auto &signature = function_type(source, index);
+				const auto numeric = [&source](auto type) {
+					const auto value = scalar_type(source, type);
+					return value && embedded_scalar(*value);
+				};
+				if (!std::ranges::all_of(signature.params, numeric) || !std::ranges::all_of(signature.results, numeric))
+					continue;
+				auto function = read_bytecode_function(source, types, index);
+				if (std::ranges::all_of(function.instructions, embedded_instruction) &&
+					analyze(function.instructions, function.locals, function.parameters.size(), function.result, {}, {}))
+					functions[index] = std::move(function);
+			}
+			catch (const std::runtime_error &) {}
+		}
+		return functions;
+	}
+
+	void define_embedded_main(LLVMContextRef context, LLVMModuleRef module, const x::module &source,
+		std::span<const call_target> calls)
+	{
+		const auto bytes = x::module::save_to_memory(source);
+		if (bytes.size() > x::module::max_file_size)
+			throw std::runtime_error("embedded xlang bytecode exceeds the module size limit");
+		const auto i32 = LLVMInt32TypeInContext(context);
+		const auto i64 = LLVMInt64TypeInContext(context);
+		const auto pointer = LLVMPointerTypeInContext(context, 0);
+		const auto constant = [module](const char *name, LLVMValueRef value) {
+			const auto global = LLVMAddGlobal(module, LLVMTypeOf(value), name);
+			LLVMSetLinkage(global, LLVMPrivateLinkage);
+			LLVMSetGlobalConstant(global, true);
+			LLVMSetInitializer(global, value);
+			return global;
+		};
+		const auto program = constant("xlang_bytecode", LLVMConstStringInContext2(context,
+			reinterpret_cast<const char *>(bytes.data()), bytes.size(), true));
+		LLVMTypeRef entry_fields[] = {i32, pointer};
+		const auto entry_type = LLVMStructTypeInContext(context, entry_fields, std::size(entry_fields), false);
+		std::vector<LLVMValueRef> entries;
+		for (std::uint32_t index = 0; index < calls.size(); ++index)
+			if (calls[index].function)
+			{
+				LLVMValueRef entry[] = {LLVMConstInt(i32, index, false), calls[index].function};
+				entries.push_back(LLVMConstNamedStruct(entry_type, entry, std::size(entry)));
+			}
+		const auto table = entries.empty() ? LLVMConstNull(pointer) :
+			constant("xlang_compiled_entries", LLVMConstArray2(entry_type, entries.data(), entries.size()));
+		LLVMTypeRef args[] = {pointer, i64, pointer, i32, pointer};
+		const auto launch = LLVMAddFunction(module, "xlang_run_embedded", LLVMFunctionType(i32, args, std::size(args), false));
+		LLVMTypeRef main_args[] = {i32, pointer};
+		const auto main = LLVMAddFunction(module, "main", LLVMFunctionType(i32, main_args, std::size(main_args), false));
+		const std::unique_ptr<LLVMOpaqueBuilder, decltype(&LLVMDisposeBuilder)> builder(
+			LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+		LLVMPositionBuilderAtEnd(builder.get(), LLVMAppendBasicBlockInContext(context, main, "entry"));
+		LLVMValueRef values[] = {program, LLVMConstInt(i64, bytes.size(), false), table,
+			LLVMConstInt(i32, entries.size(), false), LLVMGetParam(main, 1)};
+		LLVMBuildRet(builder.get(), LLVMBuildCall2(builder.get(), LLVMGlobalGetValueType(launch), launch,
+			values, std::size(values), ""));
+	}
+
 	void define_main(LLVMContextRef context, LLVMModuleRef module, const call_target &entry, const native_support &strings)
 	{
 		const auto i32 = LLVMInt32TypeInContext(context);
@@ -3002,7 +3090,7 @@ x::compile_target x::select_compile_target(std::string_view requested)
 	return {std::string(triple), architecture, platform};
 }
 
-std::vector<std::byte> x::emit_native_object(const module &source, std::string_view requested_target)
+std::vector<std::byte> x::emit_native_object(const module &source, std::string_view requested_target, bool with_vm)
 {
 	const auto entry = module_function_record(source, entry_section_name);
 	if (!entry || !source._import.modules.empty())
@@ -3011,11 +3099,11 @@ std::vector<std::byte> x::emit_native_object(const module &source, std::string_v
 	const auto names = module_function_names(source);
 	native_types types(source);
 	native_methods methods;
-	const auto functions = read_call_graph(source, types, *entry, methods);
-	const auto &entry_signature = *functions[*entry];
-	if (!entry_signature.parameters.empty() ||
-		(entry_signature.result != basetype_t::int32_ && entry_signature.result != basetype_t::void_))
+	const auto &entry_signature = function_type(source, *entry);
+	if (!entry_signature.params.empty() || entry_signature.results.size() > 1 ||
+		(!entry_signature.results.empty() && scalar_type(source, entry_signature.results.front()) != basetype_t::int32_))
 		throw std::runtime_error("native entry must take no arguments and return int32 or void");
+	const auto functions = with_vm ? embedded_functions(source, types) : read_call_graph(source, types, *entry, methods);
 
 	static const bool initialized = [] {
 		LLVMInitializeAllTargetInfos();
@@ -3052,7 +3140,7 @@ std::vector<std::byte> x::emit_native_object(const module &source, std::string_v
 	LLVMSetModuleDataLayout(module.get(), data_layout.get());
 
 	const auto slot = slot_type(context.get());
-	std::vector<global_slot> globals(source._global.entries.size());
+	std::vector<global_slot> globals(with_vm ? 0 : source._global.entries.size());
 	for (std::size_t i = 0; i < globals.size(); ++i)
 	{
 		const auto &entry = source._global.entries[i];
@@ -3068,7 +3156,7 @@ std::vector<std::byte> x::emit_native_object(const module &source, std::string_v
 
 	const auto calls = declare_call_graph(context.get(), module.get(), functions);
 	const auto strings = declare_native_support(context.get(), module.get(), source, types, functions, std::move(methods), false);
-	if (!strings.run_tasks && triple.find("windows-msvc") != std::string::npos)
+	if (!with_vm && !strings.run_tasks && triple.find("windows-msvc") != std::string::npos)
 	{
 		constexpr std::string_view option = "/DEFAULTLIB:libcmt";
 		auto library = LLVMMDStringInContext2(context.get(), option.data(), option.size());
@@ -3077,7 +3165,8 @@ std::vector<std::byte> x::emit_native_object(const module &source, std::string_v
 	}
 	if (const auto unsupported = emit_call_graph(context.get(), functions, calls, strings, globals))
 		throw std::runtime_error("unsupported native bytecode in function '" + std::string(names[*unsupported]) + "'");
-	define_main(context.get(), module.get(), calls[*entry], strings);
+	if (with_vm) define_embedded_main(context.get(), module.get(), source, calls);
+	else define_main(context.get(), module.get(), calls[*entry], strings);
 
 	error = nullptr;
 	const auto invalid = LLVMVerifyModule(module.get(), LLVMReturnStatusAction, &error);
@@ -3108,7 +3197,7 @@ x::compile_target x::select_compile_target(std::string_view)
 	throw std::runtime_error("native compilation requires a build with XLANG_ENABLE_AOT");
 }
 
-std::vector<std::byte> x::emit_native_object(const module &, std::string_view)
+std::vector<std::byte> x::emit_native_object(const module &, std::string_view, bool)
 {
 	throw std::runtime_error("native compilation requires a build with XLANG_ENABLE_AOT");
 }

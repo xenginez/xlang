@@ -134,6 +134,28 @@ if(BUILD_TESTING)
 			-P ${PROJECT_SOURCE_DIR}/tests/jit.cmake)
 	endif()
 	if(XLANG_ENABLE_AOT)
+		if(WIN32)
+			set(aot_vm_suffix .obj)
+		else()
+			set(aot_vm_suffix .o)
+		endif()
+		set(aot_vm_object "${CMAKE_CURRENT_BINARY_DIR}/aot_vm_fixture${aot_vm_suffix}")
+		file(GLOB aot_vm_stdlib CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/lib/*.x")
+		add_custom_command(OUTPUT "${aot_vm_object}"
+			COMMAND $<TARGET_FILE:xc> --aot --with-vm "${PROJECT_SOURCE_DIR}/tests/aot_vm.x" -o "${aot_vm_object}"
+			DEPENDS xc "${PROJECT_SOURCE_DIR}/tests/aot_vm.x" ${aot_vm_stdlib}
+			VERBATIM)
+		set_source_files_properties("${aot_vm_object}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+		add_custom_target(xlang_aot_vm_object DEPENDS "${aot_vm_object}")
+		add_executable(xlang_aot_vm_fixture "${aot_vm_object}")
+		add_dependencies(xlang_aot_vm_fixture xlang_aot_vm_object)
+		set_target_properties(xlang_aot_vm_fixture PROPERTIES LINKER_LANGUAGE CXX)
+		target_link_libraries(xlang_aot_vm_fixture PRIVATE xlang_vm_aot)
+		add_test(NAME xlang.aot_vm COMMAND xlang_aot_vm_fixture)
+		add_executable(xlang_aot_vm_table ../tests/aot_vm_table.cpp "${aot_vm_object}")
+		add_dependencies(xlang_aot_vm_table xlang_aot_vm_object)
+		target_link_libraries(xlang_aot_vm_table PRIVATE xlang_module)
+		add_test(NAME xlang.aot_vm_native_table COMMAND xlang_aot_vm_table)
 		add_test(NAME xlang.aot
 			COMMAND ${CMAKE_COMMAND}
 			-DXC=$<TARGET_FILE:xc> -DXB=$<TARGET_FILE:xb> -DNATIVE_TASKS=$<TARGET_FILE:xlang_native_tasks>

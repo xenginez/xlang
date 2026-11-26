@@ -1,7 +1,7 @@
 add_library(xlang_loader STATIC ../runtime/loader.cpp)
 target_link_libraries(xlang_loader PUBLIC xlang_module)
 
-add_library(xlang_runtime STATIC ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
+add_library(xlang_runtime STATIC ../runtime/interpreter.cpp ../runtime/interpreter_jit.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
 	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp
 	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp ../runtime/standard_http2.cpp
 	../runtime/standard_http3.cpp ../runtime/standard_time.cpp
@@ -119,6 +119,13 @@ endif()
 
 add_library(xlang_static_foreign_registry STATIC ${static_registry})
 target_link_libraries(xlang_static_foreign_registry PRIVATE xlang_module ${XLANG_STATIC_FFI_LIBRARIES})
+
+if(XLANG_ENABLE_AOT)
+	add_library(xlang_vm_aot STATIC ../runtime/embedded_vm.cpp)
+	target_link_libraries(xlang_vm_aot PUBLIC xlang_runtime PRIVATE xlang_static_foreign_registry)
+	install(TARGETS xlang_vm_aot xlang_runtime xlang_loader xlang_native xlang_module
+		xlang_process xlang_static_foreign_registry ARCHIVE DESTINATION ${INSTALL_LIB_DIR})
+endif()
 
 add_executable(x main.cpp)
 target_link_libraries(x PRIVATE xlang_runtime CLI11::CLI11 xlang_static_foreign_registry)

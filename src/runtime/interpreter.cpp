@@ -1369,17 +1369,29 @@ namespace
 				operation.channel->cancel(_mailbox.get(), id);
 		}
 
-		std::int32_t run(execution_mode mode)
+		std::int32_t run(std::unique_ptr<jit_engine> compiler = {}, bool require_native_entry = false,
+			std::span<const embedded_native_entry> entries = {})
 		{
 			const auto &entry = _functions[entry_index(_module)];
 			if (entry.foreign || !entry.parameters.empty() || entry.result.array_index || entry.result.enum_index || entry.result.object_index
 				|| (entry.result.base != basetype_t::int32_ && entry.result.base != basetype_t::void_))
 				invalid("entry function must take no arguments and return int32 or void");
-			if (mode != execution_mode::interpreted)
+			if (compiler)
 			{
-				_jit = std::make_unique<jit_compiler>();
+				_jit = std::move(compiler);
 				_jit_cache.resize(_functions.size());
-				_require_native_entry = mode == execution_mode::jit_only;
+				_require_native_entry = require_native_entry;
+			}
+			else if (!entries.empty())
+			{
+				_jit_cache.resize(_functions.size());
+				for (const auto &compiled : entries)
+				{
+					if (!compiled.invoke || compiled.index >= _functions.size() || _jit_cache[compiled.index] ||
+						_functions[compiled.index].foreign)
+						invalid("invalid embedded native function table");
+					_jit_cache[compiled.index] = jit_entry{compiled.invoke};
+				}
 			}
 			begin_root();
 			call(entry);
@@ -1406,7 +1418,7 @@ namespace
 
 			// Validate the complete candidate before any live call target or JIT entry changes.
 			interpreter validated(*replacement, _output, _module_directory);
-			auto jit = _jit ? std::make_unique<jit_compiler>() : nullptr;
+			auto jit = _jit ? _jit->fresh() : nullptr;
 			const auto guard = lock_managed();
 			migrate_object_layouts(current, validated);
 			for (std::size_t i = 0; i < _functions.size(); ++i)
@@ -1416,11 +1428,9 @@ namespace
 			}
 			_public_fields = std::move(validated._public_fields);
 			_replacement = replacement;
+			std::fill(_jit_cache.begin(), _jit_cache.end(), std::nullopt);
 			if (_jit)
-			{
-				std::fill(_jit_cache.begin(), _jit_cache.end(), std::nullopt);
 				_jit = std::move(jit);
-			}
 			return true;
 		}
 
@@ -3717,7 +3727,7 @@ namespace
 			const auto slots = count + target.local_count;
 			if (_active->frames.size() >= max_frames || slots > max_values - _slot_count)
 				invalid("call stack limit exceeded");
-			if (_jit && _task_quantum == 0 && _foreign_callback_callers.empty() && call_jit(target, base))
+			if (!_jit_cache.empty() && _task_quantum == 0 && _foreign_callback_callers.empty() && call_jit(target, base))
 				return;
 			if (_require_native_entry && _active == _root && _active->frames.empty())
 				invalid("entry function is not supported by LLVM JIT");
@@ -3959,7 +3969,11 @@ namespace
 			const auto index = static_cast<std::uint32_t>(&target - _functions.data());
 			auto &compiled = _jit_cache[index];
 			if (!compiled)
+			{
+				if (!_jit)
+					return false;
 				compiled = _jit->compile(current_module(), index);
+			}
 			if (!compiled->invoke)
 				return false;
 			if (compiled->schedules_tasks && (_active != _root || !_active->frames.empty() || _pending_tasks.size() != 1))
@@ -4778,7 +4792,7 @@ namespace
 		foreign_runtime _foreign;
 		standard_library _standard_library;
 		std::vector<function> _functions;
-		std::unique_ptr<jit_compiler> _jit;
+		std::unique_ptr<jit_engine> _jit;
 		std::vector<std::optional<jit_entry>> _jit_cache;
 		bool _require_native_entry = false;
 		std::vector<bool> _abstract_classes;
@@ -4838,14 +4852,20 @@ namespace
 	};
 }
 
-std::int32_t x::execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
-	execution_mode mode)
+std::int32_t x::execute_with_jit(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
+	std::unique_ptr<jit_engine> compiler, bool require_native_entry)
 {
-	return interpreter(mod, output, module_directory).run(mode);
+	return interpreter(mod, output, module_directory).run(std::move(compiler), require_native_entry);
+}
+
+std::int32_t x::execute_embedded(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
+	std::span<const embedded_native_entry> entries)
+{
+	return interpreter(mod, output, module_directory).run({}, false, entries);
 }
 
 std::int32_t x::trace_execution(const module &mod, std::ostream &output, std::ostream &trace,
 	const std::filesystem::path &module_directory)
 {
-	return interpreter(mod, output, module_directory, &trace).run(execution_mode::interpreted);
+	return interpreter(mod, output, module_directory, &trace).run();
 }

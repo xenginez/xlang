@@ -34,7 +34,7 @@ namespace
 		project_build(const path &manifest, dependency_lock_mode lock)
 			: _root(manifest.parent_path()), _lock(manifest, lock), _lock_mode(lock) {}
 
-		project_config run(const path &manifest, bool check_only, bool native, std::string_view target)
+		project_config run(const path &manifest, bool check_only, bool native, std::string_view target, bool with_vm)
 		{
 #ifdef XLANG_ENABLE_AOT
 			if (!target.empty()) _target = select_compile_target(target);
@@ -55,7 +55,7 @@ namespace
 #ifdef XLANG_ENABLE_AOT
 			if (native)
 			{
-				auto config = emit_native_project(root);
+				auto config = emit_native_project(root, with_vm);
 				_lock.write();
 				return config;
 			}
@@ -166,7 +166,7 @@ namespace
 		}
 
 #ifdef XLANG_ENABLE_AOT
-		project_config emit_native_project(const project_node &root) const
+		project_config emit_native_project(const project_node &root, bool with_vm) const
 		{
 			if (root.config.library) throw std::runtime_error("native project builds require an executable project");
 			auto config = root.config;
@@ -188,7 +188,7 @@ namespace
 				linked = load_module(module::save_to_memory(bytecode), root.config.output, nullptr, &artifacts);
 			}
 			const auto object = emit_native_object(linked ? *linked : bytecode,
-				_target ? std::string_view(_target->triple) : std::string_view{});
+				_target ? std::string_view(_target->triple) : std::string_view{}, with_vm);
 			std::filesystem::create_directories(config.output.parent_path());
 			write_file_atomically(config.output, object);
 			return config;
@@ -330,8 +330,8 @@ namespace
 }
 
 x::project_config x::build_project(const std::filesystem::path &manifest, bool check_only, bool native,
-	std::string_view target, dependency_lock_mode lock)
+	std::string_view target, dependency_lock_mode lock, bool with_vm)
 {
 	const auto resolved = std::filesystem::canonical(manifest);
-	return project_build(resolved, lock).run(resolved, check_only, native, target);
+	return project_build(resolved, lock).run(resolved, check_only, native, target, with_vm);
 }

@@ -14,7 +14,7 @@ namespace x
 {
 	class module;
 	compile_target select_compile_target(std::string_view triple);
-	std::vector<std::byte> emit_native_object(const module &source, std::string_view triple = {});
+	std::vector<std::byte> emit_native_object(const module &source, std::string_view triple = {}, bool with_vm = false);
 
 	enum class jit_status : std::int32_t
 	{
@@ -135,6 +135,12 @@ namespace x
 
 	using jit_function = jit_status (*)(const jit_value *arguments, jit_value *result,
 		std::uint32_t depth, std::uint32_t slots, jit_value *globals, jit_memory_usage *memory, std::string *output);
+	struct embedded_native_entry
+	{
+		std::uint32_t index;
+		jit_function invoke;
+	};
+
 	struct jit_entry
 	{
 		jit_function invoke = nullptr;
@@ -154,15 +160,24 @@ namespace x
 		std::uint64_t literal;
 	};
 
-	class jit_compiler
+	class jit_engine
+	{
+	public:
+		virtual ~jit_engine() = default;
+		virtual jit_entry compile(const module &source, std::uint32_t id) = 0;
+		virtual std::unique_ptr<jit_engine> fresh() const = 0;
+	};
+
+	class jit_compiler final : public jit_engine
 	{
 	public:
 		jit_compiler();
-		~jit_compiler();
+		~jit_compiler() override;
 		jit_compiler(const jit_compiler &) = delete;
 		jit_compiler &operator=(const jit_compiler &) = delete;
 
-		jit_entry compile(const module &source, std::uint32_t id);
+		jit_entry compile(const module &source, std::uint32_t id) override;
+		std::unique_ptr<jit_engine> fresh() const override { return std::make_unique<jit_compiler>(); }
 
 	private:
 		struct state;
