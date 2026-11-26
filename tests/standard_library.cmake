@@ -947,6 +947,7 @@ expect_command(0 "^$" "^$" "${XC}" parallel-shared.x)
 expect_command(42 "^$" "^$" "${X}" run parallel-shared.xmod)
 
 file(WRITE "${work}/shared-vm.x" [=[
+import "std.internal" as host;
 import "std.threading" as threading;
 import "std.async" as tasks;
 import "std.sync" as sync;
@@ -1001,6 +1002,30 @@ func async main() -> int32 {
 	var beforeRead = threading.sharedInstructions();
 	if (await threading.spawnShared<int32>(func([state]) -> int32 { return state.count; }) != 0 ||
 		threading.sharedInstructions() - beforeRead < 2) { return 7; }
+	var atomic = threading.atomicInt64(0);
+	var handle = atomic.handle;
+	var amount: int64 = 1;
+	var beforeAtomic = threading.sharedInstructions();
+	var firstAdd = threading.spawnShared<int64>(func([handle, amount]) -> int64 {
+		return host.parallelAtomicAdd(handle, amount);
+	});
+	if (await firstAdd != 0 || threading.load(atomic) != 1 ||
+		threading.sharedInstructions() - beforeAtomic < 3) { return 11; }
+	var add = func([atomic]) {
+		for (var i = 0; i < 1000; i++) { threading.fetchAdd(atomic, 1); }
+	};
+	var add1 = threading.spawnShared(add);
+	var add2 = threading.spawnShared(add);
+	await add1;
+	await add2;
+	if (threading.load(atomic) != 2001) { return 12; }
+	threading.store(atomic, 9223372036854775807);
+	try {
+		await threading.spawnShared<int64>(func([atomic]) -> int64 { return threading.fetchAdd(atomic, 1); });
+		return 13;
+	} catch (error: string) {
+		if (error != "parallel atomic int64 arithmetic overflow") { return 14; }
+	}
 	var first = threading.spawnShared<State>(func([state]) -> State {
 		var contribution = compute();
 		await sync.acquire(lock);

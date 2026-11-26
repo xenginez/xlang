@@ -979,6 +979,48 @@ namespace
 			push(std::move(loaded));
 		}
 
+		static std::int64_t atomic_integer(const wide_integer &item)
+		{
+			if (item.type != basetype_t::int64_)
+				invalid("parallel atomic expected int64");
+			return std::bit_cast<std::int64_t>(item.bits);
+		}
+
+		bool execute_atomic(standard_function function)
+		{
+			using fn = standard_function;
+			const auto integer = [](std::int64_t item) {
+				return wide_integer{basetype_t::int64_, std::bit_cast<std::uint64_t>(item)};
+			};
+			switch (function)
+			{
+			case fn::parallel_atomic_load:
+				replace(1, integer(peek_as<parallel_atomic_ref>()->load()));
+				return true;
+			case fn::parallel_atomic_store:
+			{
+				const auto desired = atomic_integer(peek_as<wide_integer>());
+				peek_as<parallel_atomic_ref>(1)->store(desired);
+				stack.resize(stack.size() - 2);
+				return true;
+			}
+			case fn::parallel_atomic_compare_exchange:
+			{
+				const auto desired = atomic_integer(peek_as<wide_integer>());
+				const auto expected = atomic_integer(peek_as<wide_integer>(1));
+				replace(3, peek_as<parallel_atomic_ref>(2)->compare_exchange(expected, desired));
+				return true;
+			}
+			case fn::parallel_atomic_add:
+			{
+				const auto delta = atomic_integer(peek_as<wide_integer>());
+				replace(2, integer(peek_as<parallel_atomic_ref>(1)->add(delta)));
+				return true;
+			}
+			default: return false;
+			}
+		}
+
 		bool execute(const decoded_instruction &instruction, std::span<value> locals, std::span<const value> arguments,
 			int &pc)
 		{
@@ -1231,8 +1273,8 @@ namespace
 		bool resume_on_vm = false;
 		std::exception_ptr error;
 
-		template<class ReadManaged>
-		void run(std::stop_token stop, ReadManaged read_managed)
+		template<class ExecuteShared>
+		void run(std::stop_token stop, ExecuteShared execute_shared)
 		{
 			local_operands operands{stack, 0, stack_limit};
 			try
@@ -1241,7 +1283,7 @@ namespace
 				{
 					auto next = pc;
 					const auto instruction = decode_instruction(*code, next);
-					if (!operands.execute(instruction, locals, arguments, next) && !read_managed(instruction, operands))
+					if (!operands.execute(instruction, locals, arguments, next) && !execute_shared(instruction, operands))
 					{
 						resume_on_vm = true;
 						break;
@@ -2542,8 +2584,14 @@ namespace
 			}
 		}
 
-		bool load_shared_operand(const decoded_instruction &instruction, local_operands &operands, const module &image) const
+		bool execute_shared_instruction(const decoded_instruction &instruction, local_operands &operands, const module &image) const
 		{
+			if (instruction.op == opcode::call_std_)
+			{
+				try { return operands.execute_atomic(static_cast<standard_function>(instruction.operand)); }
+				// A failed atomic op changes neither its operands nor the counter. The VM handles it normally.
+				catch (const std::runtime_error &) { return false; }
+			}
 			switch (instruction.op)
 			{
 			case opcode::ldglobal_: case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_: break;
@@ -3337,7 +3385,7 @@ namespace
 				{task.stack.begin() + frame.stack_base, task.stack.end()}});
 			const auto id = _instruction_workers->submit([this, slice, image = frame.image](std::stop_token stop) {
 				slice->run(stop, [&](const decoded_instruction &instruction, local_operands &operands) {
-					return load_shared_operand(instruction, operands, image ? *image : _module);
+					return execute_shared_instruction(instruction, operands, image ? *image : _module);
 				});
 				return worker_result{};
 			});
@@ -3401,22 +3449,12 @@ namespace
 			}
 		}
 
-		std::int64_t pop_shared_integer()
-		{
-			const auto item = pop_as<wide_integer>();
-			if (item.type != basetype_t::int64_)
-				invalid("parallel atomic expected int64");
-			return std::bit_cast<std::int64_t>(item.bits);
-		}
-
-		void push_shared_integer(std::int64_t item)
-		{
-			push(wide_integer{basetype_t::int64_, std::bit_cast<std::uint64_t>(item)});
-		}
-
 		void call_shared(standard_function function, std::uint32_t type_index)
 		{
 			using fn = standard_function;
+			local_operands operands{_active->stack, _active->frames.back().stack_base, max_values};
+			if (operands.execute_atomic(function))
+				return;
 			switch (function)
 			{
 			case fn::parallel_channel_create: push(std::make_shared<parallel_channel>(pop_as<std::int32_t>())); break;
@@ -3432,27 +3470,9 @@ namespace
 			}
 			case fn::parallel_channel_receive: submit_channel_task(type_index, pop_as<parallel_channel_ref>(), {}); break;
 			case fn::parallel_channel_close: pop_as<parallel_channel_ref>()->close(); break;
-			case fn::parallel_atomic_create: push(std::make_shared<parallel_atomic>(pop_shared_integer())); break;
-			case fn::parallel_atomic_load: push_shared_integer(pop_as<parallel_atomic_ref>()->load()); break;
-			case fn::parallel_atomic_store:
-			{
-				const auto desired = pop_shared_integer();
-				pop_as<parallel_atomic_ref>()->store(desired);
+			case fn::parallel_atomic_create:
+				push(std::make_shared<parallel_atomic>(local_operands::atomic_integer(operands.pop_as<wide_integer>())));
 				break;
-			}
-			case fn::parallel_atomic_compare_exchange:
-			{
-				const auto desired = pop_shared_integer();
-				const auto expected = pop_shared_integer();
-				push(pop_as<parallel_atomic_ref>()->compare_exchange(expected, desired));
-				break;
-			}
-			case fn::parallel_atomic_add:
-			{
-				const auto amount = pop_shared_integer();
-				push_shared_integer(pop_as<parallel_atomic_ref>()->add(amount));
-				break;
-			}
 			default: invalid("unknown parallel shared operation");
 			}
 		}
@@ -4602,7 +4622,7 @@ namespace
 			}
 			if (function == standard_function::shared_vm_instructions)
 			{
-				push_shared_integer(_shared_instruction_count);
+				push(wide_integer{basetype_t::int64_, std::bit_cast<std::uint64_t>(_shared_instruction_count)});
 				return;
 			}
 			if (function == standard_function::copy_bytes)
