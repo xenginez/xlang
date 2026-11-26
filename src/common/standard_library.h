@@ -46,6 +46,7 @@ namespace x
 		gc_compaction_slices,
 		run_shared_vm, shared_vm_instructions,
 		copy_bytes, mask_bytes,
+		tls_listen_protocols, tls_server_protocol,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -221,6 +222,9 @@ namespace x
 		{"sharedVMInstructions", standard_type::int64_, {}},
 		{"copyBytes", standard_type::void_, {standard_type::bytes, standard_type::int32_, standard_type::bytes}},
 		{"maskBytes", standard_type::void_, {standard_type::bytes, standard_type::bytes, standard_type::int32_}},
+		{"tlsListenProtocols", standard_type::int32_, {standard_type::string_, standard_type::int32_,
+			standard_type::string_, standard_type::string_, standard_type::strings}},
+		{"tlsServerProtocol", standard_type::string_, {standard_type::int32_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

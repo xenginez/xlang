@@ -57,6 +57,8 @@ func main() {
 
 配置 CMake 时启用 `-DXLANG_ENABLE_TLS_SERVER=ON`，并通过 `OPENSSL_ROOT_DIR` 或 `CMAKE_PREFIX_PATH` 指定 OpenSSL 3.0 或更新版本。`net.tlsServerAvailable()` 查询当前构建是否提供 TLS 服务端。用 `net.listenTls(address, port, certificateFile, keyFile)` 建立监听器，证书链和未加密的私钥使用 PEM 文件。`await listener.acceptAsync(timeoutMs)` 等待 TLS 1.2 或更新版本的握手完成，返回支持异步收发的套接字。取消已提交的读写会释放该连接。
 
+`net.listenTls(address, port, certificateFile, keyFile, protocols)` 启用 ALPN。协议列表按服务端优先级排列，客户端提供列表时须有共同协议。连接的 `applicationProtocol()` 返回协商结果，未协商时返回空字符串。
+
 ## HTTP 与 HTTPS
 
 配置 CMake 时启用 `-DXLANG_ENABLE_HTTP=ON`，并通过 `CMAKE_PREFIX_PATH` 或 `CURL_DIR` 指定支持 HTTPS 和异步 DNS 的 libcurl 7.85 或更新版本。`http.available()` 可查询当前运行时的 HTTP 支持状态。

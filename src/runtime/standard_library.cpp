@@ -362,6 +362,9 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::http_available: return http_client::available();
 	case fn::tls_server_available: return socket_network::tls_server_available();
 	case fn::tls_listen: return _network.listen_tls(text(0), integer(1), text(2), text(3));
+	case fn::tls_listen_protocols:
+		return _network.listen_tls(text(0), integer(1), text(2), text(3), std::get<std::vector<std::string>>(arguments[4]));
+	case fn::tls_server_protocol: return _network.tls_application_protocol(integer(0));
 	case fn::tls_server_open: return _network.is_open(integer(0));
 	case fn::random_bytes: return secure_random(integer(0));
 	case fn::slice_bytes:

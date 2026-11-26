@@ -51,7 +51,8 @@ namespace x
 		std::int32_t listen(const std::string &address, std::int32_t port);
 		static bool tls_server_available();
 		std::int32_t listen_tls(const std::string &address, std::int32_t port, const std::string &certificate,
-			const std::string &key);
+			const std::string &key, std::span<const std::string> protocols = {});
+		std::string tls_application_protocol(std::int32_t handle);
 		socket_operation start_tls_accept(std::int32_t handle, std::int32_t timeout_ms);
 		bool is_open(std::int32_t handle) const;
 		void cancel(const socket_operation &operation);

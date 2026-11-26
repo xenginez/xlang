@@ -32,12 +32,24 @@ async function raw(port, options) {
 		invalid.once('close', resolve);
 		invalid.once('error', (error) => { if (error.code !== 'ECONNRESET') reject(error); });
 	});
-	const socket = tls.connect({ ...options, port });
+	const unsupported = tls.connect({ ...options, port, ALPNProtocols: ['unknown-protocol'] });
+	await new Promise((resolve, reject) => {
+		unsupported.once('secureConnect', () => reject(new Error('unmatched ALPN protocol accepted')));
+		unsupported.once('error', resolve);
+	}).finally(() => unsupported.destroy());
+	const legacy = tls.connect({ ...options, port });
+	await waitFor(legacy, null, (bytes) => {
+		assert.equal(legacy.alpnProtocol, false);
+		assert.deepEqual(bytes, Buffer.from([7]));
+		return true;
+	});
+	const socket = tls.connect({ ...options, port, ALPNProtocols: ['wire-backup', 'wire-primary'] });
 	let reply = Buffer.alloc(0);
 	let sent = false;
 	await waitFor(socket, null, (bytes) => {
 		reply = Buffer.concat([reply, bytes]);
 		if (!sent && reply.length >= 3) {
+			assert.equal(socket.alpnProtocol, 'wire-primary');
 			assert.deepEqual(reply.subarray(0, 3), Buffer.from([0, 255, 42]));
 			sent = true;
 			socket.write(Buffer.from([0, 1, 41]));

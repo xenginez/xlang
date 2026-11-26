@@ -228,6 +228,11 @@ public class TlsServerSocket : ByteStream, StreamListener {
 		return TlsServerSocket(host.tlsListen(address, port, certificateFile, keyFile));
 	}
 
+	public func static listen(address: string, port: int32, certificateFile: string, keyFile: string,
+		protocols: string[]) -> TlsServerSocket {
+		return TlsServerSocket(host.tlsListenProtocols(address, port, certificateFile, keyFile, protocols));
+	}
+
 	public func async acceptAsync(timeoutMs: int32) -> TlsServerSocket {
 		var pending = host.tlsAccept(this.handle, timeoutMs);
 		var transferred = false;
@@ -258,6 +263,7 @@ public class TlsServerSocket : ByteStream, StreamListener {
 	public func localPort() -> int32 { return host.tcpPort(this.handle); }
 	public func setTimeout(milliseconds: int32) { host.tcpTimeout(this.handle, milliseconds); }
 	public func receiveAsync(maximum: int32) -> task<byte[]> { return host.tlsServerRead(this.handle, maximum); }
+	public func applicationProtocol() -> string { return host.tlsServerProtocol(this.handle); }
 	public func sendAllAsync(data: byte[]) -> task<void> { return host.tlsServerWrite(this.handle, data); }
 	public func closed() -> bool { return this.handle == 0 || !host.tlsServerOpen(this.handle); }
 	public func close() {
@@ -270,4 +276,9 @@ public func tlsServerAvailable() -> bool { return host.tlsServerAvailable(); }
 
 public func listenTls(address: string, port: int32, certificateFile: string, keyFile: string) -> TlsServerSocket {
 	return TlsServerSocket.listen(address, port, certificateFile, keyFile);
+}
+
+public func listenTls(address: string, port: int32, certificateFile: string, keyFile: string,
+	protocols: string[]) -> TlsServerSocket {
+	return TlsServerSocket.listen(address, port, certificateFile, keyFile, protocols);
 }

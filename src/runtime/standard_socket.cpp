@@ -349,6 +349,7 @@ namespace
 #ifdef XLANG_ENABLE_TLS_SERVER
 	using tls_context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
 	using tls_socket = std::unique_ptr<SSL, decltype(&SSL_free)>;
+	using alpn_wire_list = std::vector<unsigned char>;
 
 	std::runtime_error tls_failure(std::string message)
 	{
@@ -360,6 +361,36 @@ namespace
 			message += buffer;
 		}
 		return std::runtime_error(std::move(message));
+	}
+
+	void configure_alpn(SSL_CTX *context, std::span<const std::string> protocols)
+	{
+		if (protocols.empty())
+			return;
+		auto wire = std::make_unique<alpn_wire_list>();
+		for (const auto &protocol : protocols)
+		{
+			if (protocol.empty() || protocol.size() > 255 || protocol.size() + 1 > 65535 - wire->size())
+				throw std::runtime_error("invalid TLS application protocol list");
+			wire->push_back(static_cast<unsigned char>(protocol.size()));
+			wire->insert(wire->end(), protocol.begin(), protocol.end());
+		}
+		static const int data_index = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr,
+			[](void *, void *data, CRYPTO_EX_DATA *, int, long, void *) {
+				delete static_cast<alpn_wire_list *>(data);
+			});
+		if (data_index < 0 || SSL_CTX_set_ex_data(context, data_index, wire.get()) != 1)
+			throw tls_failure("cannot configure TLS application protocols");
+		SSL_CTX_set_alpn_select_cb(context, [](SSL *, const unsigned char **selected, unsigned char *length,
+			const unsigned char *offered, unsigned int offered_size, void *data) {
+			const auto &preferred = *static_cast<const alpn_wire_list *>(data);
+			unsigned char *result = nullptr;
+			if (SSL_select_next_proto(&result, length, preferred.data(), static_cast<unsigned int>(preferred.size()),
+				offered, offered_size) != OPENSSL_NPN_NEGOTIATED)
+				return SSL_TLSEXT_ERR_ALERT_FATAL;
+			*selected = result;
+			return SSL_TLSEXT_ERR_OK;
+		}, wire.release());
 	}
 
 	// Winsock handles are pointer-sized. The BIO borrows the socket owned by the network table.
@@ -572,7 +603,7 @@ bool x::socket_network::tls_server_available()
 }
 
 std::int32_t x::socket_network::listen_tls(const std::string &address, std::int32_t port,
-	const std::string &certificate, const std::string &key)
+	const std::string &certificate, const std::string &key, std::span<const std::string> protocols)
 {
 #ifdef XLANG_ENABLE_TLS_SERVER
 	if (certificate.empty() || key.empty() || certificate.find('\0') != std::string::npos || key.find('\0') != std::string::npos)
@@ -583,6 +614,7 @@ std::int32_t x::socket_network::listen_tls(const std::string &address, std::int3
 		throw tls_failure("cannot configure TLS server");
 	SSL_CTX_set_options(context.get(), SSL_OP_NO_RENEGOTIATION);
 	SSL_CTX_set_mode(context.get(), SSL_MODE_ENABLE_PARTIAL_WRITE);
+	configure_alpn(context.get(), protocols);
 	SSL_CTX_set_default_passwd_cb(context.get(), [](char *, int, int, void *) { return 0; });
 	if (SSL_CTX_use_certificate_chain_file(context.get(), certificate.c_str()) != 1)
 		throw tls_failure("cannot load TLS server certificate");
@@ -594,6 +626,21 @@ std::int32_t x::socket_network::listen_tls(const std::string &address, std::int3
 	listener.kind = socket_kind::tls_listener;
 	listener.tls = std::move(context);
 	return handle;
+#else
+	throw std::runtime_error("TLS server support is disabled");
+#endif
+}
+
+std::string x::socket_network::tls_application_protocol(std::int32_t handle)
+{
+#ifdef XLANG_ENABLE_TLS_SERVER
+	const auto &connection = network().get(handle);
+	if (!connection.session)
+		throw std::runtime_error("socket is not an accepted TLS stream");
+	const unsigned char *selected = nullptr;
+	unsigned int length = 0;
+	SSL_get0_alpn_selected(connection.session->ssl.get(), &selected, &length);
+	return length == 0 ? std::string{} : std::string(reinterpret_cast<const char *>(selected), length);
 #else
 	throw std::runtime_error("TLS server support is disabled");
 #endif
