@@ -44,6 +44,7 @@ namespace x
 		process_terminate, process_close,
 		ffi_callbacks_available, ffi_retain_callback, ffi_release_callback,
 		gc_compaction_slices,
+		run_shared_vm, shared_vm_instructions,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -215,6 +216,8 @@ namespace x
 		{"ffiRetainCallback", standard_type::cptr_, {standard_type::object_, standard_type::bool_}},
 		{"ffiReleaseCallback", standard_type::bool_, {standard_type::cptr_}},
 		{"gcCompactionSlices", standard_type::int64_, {}},
+		{"runSharedVM", standard_type::worker_result, {standard_type::worker_function}, true},
+		{"sharedVMInstructions", standard_type::int64_, {}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

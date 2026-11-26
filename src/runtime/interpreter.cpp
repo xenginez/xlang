@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <format>
 #include <iterator>
 #include <limits>
@@ -18,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <streambuf>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -382,6 +384,8 @@ namespace
 		bool observed = false;
 		bool is_signal = false;
 		bool cancellation_requested = false;
+		bool shared_vm = false;
+		bool resume_on_vm = false;
 		std::uint32_t critical_depth = 0;
 		std::vector<frame> frames;
 		std::vector<value> stack;
@@ -926,6 +930,310 @@ namespace
 		return static_cast<std::int32_t>(number);
 	}
 
+	struct local_operands
+	{
+		std::vector<value> &stack;
+		std::size_t base;
+		std::size_t limit;
+
+		void push(value input)
+		{
+			if (stack.size() == limit)
+				invalid("operand stack limit exceeded");
+			stack.push_back(std::move(input));
+		}
+
+		value pop()
+		{
+			if (stack.size() == base)
+				invalid("operand stack underflow");
+			auto input = std::move(stack.back());
+			stack.pop_back();
+			return input;
+		}
+
+		template<class T>
+		T pop_as()
+		{
+			const auto input = pop();
+			if (const auto *typed = std::get_if<T>(&input))
+				return *typed;
+			invalid("unexpected operand type");
+		}
+
+		bool execute(const decoded_instruction &instruction, std::span<value> locals, std::span<const value> arguments,
+			int &pc)
+		{
+			const auto [op, arg, extra, literal] = instruction;
+			switch (op)
+			{
+			case opcode::ldc_true_: push(true); return true;
+			case opcode::ldc_false_: push(false); return true;
+			case opcode::ldc_null_: push(static_cast<object_ref>(nullptr)); return true;
+			case opcode::ldc_i32_: push(std::bit_cast<std::int32_t>(arg)); return true;
+			case opcode::ldc_wide_integer_: push(wide_integer{static_cast<basetype_t>(arg), literal}); return true;
+			case opcode::ldc_floating_: push(floating_value{static_cast<basetype_t>(arg), std::bit_cast<double>(literal)}); return true;
+			case opcode::ldloc_:
+				if (std::holds_alternative<std::monostate>(locals[arg]))
+					invalid("read of uninitialized local slot");
+				push(locals[arg]);
+				return true;
+			case opcode::stloc_: locals[arg] = pop(); return true;
+			case opcode::ldarg_: push(arguments[arg]); return true;
+			case opcode::jmp_: pc = static_cast<int>(arg); return true;
+			case opcode::jz_:
+				if (!pop_as<bool>())
+					pc = static_cast<int>(arg);
+				return true;
+			case opcode::conv_i32_: push(pop_as<enum_value>().number); return true;
+			case opcode::convert_integer_: convert_integer(checked_integer_format(arg)); return true;
+			case opcode::wide_integer_binary_: wide_binary(static_cast<numeric_operation>(arg)); return true;
+			case opcode::wide_integer_unary_: wide_unary(static_cast<numeric_operation>(arg)); return true;
+			case opcode::convert_floating_: convert_floating(checked_floating_format(arg)); return true;
+			case opcode::floating_binary_: floating_binary(static_cast<numeric_operation>(arg)); return true;
+			case opcode::floating_negate_:
+			{
+				auto operand = pop_as<floating_value>();
+				operand.number = -operand.number;
+				push(operand);
+				return true;
+			}
+			case opcode::neg_i32_: push(checked_int(-static_cast<std::int64_t>(pop_as<std::int32_t>()))); return true;
+			case opcode::not_: push(~pop_as<std::int32_t>()); return true;
+			case opcode::add_i32_: case opcode::sub_i32_: case opcode::mul_i32_: case opcode::div_i32_: case opcode::mod_i32_:
+			case opcode::lt_: case opcode::le_: case opcode::gt_: case opcode::ge_:
+			case opcode::and_: case opcode::or_: case opcode::xor_: case opcode::shl_: case opcode::shr_:
+				arithmetic(op);
+				return true;
+			default: return false;
+			}
+		}
+
+	private:
+		void convert_integer(const integer_format &target)
+		{
+			const auto source = pop();
+			if (const auto parts = integer_value(source))
+				push(checked_integer(target, *parts));
+			else if (const auto *floating = std::get_if<floating_value>(&source))
+			{
+				const auto truncated = std::trunc(floating->number);
+				const auto magnitude = std::abs(truncated);
+				const bool negative = truncated < 0.0;
+				const auto limit = std::ldexp(1.0, target.bits - target.is_signed);
+				if (magnitude >= limit && (!target.is_signed || !negative || magnitude != limit))
+					integer_overflow(target);
+				push(checked_integer(target, {static_cast<std::uint64_t>(magnitude), negative}));
+			}
+			else
+				invalid("integer conversion requires a numeric value");
+		}
+
+		void convert_floating(const floating_format &target)
+		{
+			const auto source = pop();
+			if (const auto *number = std::get_if<floating_value>(&source))
+				push(checked_floating(target, number->number));
+			else if (const auto parts = integer_value(source))
+				push(checked_floating(target, integer_to_floating(target, parts->magnitude, parts->negative)));
+			else
+				invalid("floating-point conversion requires a numeric value");
+		}
+
+		void floating_binary(numeric_operation op)
+		{
+			const auto right = pop_as<floating_value>();
+			const auto left = pop_as<floating_value>();
+			if (left.type != right.type)
+				invalid("floating-point operands must have the same type");
+			const auto &format = *floating_format_of(left.type);
+			const auto a = left.number;
+			const auto b = right.number;
+			switch (op)
+			{
+			case numeric_operation::add: push(checked_floating(format, a + b)); return;
+			case numeric_operation::subtract: push(checked_floating(format, a - b)); return;
+			case numeric_operation::multiply: push(checked_floating(format, a * b)); return;
+			case numeric_operation::divide:
+				if (b == 0.0)
+					invalid("division by zero");
+				push(checked_floating(format, a / b));
+				return;
+			case numeric_operation::less: push(a < b); return;
+			case numeric_operation::less_equal: push(a <= b); return;
+			case numeric_operation::greater: push(a > b); return;
+			case numeric_operation::greater_equal: push(a >= b); return;
+			default:
+				invalid("invalid floating-point operation");
+			}
+		}
+
+		void wide_unary(numeric_operation op)
+		{
+			const auto input = pop_as<wide_integer>();
+			const auto &format = *integer_format_of(input.type);
+			if (op == numeric_operation::complement)
+			{
+				push(wide_integer{input.type, ~input.bits & (format.is_signed ? UINT64_MAX : format.mask())});
+				return;
+			}
+			if (!format.is_signed)
+				invalid("negation requires a signed integer");
+			auto parts = split_integer(format, input.bits);
+			parts.negative = !parts.negative;
+			push(checked_integer(format, parts));
+		}
+
+		void wide_binary(numeric_operation op)
+		{
+			const auto rhs = pop_as<wide_integer>();
+			const auto lhs = pop_as<wide_integer>();
+			if (lhs.type != rhs.type)
+				invalid("integer operands must have the same type");
+			const auto &format = *integer_format_of(lhs.type);
+			auto a = split_integer(format, lhs.bits);
+			auto b = split_integer(format, rhs.bits);
+			switch (op)
+			{
+			case numeric_operation::subtract:
+				b.negative = !b.negative;
+				[[fallthrough]];
+			case numeric_operation::add:
+				if (a.negative == b.negative)
+				{
+					const auto limit = format.max_magnitude(a.negative);
+					if (a.magnitude > limit || b.magnitude > limit - a.magnitude)
+						integer_overflow(format);
+					push(checked_integer(format, {a.magnitude + b.magnitude, a.negative}));
+				}
+				else if (a.magnitude >= b.magnitude)
+					push(checked_integer(format, {a.magnitude - b.magnitude, a.negative}));
+				else
+					push(checked_integer(format, {b.magnitude - a.magnitude, b.negative}));
+				return;
+			case numeric_operation::multiply:
+			{
+				const bool negative = a.negative != b.negative;
+				if (a.magnitude && b.magnitude > format.max_magnitude(negative) / a.magnitude)
+					integer_overflow(format);
+				push(checked_integer(format, {a.magnitude * b.magnitude, negative}));
+				return;
+			}
+			case numeric_operation::divide: case numeric_operation::remainder:
+				if (!b.magnitude)
+					invalid(op == numeric_operation::divide ? "division by zero" : "remainder by zero");
+				if (op == numeric_operation::divide)
+					push(checked_integer(format, {a.magnitude / b.magnitude, a.negative != b.negative}));
+				else
+					push(checked_integer(format, {a.magnitude % b.magnitude, a.negative}));
+				return;
+			case numeric_operation::and_bits: push(wide_integer{lhs.type, lhs.bits & rhs.bits}); return;
+			case numeric_operation::or_bits: push(wide_integer{lhs.type, lhs.bits | rhs.bits}); return;
+			case numeric_operation::xor_bits: push(wide_integer{lhs.type, lhs.bits ^ rhs.bits}); return;
+			case numeric_operation::shift_left: case numeric_operation::shift_right:
+				if (b.negative || b.magnitude >= format.bits)
+					invalid("shift count is out of range for integer width");
+				if (op == numeric_operation::shift_left)
+				{
+					if (a.magnitude > (format.max_magnitude(a.negative) >> b.magnitude))
+						integer_overflow(format);
+					push(checked_integer(format, {a.magnitude << b.magnitude, a.negative}));
+				}
+				else if (format.is_signed)
+					push(wide_integer{lhs.type, static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(lhs.bits) >> b.magnitude)});
+				else
+					push(wide_integer{lhs.type, lhs.bits >> b.magnitude});
+				return;
+			case numeric_operation::less: case numeric_operation::less_equal:
+			case numeric_operation::greater: case numeric_operation::greater_equal:
+			{
+				const bool less = format.is_signed ? std::bit_cast<std::int64_t>(lhs.bits) < std::bit_cast<std::int64_t>(rhs.bits)
+					: lhs.bits < rhs.bits;
+				const bool equal = lhs.bits == rhs.bits;
+				if (op == numeric_operation::less) push(less);
+				else if (op == numeric_operation::less_equal) push(less || equal);
+				else if (op == numeric_operation::greater) push(!less && !equal);
+				else push(!less);
+				return;
+			}
+			default:
+				invalid("invalid binary integer operation");
+			}
+		}
+
+		void arithmetic(opcode op)
+		{
+			const std::int64_t right = pop_as<std::int32_t>();
+			const std::int64_t left = pop_as<std::int32_t>();
+			switch (op)
+			{
+			case opcode::add_i32_: push(checked_int(left + right)); return;
+			case opcode::sub_i32_: push(checked_int(left - right)); return;
+			case opcode::mul_i32_: push(checked_int(left * right)); return;
+			case opcode::div_i32_:
+				if (right == 0)
+					invalid("division by zero");
+				push(checked_int(left / right));
+				return;
+			case opcode::mod_i32_:
+				if (right == 0)
+					invalid("remainder by zero");
+				push(checked_int(left % right));
+				return;
+			case opcode::lt_: push(left < right); return;
+			case opcode::le_: push(left <= right); return;
+			case opcode::gt_: push(left > right); return;
+			case opcode::ge_: push(left >= right); return;
+			case opcode::and_: push(static_cast<std::int32_t>(left & right)); return;
+			case opcode::or_: push(static_cast<std::int32_t>(left | right)); return;
+			case opcode::xor_: push(static_cast<std::int32_t>(left ^ right)); return;
+			case opcode::shl_: case opcode::shr_:
+				if (right < 0 || right >= 32)
+					invalid("shift count must be between 0 and 31");
+				push(op == opcode::shl_ ? checked_int(left * (std::int64_t{1} << right))
+					: static_cast<std::int32_t>(left >> right));
+				return;
+			default: invalid("unsupported arithmetic instruction");
+			}
+		}
+	};
+
+	constexpr std::uint32_t instruction_slice_limit = 8192;
+
+	struct instruction_slice
+	{
+		const std::vector<std::byte> *code;
+		int pc;
+		std::size_t stack_limit;
+		std::uint32_t limit;
+		std::vector<value> locals;
+		std::vector<value> arguments;
+		std::vector<value> stack;
+		std::uint32_t executed = 0;
+		bool resume_on_vm = false;
+		std::exception_ptr error;
+
+		void run(std::stop_token stop)
+		{
+			local_operands operands{stack, 0, stack_limit};
+			try
+			{
+				for (; executed < limit && !stop.stop_requested(); ++executed)
+				{
+					auto next = pc;
+					const auto instruction = decode_instruction(*code, next);
+					if (!operands.execute(instruction, locals, arguments, next))
+					{
+						resume_on_vm = true;
+						break;
+					}
+					pc = next;
+				}
+			}
+			catch (...) { error = std::current_exception(); }
+		}
+	};
+
 	class interpreter
 	{
 	public:
@@ -1218,11 +1526,12 @@ namespace
 					});
 					complete_http_tasks();
 					complete_parallel_tasks();
+					complete_instruction_slices();
 					complete_shared_tasks();
 					if (_ready_tasks.empty())
 					{
 						if (_timers.empty() && _file_tasks.empty() && _socket_tasks.empty() && _http_tasks.empty() &&
-							_parallel_tasks.empty() && _shared_tasks.empty() && _process_tasks.empty() &&
+							_parallel_tasks.empty() && _instruction_slices.empty() && _shared_tasks.empty() && _process_tasks.empty() &&
 							(_deferred_foreign_callbacks == 0 || _pending_tasks.empty()))
 							return finish_run();
 						wait_for_pending_work();
@@ -1237,9 +1546,10 @@ namespace
 					if (!_active)
 						continue;
 				}
-				if (!callback && _task_quantum != 0)
+				const auto quantum = _task_quantum ? _task_quantum : (_active->shared_vm ? instruction_slice_limit : 0);
+				if (!callback && quantum != 0)
 				{
-					if (executed >= _task_quantum)
+					if (executed >= quantum)
 					{
 						if (active_coroutine()->critical_depth == 0)
 						{
@@ -1255,20 +1565,23 @@ namespace
 					gc_instructions = 0;
 					advance_heap();
 				}
+				if (!callback && !_trace && _active->shared_vm && _active->critical_depth == 0 &&
+					dispatch_instruction_slice(*_active, quantum - executed + 1))
+				{
+					_active = nullptr;
+					continue;
+				}
 				auto &frame = _active->frames.back();
 				const auto offset = frame.pc;
 				const auto instruction = decode_instruction(*frame.code, frame.pc);
-				const auto [op, arg, extra, literal] = instruction;
+				const auto [op, arg, extra, ignored] = instruction;
 				if (_trace)
 					write_trace(frame, offset, instruction);
+				if (local_operands{_active->stack, frame.stack_base, max_values}.
+					execute(instruction, frame.locals, frame.arguments, frame.pc))
+					continue;
 				switch (op)
 				{
-				case opcode::ldc_true_: push(true); break;
-				case opcode::ldc_false_: push(false); break;
-				case opcode::ldc_null_: push(static_cast<object_ref>(nullptr)); break;
-				case opcode::ldc_i32_: push(std::bit_cast<std::int32_t>(arg)); break;
-				case opcode::ldc_wide_integer_: push(wide_integer{static_cast<basetype_t>(arg), literal}); break;
-				case opcode::ldc_floating_: push(floating_value{static_cast<basetype_t>(arg), std::bit_cast<double>(literal)}); break;
 				case opcode::ldc_str_:
 				{
 					const auto &text = instruction_string(frame, arg);
@@ -1278,12 +1591,6 @@ namespace
 						push(standard_string(text));
 					break;
 				}
-				case opcode::ldloc_:
-					if (std::holds_alternative<std::monostate>(frame.locals[arg]))
-						invalid("read of uninitialized local slot");
-					push(frame.locals[arg]);
-					break;
-				case opcode::stloc_: frame.locals[arg] = pop(); break;
 				case opcode::ldglobal_:
 					if (std::holds_alternative<std::monostate>(_globals[arg]))
 						invalid("read of uninitialized global variable");
@@ -1299,7 +1606,6 @@ namespace
 					_globals[arg] = std::move(input);
 					break;
 				}
-				case opcode::ldarg_: push(frame.arguments[arg]); break;
 				case opcode::starg_:
 				{
 					auto input = pop();
@@ -1307,11 +1613,6 @@ namespace
 					frame.arguments[arg] = input;
 					break;
 				}
-				case opcode::jmp_: frame.pc = static_cast<int>(arg); break;
-				case opcode::jz_:
-					if (!pop_as<bool>())
-						frame.pc = static_cast<int>(arg);
-					break;
 				case opcode::call_: call(_functions[arg]); break;
 				case opcode::halt_: invalid("cannot execute an abstract method");
 				case opcode::callvirt_: case opcode::callinterface_: case opcode::spawn_method_:
@@ -1423,27 +1724,12 @@ namespace
 						push(matches ? object : static_cast<object_ref>(nullptr));
 					break;
 				}
-				case opcode::conv_i32_:
-					push(pop_as<enum_value>().number);
-					break;
 				case opcode::dynamic_cast_: case opcode::dynamic_is_: case opcode::dynamic_as_:
 					dynamic_cast_value(op, read_type(_module, arg));
 					break;
 				case opcode::typeof_:
 					reflect_type(pop());
 					break;
-				case opcode::convert_integer_: convert_integer(checked_integer_format(arg)); break;
-				case opcode::wide_integer_binary_: wide_binary(static_cast<numeric_operation>(arg)); break;
-				case opcode::wide_integer_unary_: wide_unary(static_cast<numeric_operation>(arg)); break;
-				case opcode::convert_floating_: convert_floating(checked_floating_format(arg)); break;
-				case opcode::floating_binary_: floating_binary(static_cast<numeric_operation>(arg)); break;
-				case opcode::floating_negate_:
-				{
-					auto operand = pop_as<floating_value>();
-					operand.number = -operand.number;
-					push(operand);
-					break;
-				}
 				case opcode::arrlen_:
 					push(static_cast<std::int32_t>(pop_as<array_ref>()->elements.size()));
 					break;
@@ -1579,11 +1865,9 @@ namespace
 					push(equal_values(left, right) == (op == opcode::eq_));
 					break;
 				}
-				case opcode::neg_i32_: push(checked_int(-static_cast<std::int64_t>(pop_as<std::int32_t>()))); break;
-				case opcode::not_: push(~pop_as<std::int32_t>()); break;
 				case opcode::concat_str_: concatenate(); break;
 				case opcode::stringify_: stringify(); break;
-				default: arithmetic(op); break;
+				default: invalid("unsupported arithmetic instruction");
 				}
 			}
 		}
@@ -2530,11 +2814,12 @@ namespace
 			const bool sockets = !_socket_tasks.empty();
 			const bool http = !_http_tasks.empty();
 			const bool parallel = !_parallel_tasks.empty();
+			const bool instructions = !_instruction_slices.empty();
 			const bool shared = !_shared_tasks.empty();
 			auto deadline = _timers.empty() ? clock::time_point::max() : _timers.begin()->first;
 			if (_worker_stop.stop_possible() || !_process_tasks.empty() || _deferred_foreign_callbacks != 0 ||
 				static_cast<int>(files) + static_cast<int>(sockets) + static_cast<int>(http) +
-					static_cast<int>(parallel) + static_cast<int>(shared) > 1)
+					static_cast<int>(parallel) + static_cast<int>(instructions) + static_cast<int>(shared) > 1)
 				deadline = std::min(deadline, clock::now() + std::chrono::milliseconds(2));
 			if (files)
 				_file_io->wait(deadline == clock::time_point::max() ? std::nullopt : std::optional(deadline));
@@ -2546,6 +2831,8 @@ namespace
 				_mailbox->wait(deadline == clock::time_point::max() ? std::nullopt : std::optional(deadline));
 			else if (parallel)
 				_workers->wait(deadline == clock::time_point::max() ? std::nullopt : std::optional(deadline));
+			else if (instructions)
+				_instruction_workers->wait(deadline == clock::time_point::max() ? std::nullopt : std::optional(deadline));
 			else
 				std::this_thread::sleep_until(deadline);
 		}
@@ -2850,15 +3137,30 @@ namespace
 			return worker_outcome();
 		}
 
-		void submit_parallel_task(std::uint32_t type_index, closure_ref operation)
+		const function &parallel_target(std::uint32_t type_index, closure_ref operation) const
 		{
 			if (_worker_stop.stop_requested())
 				invalid(cancellation_message);
-			const auto index = operation->target_index;
-			const auto &target = _functions[index];
+			const auto &target = _functions[operation->target_index];
 			if (target.foreign || function_signature(_module, operation->type_index).params.size() != 0 ||
 				target.result != task_result(_module, type_index))
 				invalid("parallel operation must be a matching xlang function with no arguments");
+			return target;
+		}
+
+		void submit_shared_vm_task(std::uint32_t type_index, closure_ref operation)
+		{
+			parallel_target(type_index, operation);
+			const auto target = operation->target_index;
+			for (const auto &capture : operation->captures)
+				push(capture);
+			create_coroutine(target, type_index, false, false, true);
+		}
+
+		void submit_parallel_task(std::uint32_t type_index, closure_ref operation)
+		{
+			parallel_target(type_index, operation);
+			const auto index = operation->target_index;
 			worker_snapshot state{current_module()};
 			std::vector<worker_value> captures;
 			captures.reserve(operation->captures.size());
@@ -2920,6 +3222,69 @@ namespace
 				finish_task(task, std::move(payload), result.failed ? task_status::failed : task_status::finished);
 				_parallel_tasks.erase(pending);
 			}
+		}
+
+		bool dispatch_instruction_slice(task_storage &task, std::uint32_t limit)
+		{
+			constexpr std::size_t max_snapshot_slots = 2048;
+			constexpr unsigned max_instruction_workers = 2;
+			const auto &frame = task.frames.back();
+			if (_instruction_workers_unavailable || std::exchange(task.resume_on_vm, false) ||
+				limit < 16 || _instruction_slices.size() >= max_instruction_workers ||
+				frame.locals.size() + frame.arguments.size() + task.stack.size() - frame.stack_base > max_snapshot_slots)
+				return false;
+			auto pc = frame.pc;
+			switch (decode_instruction(*frame.code, pc).op)
+			{
+			case opcode::ldloc_: case opcode::ldarg_: case opcode::ldc_i32_: case opcode::ldc_wide_integer_:
+			case opcode::ldc_floating_: case opcode::jmp_: case opcode::jz_: break;
+			default: return false;
+			}
+
+			if (!_instruction_workers)
+			{
+				try { _instruction_workers = std::make_unique<parallel_workers>(nullptr, max_instruction_workers); }
+				catch (const std::system_error &)
+				{
+					_instruction_workers_unavailable = true;
+					return false;
+				}
+			}
+			// The original frame stays rooted while the worker changes only its own local operands.
+			auto slice = std::make_shared<instruction_slice>(instruction_slice{frame.code, frame.pc,
+				max_values - frame.stack_base, std::min(limit, instruction_slice_limit), frame.locals, frame.arguments,
+				{task.stack.begin() + frame.stack_base, task.stack.end()}});
+			const auto id = _instruction_workers->submit([slice](std::stop_token stop) {
+				slice->run(stop);
+				return worker_result{};
+			});
+			_instruction_slices.emplace(id, pending_instruction_slice{&task, std::move(slice)});
+			return true;
+		}
+
+		void complete_instruction_slices()
+		{
+			if (_instruction_slices.empty())
+				return;
+			const auto completed = _instruction_workers->take_completed();
+			for (const auto &entry : completed)
+			{
+				auto pending = _instruction_slices.extract(entry.id);
+				const auto &[task, slice] = pending.mapped();
+				if (slice->error)
+					std::rethrow_exception(slice->error);
+				auto &frame = task->frames.back();
+				frame.pc = slice->pc;
+				frame.locals = std::move(slice->locals);
+				task->stack.resize(frame.stack_base);
+				task->stack.insert(task->stack.end(), std::make_move_iterator(slice->stack.begin()),
+					std::make_move_iterator(slice->stack.end()));
+				task->resume_on_vm = slice->resume_on_vm;
+				_shared_instruction_count += std::min<std::int64_t>(slice->executed, INT64_MAX - _shared_instruction_count);
+				_ready_tasks.push_back(task);
+			}
+			if (!completed.empty() && _heap.collecting())
+				advance_heap();
 		}
 
 		void submit_channel_task(std::uint32_t type_index, parallel_channel_ref channel, std::optional<worker_payload> message)
@@ -3044,7 +3409,8 @@ namespace
 			}
 		}
 
-		void create_coroutine(std::uint32_t function_index, std::uint32_t type_index, bool generator, bool asynchronous)
+		void create_coroutine(std::uint32_t function_index, std::uint32_t type_index, bool generator, bool asynchronous,
+			bool shared_vm = false)
 		{
 			const auto &target = _functions[function_index];
 			if (target.foreign)
@@ -3069,6 +3435,7 @@ namespace
 				expect_type(_module, _active->stack[base + i], target.parameters[i]);
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
+			task->shared_vm = shared_vm;
 			if (_trace)
 				task->trace_id = _next_trace_id++;
 			task->frames.push_back({&target, target.code, _replacement, 0,
@@ -3082,7 +3449,9 @@ namespace
 				return;
 			}
 			_pending_tasks.insert(task);
-			_ready_tasks.push_back(task);
+			if (!shared_vm || _trace || active_coroutine()->critical_depth != 0 ||
+				!dispatch_instruction_slice(*task, _task_quantum ? _task_quantum : instruction_slice_limit))
+				_ready_tasks.push_back(task);
 			push(task);
 		}
 
@@ -3873,27 +4242,18 @@ namespace
 
 		void push(value input)
 		{
-			if (_active->stack.size() == max_values)
-				invalid("operand stack limit exceeded");
-			_active->stack.push_back(input);
+			local_operands{_active->stack, 0, max_values}.push(std::move(input));
 		}
 
 		value pop()
 		{
-			if (_active->stack.size() == _active->frames.back().stack_base)
-				invalid("operand stack underflow");
-			const auto input = _active->stack.back();
-			_active->stack.pop_back();
-			return input;
+			return local_operands{_active->stack, _active->frames.back().stack_base, max_values}.pop();
 		}
 
 		template<typename T>
 		T pop_as()
 		{
-			const auto input = pop();
-			if (const auto *typed = std::get_if<T>(&input))
-				return *typed;
-			invalid("unexpected operand type");
+			return local_operands{_active->stack, _active->frames.back().stack_base, max_values}.pop_as<T>();
 		}
 
 		standard_value pop_standard(standard_type type)
@@ -4090,11 +4450,20 @@ namespace
 				push(cancel_task(pop_as<task_ref>()));
 				return;
 			}
-			if (function == standard_function::run_parallel)
+			if (function == standard_function::shared_vm_instructions)
+			{
+				push_shared_integer(_shared_instruction_count);
+				return;
+			}
+			if (function == standard_function::run_parallel || function == standard_function::run_shared_vm)
 			{
 				try
 				{
-					submit_parallel_task(type_index, pop_as<closure_ref>());
+					const auto operation = pop_as<closure_ref>();
+					if (function == standard_function::run_parallel)
+						submit_parallel_task(type_index, operation);
+					else
+						submit_shared_vm_task(type_index, operation);
 				}
 				catch (const std::runtime_error &error)
 				{
@@ -4209,192 +4578,6 @@ namespace
 			push(string_value{_heap.make_movable_with_tail<string_storage>(_string_bytes, bytes, bytes, left.text(), right.text())});
 		}
 
-		void convert_integer(const integer_format &target)
-		{
-			const auto source = pop();
-			if (const auto parts = integer_value(source))
-				push(checked_integer(target, *parts));
-			else if (const auto *floating = std::get_if<floating_value>(&source))
-			{
-				const auto truncated = std::trunc(floating->number);
-				const auto magnitude = std::abs(truncated);
-				const bool negative = truncated < 0.0;
-				const auto limit = std::ldexp(1.0, target.bits - target.is_signed);
-				if (magnitude >= limit && (!target.is_signed || !negative || magnitude != limit))
-					integer_overflow(target);
-				push(checked_integer(target, {static_cast<std::uint64_t>(magnitude), negative}));
-			}
-			else
-				invalid("integer conversion requires a numeric value");
-		}
-
-		void convert_floating(const floating_format &target)
-		{
-			const auto source = pop();
-			if (const auto *number = std::get_if<floating_value>(&source))
-				push(checked_floating(target, number->number));
-			else if (const auto parts = integer_value(source))
-				push(checked_floating(target, integer_to_floating(target, parts->magnitude, parts->negative)));
-			else
-				invalid("floating-point conversion requires a numeric value");
-		}
-
-		void floating_binary(numeric_operation op)
-		{
-			const auto right = pop_as<floating_value>();
-			const auto left = pop_as<floating_value>();
-			if (left.type != right.type)
-				invalid("floating-point operands must have the same type");
-			const auto &format = *floating_format_of(left.type);
-			const auto a = left.number;
-			const auto b = right.number;
-			switch (op)
-			{
-			case numeric_operation::add: push(checked_floating(format, a + b)); return;
-			case numeric_operation::subtract: push(checked_floating(format, a - b)); return;
-			case numeric_operation::multiply: push(checked_floating(format, a * b)); return;
-			case numeric_operation::divide:
-				if (b == 0.0)
-					invalid("division by zero");
-				push(checked_floating(format, a / b));
-				return;
-			case numeric_operation::less: push(a < b); return;
-			case numeric_operation::less_equal: push(a <= b); return;
-			case numeric_operation::greater: push(a > b); return;
-			case numeric_operation::greater_equal: push(a >= b); return;
-			default:
-				invalid("invalid floating-point operation");
-			}
-		}
-
-		void wide_unary(numeric_operation op)
-		{
-			const auto input = pop_as<wide_integer>();
-			const auto &format = *integer_format_of(input.type);
-			if (op == numeric_operation::complement)
-			{
-				push(wide_integer{input.type, ~input.bits & (format.is_signed ? UINT64_MAX : format.mask())});
-				return;
-			}
-			if (!format.is_signed)
-				invalid("negation requires a signed integer");
-			auto parts = split_integer(format, input.bits);
-			parts.negative = !parts.negative;
-			push(checked_integer(format, parts));
-		}
-
-		void wide_binary(numeric_operation op)
-		{
-			const auto rhs = pop_as<wide_integer>();
-			const auto lhs = pop_as<wide_integer>();
-			if (lhs.type != rhs.type)
-				invalid("integer operands must have the same type");
-			const auto &format = *integer_format_of(lhs.type);
-			auto a = split_integer(format, lhs.bits);
-			auto b = split_integer(format, rhs.bits);
-			switch (op)
-			{
-			case numeric_operation::subtract:
-				b.negative = !b.negative;
-				[[fallthrough]];
-			case numeric_operation::add:
-				if (a.negative == b.negative)
-				{
-					const auto limit = format.max_magnitude(a.negative);
-					if (a.magnitude > limit || b.magnitude > limit - a.magnitude)
-						integer_overflow(format);
-					push(checked_integer(format, {a.magnitude + b.magnitude, a.negative}));
-				}
-				else if (a.magnitude >= b.magnitude)
-					push(checked_integer(format, {a.magnitude - b.magnitude, a.negative}));
-				else
-					push(checked_integer(format, {b.magnitude - a.magnitude, b.negative}));
-				return;
-			case numeric_operation::multiply:
-			{
-				const bool negative = a.negative != b.negative;
-				if (a.magnitude && b.magnitude > format.max_magnitude(negative) / a.magnitude)
-					integer_overflow(format);
-				push(checked_integer(format, {a.magnitude * b.magnitude, negative}));
-				return;
-			}
-			case numeric_operation::divide: case numeric_operation::remainder:
-				if (!b.magnitude)
-					invalid(op == numeric_operation::divide ? "division by zero" : "remainder by zero");
-				if (op == numeric_operation::divide)
-					push(checked_integer(format, {a.magnitude / b.magnitude, a.negative != b.negative}));
-				else
-					push(checked_integer(format, {a.magnitude % b.magnitude, a.negative}));
-				return;
-			case numeric_operation::and_bits: push(wide_integer{lhs.type, lhs.bits & rhs.bits}); return;
-			case numeric_operation::or_bits: push(wide_integer{lhs.type, lhs.bits | rhs.bits}); return;
-			case numeric_operation::xor_bits: push(wide_integer{lhs.type, lhs.bits ^ rhs.bits}); return;
-			case numeric_operation::shift_left: case numeric_operation::shift_right:
-				if (b.negative || b.magnitude >= format.bits)
-					invalid("shift count is out of range for integer width");
-				if (op == numeric_operation::shift_left)
-				{
-					if (a.magnitude > (format.max_magnitude(a.negative) >> b.magnitude))
-						integer_overflow(format);
-					push(checked_integer(format, {a.magnitude << b.magnitude, a.negative}));
-				}
-				else if (format.is_signed)
-					push(wide_integer{lhs.type, static_cast<std::uint64_t>(std::bit_cast<std::int64_t>(lhs.bits) >> b.magnitude)});
-				else
-					push(wide_integer{lhs.type, lhs.bits >> b.magnitude});
-				return;
-			case numeric_operation::less: case numeric_operation::less_equal:
-			case numeric_operation::greater: case numeric_operation::greater_equal:
-			{
-				const bool less = format.is_signed ? std::bit_cast<std::int64_t>(lhs.bits) < std::bit_cast<std::int64_t>(rhs.bits)
-					: lhs.bits < rhs.bits;
-				const bool equal = lhs.bits == rhs.bits;
-				if (op == numeric_operation::less) push(less);
-				else if (op == numeric_operation::less_equal) push(less || equal);
-				else if (op == numeric_operation::greater) push(!less && !equal);
-				else push(!less);
-				return;
-			}
-			default:
-				invalid("invalid binary integer operation");
-			}
-		}
-
-		void arithmetic(opcode op)
-		{
-			const std::int64_t right = pop_as<std::int32_t>();
-			const std::int64_t left = pop_as<std::int32_t>();
-			switch (op)
-			{
-			case opcode::add_i32_: push(checked_int(left + right)); return;
-			case opcode::sub_i32_: push(checked_int(left - right)); return;
-			case opcode::mul_i32_: push(checked_int(left * right)); return;
-			case opcode::div_i32_:
-				if (right == 0)
-					invalid("division by zero");
-				push(checked_int(left / right));
-				return;
-			case opcode::mod_i32_:
-				if (right == 0)
-					invalid("remainder by zero");
-				push(checked_int(left % right));
-				return;
-			case opcode::lt_: push(left < right); return;
-			case opcode::le_: push(left <= right); return;
-			case opcode::gt_: push(left > right); return;
-			case opcode::ge_: push(left >= right); return;
-			case opcode::and_: push(static_cast<std::int32_t>(left & right)); return;
-			case opcode::or_: push(static_cast<std::int32_t>(left | right)); return;
-			case opcode::xor_: push(static_cast<std::int32_t>(left ^ right)); return;
-			case opcode::shl_: case opcode::shr_:
-				if (right < 0 || right >= 32)
-					invalid("shift count must be between 0 and 31");
-				push(op == opcode::shl_ ? checked_int(left * (std::int64_t{1} << right))
-					: static_cast<std::int32_t>(left >> right));
-				return;
-			default: invalid("unsupported arithmetic instruction");
-			}
-		}
 
 		const module &_module;
 		std::shared_ptr<const module> _replacement;
@@ -4447,6 +4630,15 @@ namespace
 		bool _worker_interrupted = false;
 		std::map<std::uint64_t, task_ref> _parallel_tasks;
 		std::unique_ptr<parallel_workers> _workers;
+		struct pending_instruction_slice
+		{
+			task_ref task;
+			std::shared_ptr<instruction_slice> slice;
+		};
+		std::int64_t _shared_instruction_count = 0;
+		bool _instruction_workers_unavailable = false;
+		std::map<std::uint64_t, pending_instruction_slice> _instruction_slices;
+		std::unique_ptr<parallel_workers> _instruction_workers;
 		struct shared_operation
 		{
 			parallel_channel_ref channel;

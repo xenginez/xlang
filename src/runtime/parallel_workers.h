@@ -102,7 +102,7 @@ namespace x
 			worker_result result;
 		};
 
-		explicit parallel_workers(std::shared_ptr<parallel_worker_budget> inherited = {});
+		explicit parallel_workers(std::shared_ptr<parallel_worker_budget> inherited = {}, unsigned maximum_threads = 8);
 		~parallel_workers();
 		const std::shared_ptr<parallel_worker_budget> &budget() const { return _budget; }
 		std::uint64_t submit(job run);

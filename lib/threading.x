@@ -9,6 +9,9 @@ public func setTaskQuantum(instructions: int32) { host.setTaskQuantum(instructio
 
 public template<T> func spawn(operation: func() -> T) -> task<T> { return host.runParallel(operation); }
 public func spawn(operation: func() -> void) -> task<void> { return host.runParallel(operation); }
+public template<T> func spawnShared(operation: func() -> T) -> task<T> { return host.runSharedVM(operation); }
+public func spawnShared(operation: func() -> void) -> task<void> { return host.runSharedVM(operation); }
+public func sharedInstructions() -> int64 { return host.sharedVMInstructions(); }
 
 public struct SharedChannel { const handle: object; }
 

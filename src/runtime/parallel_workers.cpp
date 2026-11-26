@@ -5,12 +5,12 @@
 #include <stdexcept>
 #include <utility>
 
-x::parallel_workers::parallel_workers(std::shared_ptr<parallel_worker_budget> inherited)
+x::parallel_workers::parallel_workers(std::shared_ptr<parallel_worker_budget> inherited, unsigned maximum_threads)
 	: _budget(inherited ? inherited : std::make_shared<parallel_worker_budget>()), _nested(inherited != nullptr)
 {
 	if (_nested)
 		return;
-	const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+	const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, maximum_threads);
 	_queues.resize(count);
 	_threads.reserve(count);
 	for (unsigned i = 0; i < count; ++i)

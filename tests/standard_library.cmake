@@ -935,6 +935,85 @@ func async main() -> int32 {
 expect_command(0 "^$" "^$" "${XC}" parallel-shared.x)
 expect_command(42 "^$" "^$" "${X}" run parallel-shared.xmod)
 
+file(WRITE "${work}/shared-vm.x" [=[
+import "std.threading" as threading;
+import "std.async" as tasks;
+import "std.sync" as sync;
+
+var thread_local completed = 0;
+var lock = sync.Mutex();
+var started = false;
+var cleaned = false;
+
+class State {
+	public var link: State;
+	public var count: int32 = 0;
+}
+
+func compute() -> int32 {
+	var ticks: int64 = 0;
+	var scale = 0.0;
+	var cycle = 0;
+	for (var i = 0; i < 40000; i++) {
+		ticks += 2;
+		scale += 0.25;
+		cycle = (cycle + 1) % 97;
+	}
+	if (ticks != 80000 || scale != 10000.0 || cycle != 36) { throw "incorrect local arithmetic"; }
+	return 20;
+}
+
+func runUntilCancelled() {
+	defer { cleaned = true; }
+	started = true;
+	var n = 0;
+	while (n >= 0) { n = (n + 1) % 127; }
+}
+
+func async main() -> int32 {
+	var state = State();
+	state.link = state;
+	var first = threading.spawnShared<State>(func([state]) -> State {
+		var contribution = compute();
+		await sync.acquire(lock);
+		defer { lock.release(); }
+		state.count += contribution;
+		completed++;
+		return state;
+	});
+	var second = threading.spawnShared<State>(func([state]) -> State {
+		var contribution = await threading.spawnShared<int32>(compute);
+		await sync.acquire(lock);
+		defer { lock.release(); }
+		state.link.count += contribution;
+		completed++;
+		return state.link;
+	});
+
+	await tasks.sleep(0);
+	var text = "";
+	for (var i = 0; i < 16000; i++) { text = $"temporary {i}"; }
+	var a = await first;
+	var b = await second;
+	if (a != state || b != state || state.link != state || state.count != 40 ||
+		completed != 2 || threading.sharedInstructions() < 100000 || text != "temporary 15999") { return 1; }
+
+	try { await threading.spawnShared(func([state]) { throw state; }); return 2; }
+	catch (error: State) { if (error != state) { return 3; } }
+
+	var spinning = threading.spawnShared(runUntilCancelled);
+	while (!started) { await tasks.sleep(1); }
+	var before = threading.sharedInstructions();
+	while (threading.sharedInstructions() == before) { await tasks.sleep(1); }
+	if (!tasks.cancel(spinning) || tasks.cancel(spinning)) { return 4; }
+	try { await spinning; return 5; }
+	catch (error: string) { if (error != "task cancelled" || !cleaned) { return 6; } }
+	return state.count + completed;
+}
+]=])
+expect_command(0 "^$" "^$" "${XC}" shared-vm.x)
+expect_command(42 "^$" "^$" "${X}" run shared-vm.xmod)
+
 file(WRITE "${work}/preemption.x" [=[
 import "std.threading" as threading;
 import "std.concurrent" as concurrent;
