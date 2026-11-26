@@ -19,11 +19,13 @@
 #include <cerrno>
 #include <sys/inotify.h>
 #include <unistd.h>
+#elif defined(XLANG_ENABLE_FSEVENTS)
+#include "standard_watch_apple.h"
 #endif
 
 namespace
 {
-	void append_event(std::vector<std::string> &events, const char *kind, const std::filesystem::path &path)
+	[[maybe_unused]] void append_event(std::vector<std::string> &events, const char *kind, const std::filesystem::path &path)
 	{
 		const auto name = path.u8string();
 		events.emplace_back(kind);
@@ -307,12 +309,14 @@ namespace
 		bool _recursive;
 		bool _failed = false;
 	};
+#elif defined(XLANG_ENABLE_FSEVENTS)
+	using watcher = x::apple_directory_watcher;
 #endif
 }
 
 struct x::directory_watches::state
 {
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(XLANG_ENABLE_FSEVENTS)
 	std::map<std::int32_t, std::unique_ptr<watcher>> open_watches;
 	std::int64_t next = 1;
 #endif
@@ -323,7 +327,7 @@ x::directory_watches::~directory_watches() = default;
 
 bool x::directory_watches::available()
 {
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(XLANG_ENABLE_FSEVENTS)
 	return true;
 #else
 	return false;
@@ -332,7 +336,7 @@ bool x::directory_watches::available()
 
 std::int32_t x::directory_watches::open(const std::string &path, scope watch_scope)
 {
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(XLANG_ENABLE_FSEVENTS)
 	if (path.empty() || path.find('\0') != std::string::npos) throw std::runtime_error("invalid directory watch path");
 	auto root = utf8_path(path);
 	std::filesystem::path file;
@@ -358,7 +362,7 @@ std::int32_t x::directory_watches::open(const std::string &path, scope watch_sco
 
 std::vector<std::string> x::directory_watches::poll(std::int32_t handle)
 {
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(XLANG_ENABLE_FSEVENTS)
 	if (_state)
 		if (const auto found = _state->open_watches.find(handle); found != _state->open_watches.end())
 			return found->second->poll();
@@ -368,7 +372,7 @@ std::vector<std::string> x::directory_watches::poll(std::int32_t handle)
 
 void x::directory_watches::close(std::int32_t handle)
 {
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(XLANG_ENABLE_FSEVENTS)
 	if (_state) _state->open_watches.erase(handle);
 #endif
 }
