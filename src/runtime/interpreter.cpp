@@ -1979,8 +1979,23 @@ namespace
 				}
 			}
 			bool has_variadic_section = false;
+			bool has_threaded_section = false;
 			for (const auto &metadata : _module._custom.entries)
 			{
+				if (metadata.name == foreign_threaded_section_name)
+				{
+					if (std::exchange(has_threaded_section, true) || metadata.data.size() % sizeof(std::uint32_t) != 0)
+						invalid("invalid threaded foreign function metadata");
+					for (int offset = 0; static_cast<std::size_t>(offset) < metadata.data.size();)
+					{
+						const auto index = read_u32(metadata.data, offset);
+						if (index >= _functions.size() || !_functions[index].foreign || _functions[index].foreign->threaded ||
+							std::ranges::any_of(_functions[index].foreign->parameters, [](const auto &p) { return p.callback != nullptr; }))
+							invalid("invalid threaded foreign function signature");
+						_functions[index].foreign->threaded = true;
+					}
+					continue;
+				}
 				if (metadata.name != foreign_variadic_section_name)
 					continue;
 				if (std::exchange(has_variadic_section, true) || metadata.data.size() % (2 * sizeof(std::uint32_t)) != 0)
@@ -4314,7 +4329,7 @@ namespace
 			}
 			foreign_value returned;
 			std::optional<value> callback_error;
-			try { returned = _foreign.call(signature, arguments); }
+			try { returned = _foreign.call(signature, arguments, [this] { complete_foreign_callbacks(); }); }
 			catch (const foreign_callback_exception &failure) { callback_error = failure.error; }
 			for (const auto &[array, bytes] : buffers)
 				for (std::size_t i = 0; i < bytes.size(); ++i)

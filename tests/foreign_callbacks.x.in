@@ -8,6 +8,7 @@ import "std.concurrent" as concurrent;
 [extern = "native.start_result_on_thread"] func startResult(callback: cptr, input: int32) -> cptr;
 [extern = "native.finish_result_on_thread"] func finishResult(job: cptr) -> int32;
 [extern = "native.call_result_on_thread"] func callOnThread(callback: cptr, input: int32) -> int32;
+[extern = "native.call_result_on_thread"] [threaded] func pumpOnThread(callback: cptr, input: int32) -> int32;
 [extern = "native.read_opaque"] func read(value: cptr) -> int32;
 
 class Box { var n: int32; construct(n: int32) { this.n = n; } public func value() -> int32 { return this.n; } }
@@ -64,5 +65,6 @@ func async main() -> int32 {
 	if (second == null) { return 12; }
 	if (await received.receive() != 11 || finishResult(second) != 21) { return 13; }
 	if (timeout.length() != 0) { return 14; }
+	if (pumpOnThread(reply, 30) != 61 || received.take() != 31) { return 15; }
 	return total;
 }

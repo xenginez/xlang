@@ -1343,6 +1343,11 @@ namespace
 			{
 				if (attribute.get() == &external)
 					continue;
+				if (attribute->name == "threaded" && !attribute->argument && !function.foreign_threaded)
+				{
+					function.foreign_threaded = true;
+					continue;
+				}
 				if (attribute->name != "variadic" || function.foreign_fixed_arguments)
 					fail(*attribute, "unsupported or duplicate extern function attribute");
 				if (!attribute->argument && !function.parameters.empty() &&
@@ -1398,6 +1403,8 @@ namespace
 				const auto &type = parameter->type;
 				const bool byte_buffer = type->kind == type_kind_t::array_ && type->element_type->is_base() &&
 					type->element_type->base_type == basetype_t::byte_;
+				if (function.foreign_threaded && callback(type))
+					fail(source, "threaded extern calls require retained C callback pointers");
 				if (!compatible(type) && !byte_buffer && !c_structure(type) && !callback(type))
 					fail(source, "extern parameters require C-compatible scalar types, byte[] buffers, C structs or synchronous callbacks");
 			}

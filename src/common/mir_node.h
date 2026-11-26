@@ -348,6 +348,7 @@ namespace x
 		bool is_async = false;
 		bool foreign_static = false;
 		std::uint32_t foreign_fixed_arguments = 0;
+		bool foreign_threaded = false;
 		std::string foreign_library;
 		std::string foreign_symbol;
 		std::string imported_module;

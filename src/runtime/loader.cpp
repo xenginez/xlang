@@ -521,9 +521,10 @@ namespace
 				const bool dynamic = record.name == foreign_functions_section_name;
 				const bool foreign = dynamic || record.name == static_foreign_functions_section_name;
 				const bool variadic = record.name == foreign_variadic_section_name;
+				const bool threaded = record.name == foreign_threaded_section_name;
 				const bool abstract = record.name == abstract_classes_section_name;
 				const bool names = record.name == function_names_section_name;
-				if (!foreign && !variadic && !abstract && !names && record.name != public_fields_section_name)
+				if (!foreign && !variadic && !threaded && !abstract && !names && record.name != public_fields_section_name)
 					continue;
 				const auto width = (foreign ? 3 : (names || variadic) ? 2 : 1) * sizeof(std::uint32_t);
 				if (!seen.insert(record.name).second || record.data.size() % width != 0)
@@ -549,7 +550,8 @@ namespace
 						module::write_u32(dest, indices.strings(name));
 						continue;
 					}
-					const auto linked = foreign ? indices.functions(index) : abstract ? indices.types(index) : indices.members(index);
+					const auto linked = threaded ? physical_functions(index) : foreign ? indices.functions(index) :
+						abstract ? indices.types(index) : indices.members(index);
 					module::write_u32(dest, linked);
 					if (foreign)
 					{
@@ -745,7 +747,7 @@ std::vector<std::byte> x::reload_module_signature(const module &image, bool igno
 			shape._custom.entries.push_back(section);
 			keep_raw_strings |= name != entry_section_name && name != module_initializer_section_name &&
 				name != worker_initializer_section_name && name != abstract_classes_section_name &&
-				name != public_fields_section_name && name != foreign_variadic_section_name;
+				name != public_fields_section_name && name != foreign_variadic_section_name && name != foreign_threaded_section_name;
 		}
 	}
 	if (keep_raw_strings)

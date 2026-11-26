@@ -418,6 +418,36 @@ namespace
 		std::unique_ptr<void, decltype(&ffi_closure_free)> _closure{nullptr, ffi_closure_free};
 	};
 #endif
+
+	void call_threaded(ffi_cif &cif, x::native_function function, void *result, void **arguments,
+		const std::function<void()> &service_callbacks)
+	{
+		std::mutex mutex;
+		std::condition_variable wake;
+		bool finished = false;
+		std::jthread native([&] {
+			ffi_call(&cif, function, result, arguments);
+			{
+				const std::lock_guard lock(mutex);
+				finished = true;
+			}
+			wake.notify_one();
+		});
+		std::exception_ptr failure;
+		std::unique_lock lock(mutex);
+		while (!finished)
+		{
+			lock.unlock();
+			try { service_callbacks(); }
+			catch (...) { if (!failure) failure = std::current_exception(); }
+			lock.lock();
+			wake.wait_for(lock, std::chrono::milliseconds(2), [&] { return finished; });
+		}
+		lock.unlock();
+		native.join();
+		if (failure)
+			std::rethrow_exception(failure);
+	}
 }
 
 struct x::foreign_runtime::state
@@ -454,7 +484,8 @@ x::foreign_runtime::foreign_runtime(std::filesystem::path directory)
 	_state->directory = std::move(directory);
 }
 
-x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, std::span<const foreign_value> arguments)
+x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, std::span<const foreign_value> arguments,
+	const std::function<void()> &service_callbacks)
 {
 	const auto function = signature.is_static ? find_static_symbol(signature) : _state->find_dynamic_symbol(signature);
 
@@ -509,7 +540,18 @@ x::foreign_value x::foreign_runtime::call(const foreign_signature &signature, st
 #if FFI_CLOSURES
 		auto *previous = std::exchange(_state->calling, &callbacks);
 #endif
-		ffi_call(&cif, function, result, locations.data());
+		try
+		{
+			if (signature.threaded) call_threaded(cif, function, result, locations.data(), service_callbacks);
+			else ffi_call(&cif, function, result, locations.data());
+		}
+		catch (...)
+		{
+#if FFI_CLOSURES
+			_state->calling = previous;
+#endif
+			throw;
+		}
 #if FFI_CLOSURES
 		_state->calling = previous;
 		if (const auto error = callbacks.error()) std::rethrow_exception(error);
@@ -531,7 +573,8 @@ struct x::foreign_runtime::state {};
 
 x::foreign_runtime::foreign_runtime(std::filesystem::path) {}
 
-x::foreign_value x::foreign_runtime::call(const foreign_signature &, std::span<const foreign_value>)
+x::foreign_value x::foreign_runtime::call(const foreign_signature &, std::span<const foreign_value>,
+	const std::function<void()> &)
 {
 	throw std::runtime_error("native calls require an x runner built with XLANG_ENABLE_FFI");
 }

@@ -65,6 +65,7 @@ namespace
 			module::custom_section::entry foreign{std::string(foreign_functions_section_name), {}};
 			module::custom_section::entry static_foreign{std::string(static_foreign_functions_section_name), {}};
 			module::custom_section::entry variadic{std::string(foreign_variadic_section_name), {}};
+			module::custom_section::entry threaded{std::string(foreign_threaded_section_name), {}};
 			for (const auto &function : mir.functions)
 				if (function->is_external)
 				{
@@ -72,6 +73,8 @@ namespace
 					module::write_u32(data, _functions.at(function.get()));
 					module::write_u32(data, string_index(function->foreign_library));
 					module::write_u32(data, string_index(function->foreign_symbol));
+					if (function->foreign_threaded)
+						module::write_u32(threaded.data, _functions.at(function.get()));
 					if (function->foreign_fixed_arguments)
 					{
 						module::write_u32(variadic.data, _functions.at(function.get()));
@@ -84,6 +87,8 @@ namespace
 				_module._custom.entries.push_back(std::move(static_foreign));
 			if (!variadic.data.empty())
 				_module._custom.entries.push_back(std::move(variadic));
+			if (!threaded.data.empty())
+				_module._custom.entries.push_back(std::move(threaded));
 
 			auto &entry = _module._custom.entries.emplace_back();
 			entry.name = mir.entry ? entry_section_name : module_initializer_section_name;

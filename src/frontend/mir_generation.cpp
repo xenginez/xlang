@@ -1069,6 +1069,7 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		target->qualifiers = source->qualified;
 		target->is_async = source->is_async;
 		target->foreign_static = source->foreign_static;
+		target->foreign_threaded = source->foreign_threaded;
 		target->foreign_fixed_arguments = source->foreign_fixed_arguments;
 		target->foreign_library = source->foreign_library;
 		target->foreign_symbol = source->foreign_symbol;

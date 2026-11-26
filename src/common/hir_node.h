@@ -199,6 +199,7 @@ namespace x
 	public:
 		bool is_external = false;
 		bool foreign_static = false;
+		bool foreign_threaded = false;
 		bool foreign_infer_arguments = false;
 		std::uint32_t foreign_fixed_arguments = 0;
 		std::string foreign_library;

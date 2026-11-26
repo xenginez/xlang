@@ -41,6 +41,7 @@ namespace x
 		foreign_type result;
 		bool is_static = false;
 		std::uint32_t fixed_arguments = 0;
+		bool threaded = false;
 	};
 
 	struct foreign_value
@@ -84,7 +85,8 @@ namespace x
 		foreign_runtime(const foreign_runtime &) = delete;
 		foreign_runtime &operator=(const foreign_runtime &) = delete;
 
-		foreign_value call(const foreign_signature &signature, std::span<const foreign_value> arguments);
+		foreign_value call(const foreign_signature &signature, std::span<const foreign_value> arguments,
+			const std::function<void()> &service_callbacks);
 		bool callbacks_available() const;
 		void *retain_callback(std::shared_ptr<const foreign_callback_type> type, foreign_value callback,
 			std::optional<std::uint64_t> queued, std::int32_t timeout_ms = 0);
