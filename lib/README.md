@@ -33,6 +33,7 @@ func main() {
 | `std.net` | 主机名解析、TCP、UDP 和 TLS 客户端套接字，提供可取消的异步建连与收发 |
 | `std.http` | HTTP/HTTPS 客户端、HTTP/1.1 流式服务端和 WebSocket 客户端与服务端 |
 | `std.http2` | HTTP/2 多路复用服务端，支持明文连接和协商了 `h2` 的 TLS 连接 |
+| `std.http3` | HTTP/3 多路复用服务端，使用 QUIC 与 TLS |
 | `std.ffi` | 保留 C 回调、将其他线程的 C 通知交给原 VM、释放回调绑定 |
 | `std.runtime` | 在原 VM 内替换经过校验的兼容模块代码 |
 
@@ -112,6 +113,12 @@ func async main() {
 - `await server.accept(timeoutMs)` 返回一个 HTTP/2 连接，`await connection.accept()` 读取下一条完成上传的请求，连接正常结束时返回 `null`。同一连接可以连续接收请求，并把各个请求交给独立任务处理。
 - `request.method()`、`target()`、`scheme()`、`authority()`、`headers()` 和 `body()` 提供请求数据。通过 `await request.respond(status, headers, body)` 发送响应，发送会等待对端的流量窗口。
 - 请求和响应正文分别缓冲，单条正文上限为 1 MiB。请求超出正文上限时重置该流。用 `connection.close()` 和 `server.close()` 释放连接和监听器。
+
+## HTTP/3
+
+用 `-DXLANG_ENABLE_HTTP3=ON`、支持 QUIC 的 OpenSSL 3.5 或更新版本和 nghttp3 1.12 或更新版本构建运行时。`http3.available()` 查询当前构建的支持状态。`http3.listen(address, port, certificate, key)` 在 UDP 上监听，通过 TLS 协商 `h3`。用端口 `0` 请求临时端口，随后调用 `server.port()`。
+
+`await server.accept(timeoutMs)` 接受连接，`await connection.accept()` 读取已完成上传的请求。同一连接可并行处理多个请求。响应头使用 `http.Header`，通过 `await request.respond(status, headers, body)` 发送。请求和响应逐条缓冲，单条正文上限为 1 MiB。请求超限会重置该流。用 `connection.close()` 和 `server.close()` 释放连接与监听器。
 
 ## 通道与取消
 

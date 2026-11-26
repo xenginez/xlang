@@ -3,7 +3,8 @@ target_link_libraries(xlang_loader PUBLIC xlang_module)
 
 add_library(xlang_runtime STATIC ../runtime/interpreter.cpp ../runtime/gc.cpp ../runtime/foreign.cpp
 	../runtime/async_file_io.cpp ../runtime/standard_library.cpp ../runtime/standard_regex.cpp
-	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp ../runtime/standard_http2.cpp ../runtime/standard_time.cpp
+	../runtime/standard_file.cpp ../runtime/standard_socket.cpp ../runtime/standard_http.cpp ../runtime/standard_http2.cpp
+	../runtime/standard_http3.cpp ../runtime/standard_time.cpp
 	../runtime/standard_watch.cpp ../runtime/standard_websocket.cpp
 	../runtime/parallel_workers.cpp ../runtime/parallel_shared.cpp)
 add_library(xlang_native STATIC ../runtime/jit_compiler.cpp)
@@ -39,6 +40,23 @@ if(XLANG_ENABLE_HTTP2)
 		find_package(PkgConfig REQUIRED)
 		pkg_check_modules(XLANG_NGHTTP2 REQUIRED IMPORTED_TARGET libnghttp2>=1.61)
 		target_link_libraries(xlang_runtime PRIVATE PkgConfig::XLANG_NGHTTP2)
+	endif()
+endif()
+
+option(XLANG_ENABLE_HTTP3 "Enable the HTTP/3 server with OpenSSL QUIC and nghttp3" OFF)
+if(XLANG_ENABLE_HTTP3)
+	find_package(OpenSSL 3.5 REQUIRED COMPONENTS SSL)
+	find_package(nghttp3 1.12 CONFIG QUIET)
+	target_compile_definitions(xlang_runtime PRIVATE XLANG_ENABLE_HTTP3)
+	target_link_libraries(xlang_runtime PRIVATE OpenSSL::SSL)
+	if(TARGET nghttp3::nghttp3_static)
+		target_link_libraries(xlang_runtime PRIVATE nghttp3::nghttp3_static)
+	elseif(TARGET nghttp3::nghttp3)
+		target_link_libraries(xlang_runtime PRIVATE nghttp3::nghttp3)
+	else()
+		find_package(PkgConfig REQUIRED)
+		pkg_check_modules(XLANG_NGHTTP3 REQUIRED IMPORTED_TARGET libnghttp3>=1.12)
+		target_link_libraries(xlang_runtime PRIVATE PkgConfig::XLANG_NGHTTP3)
 	endif()
 endif()
 

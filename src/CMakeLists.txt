@@ -53,8 +53,21 @@ if(BUILD_TESTING)
 			$<TARGET_FILE:xc> $<TARGET_FILE:x>)
 		set_tests_properties(xlang.websocket_compression PROPERTIES TIMEOUT 30)
 	endif()
-	if(XLANG_ENABLE_HTTP OR XLANG_ENABLE_TLS_SERVER OR XLANG_ENABLE_HTTP2)
+	if(XLANG_ENABLE_HTTP OR XLANG_ENABLE_TLS_SERVER OR XLANG_ENABLE_HTTP2 OR XLANG_ENABLE_HTTP3)
 		find_program(XLANG_TEST_OPENSSL openssl)
+	endif()
+	if(XLANG_ENABLE_HTTP3 AND XLANG_TEST_OPENSSL)
+		find_package(Python3 QUIET COMPONENTS Interpreter)
+		if(Python3_Interpreter_FOUND)
+			execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import aioquic.h3.connection"
+				RESULT_VARIABLE http3_client_available OUTPUT_QUIET ERROR_QUIET)
+			if(http3_client_available EQUAL 0)
+				add_test(NAME xlang.http3_server
+					COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/http3_server.py"
+					$<TARGET_FILE:xc> $<TARGET_FILE:x> "${XLANG_TEST_OPENSSL}")
+				set_tests_properties(xlang.http3_server PROPERTIES TIMEOUT 45)
+			endif()
+		endif()
 	endif()
 	if(XLANG_ENABLE_HTTP2 AND XLANG_TEST_NODE)
 		add_test(NAME xlang.http2_server

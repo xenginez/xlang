@@ -9,6 +9,7 @@
 #include "common/standard_library.h"
 #include "standard_file.h"
 #include "standard_http2.h"
+#include "standard_http3.h"
 #include "standard_process.h"
 #include "standard_socket.h"
 #include "standard_watch.h"
@@ -39,6 +40,7 @@ namespace x
 		file_streams _files;
 		socket_network _network;
 		http2_sessions _http2;
+		http3_servers _http3;
 		websocket_inflaters _websocket;
 		directory_watches _watches;
 		child_processes _processes;

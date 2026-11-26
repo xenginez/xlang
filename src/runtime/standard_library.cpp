@@ -387,6 +387,26 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 		return {};
 	case fn::ws_inflate_pull: return _websocket.pull(integer(0));
 	case fn::ws_inflate_pending: return _websocket.pending(integer(0));
+	case fn::http3_available: return http3_servers::available();
+	case fn::http3_listen: return _http3.listen(text(0), integer(1), text(2), text(3));
+	case fn::http3_port: return _http3.local_port(integer(0));
+	case fn::http3_server_close: _http3.close(integer(0)); return {};
+	case fn::http3_poll: _http3.poll(integer(0)); return {};
+	case fn::http3_accept: return _http3.accept(integer(0));
+	case fn::http3_connected: return _http3.connected(integer(0), integer(1));
+	case fn::http3_disconnect: _http3.disconnect(integer(0), integer(1)); return {};
+	case fn::http3_take_request: return _http3.take_request(integer(0), integer(1));
+	case fn::http3_take_headers: return _http3.take_headers(integer(0), integer(1), std::get<std::int64_t>(arguments[2]));
+	case fn::http3_take_body: return _http3.take_body(integer(0), integer(1), std::get<std::int64_t>(arguments[2]));
+	case fn::http3_respond:
+		_http3.respond(integer(0), integer(1), std::get<std::int64_t>(arguments[2]), integer(3),
+			std::get<std::vector<std::string>>(std::move(arguments[4])), std::get<std::vector<std::byte>>(std::move(arguments[5])));
+		return {};
+	case fn::http3_response_pending:
+		return _http3.response_pending(integer(0), integer(1), std::get<std::int64_t>(arguments[2]));
+	case fn::http3_cancel_response:
+		_http3.cancel_response(integer(0), integer(1), std::get<std::int64_t>(arguments[2]));
+		return {};
 	case fn::tls_server_open: return _network.is_open(integer(0));
 	case fn::random_bytes: return secure_random(integer(0));
 	case fn::slice_bytes:

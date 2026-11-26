@@ -50,6 +50,9 @@ namespace x
 		http2_available, http2_open, http2_close, http2_active, http2_feed, http2_drain,
 		http2_take_request, http2_take_headers, http2_take_body, http2_respond, http2_response_pending,
 		ws_deflate, ws_inflate_open, ws_inflate_close, ws_inflate_feed, ws_inflate_pull, ws_inflate_pending,
+		http3_available, http3_listen, http3_port, http3_server_close, http3_poll, http3_accept, http3_connected,
+		http3_disconnect, http3_take_request, http3_take_headers, http3_take_body, http3_respond,
+		http3_response_pending, http3_cancel_response,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -246,6 +249,22 @@ namespace x
 		{"wsInflateFeed", standard_type::void_, {standard_type::int32_, standard_type::bytes, standard_type::bool_}},
 		{"wsInflatePull", standard_type::bytes, {standard_type::int32_}},
 		{"wsInflatePending", standard_type::bool_, {standard_type::int32_}},
+		{"http3Available", standard_type::bool_, {}},
+		{"http3Listen", standard_type::int32_, {standard_type::string_, standard_type::int32_,
+			standard_type::string_, standard_type::string_}},
+		{"http3Port", standard_type::int32_, {standard_type::int32_}},
+		{"http3ServerClose", standard_type::void_, {standard_type::int32_}},
+		{"http3Poll", standard_type::void_, {standard_type::int32_}},
+		{"http3Accept", standard_type::int32_, {standard_type::int32_}},
+		{"http3Connected", standard_type::bool_, {standard_type::int32_, standard_type::int32_}},
+		{"http3Disconnect", standard_type::void_, {standard_type::int32_, standard_type::int32_}},
+		{"http3TakeRequest", standard_type::int64_, {standard_type::int32_, standard_type::int32_}},
+		{"http3TakeHeaders", standard_type::strings, {standard_type::int32_, standard_type::int32_, standard_type::int64_}},
+		{"http3TakeBody", standard_type::bytes, {standard_type::int32_, standard_type::int32_, standard_type::int64_}},
+		{"http3Respond", standard_type::void_, {standard_type::int32_, standard_type::int32_, standard_type::int64_,
+			standard_type::int32_, standard_type::strings, standard_type::bytes}},
+		{"http3ResponsePending", standard_type::bool_, {standard_type::int32_, standard_type::int32_, standard_type::int64_}},
+		{"http3CancelResponse", standard_type::void_, {standard_type::int32_, standard_type::int32_, standard_type::int64_}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";

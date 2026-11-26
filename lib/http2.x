@@ -3,49 +3,12 @@ import "std.async" as tasks;
 import "std.http" as http;
 import "std.net" as net;
 import "std.sync" as sync;
-import "std.text" as text;
 
 public func available() -> bool { return host.http2Available(); }
 
-public class Request {
-	var fields: string[];
-	var payload: byte[];
-	var sender: func(int32, http.Header[], byte[]) -> task<void>;
-
+public class Request : http.StreamRequest {
 	construct(fields: string[], body: byte[], sender: func(int32, http.Header[], byte[]) -> task<void>) {
-		this.fields = fields;
-		this.payload = body;
-		this.sender = sender;
-	}
-
-	public func header(name: string) -> string {
-		for (var i = 0; i < len(this.fields); i += 2) {
-			if (this.fields[i] == name) { return this.fields[i + 1]; }
-		}
-		return "";
-	}
-	public func method() -> string { return this.header(":method"); }
-	public func target() -> string { return this.header(":path"); }
-	public func scheme() -> string { return this.header(":scheme"); }
-	public func authority() -> string { return this.header(":authority"); }
-	public func body() -> byte[] { return this.payload; }
-	public func headers() -> http.Header[] {
-		var count = 0;
-		for (var i = 0; i < len(this.fields); i += 2) {
-			if (!text.startsWith(this.fields[i], ":")) { count++; }
-		}
-		var result = new http.Header[](count);
-		var next = 0;
-		for (var i = 0; i < len(this.fields); i += 2) {
-			if (!text.startsWith(this.fields[i], ":")) {
-				result[next] = http.Header(this.fields[i], this.fields[i + 1]);
-				next++;
-			}
-		}
-		return result;
-	}
-	public func respond(status: int32, headers: http.Header[], body: byte[]) -> task<void> {
-		return this.sender(status, headers, body);
+		super(fields, body, sender);
 	}
 }
 

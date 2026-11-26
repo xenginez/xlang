@@ -29,6 +29,48 @@ public struct Options {
 	caFile: string;
 }
 
+public class StreamRequest {
+	var fields: string[];
+	var payload: byte[];
+	var sender: func(int32, Header[], byte[]) -> task<void>;
+
+	construct(fields: string[], body: byte[], sender: func(int32, Header[], byte[]) -> task<void>) {
+		this.fields = fields;
+		this.payload = body;
+		this.sender = sender;
+	}
+
+	public func header(name: string) -> string {
+		for (var i = 0; i < len(this.fields); i += 2) {
+			if (this.fields[i] == name) { return this.fields[i + 1]; }
+		}
+		return "";
+	}
+	public func method() -> string { return this.header(":method"); }
+	public func target() -> string { return this.header(":path"); }
+	public func scheme() -> string { return this.header(":scheme"); }
+	public func authority() -> string { return this.header(":authority"); }
+	public func body() -> byte[] { return this.payload; }
+	public func headers() -> Header[] {
+		var count = 0;
+		for (var i = 0; i < len(this.fields); i += 2) {
+			if (!text.startsWith(this.fields[i], ":")) { count++; }
+		}
+		var result = new Header[](count);
+		var next = 0;
+		for (var i = 0; i < len(this.fields); i += 2) {
+			if (!text.startsWith(this.fields[i], ":")) {
+				result[next] = Header(this.fields[i], this.fields[i + 1]);
+				next++;
+			}
+		}
+		return result;
+	}
+	public func respond(status: int32, headers: Header[], body: byte[]) -> task<void> {
+		return this.sender(status, headers, body);
+	}
+}
+
 public func available() -> bool { return host.httpAvailable(); }
 
 public func async sendAsync(request: Request, options: Options) -> Response {
