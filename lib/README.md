@@ -92,6 +92,8 @@ func async main() {
 
 客户端通过 `await http.connectWebSocket(url, subprotocol)` 连接 `ws://` 或 `wss://`。需要发送自定义头部或设置 TLS 信任来源时，使用 `connectWebSocket(url, subprotocol, headers, options)`。`wss://` 使用 TLS 套接字校验服务器证书与主机名。
 
+`await ws.sendBinaryStream(parts)` 从 `generator<byte[]>` 分段发送一条二进制消息。`foreach (fragment : ws.receiveFragments())` 分段读取一条消息，`fragment.opcode` 表示消息类型，`finalFragment` 标记结尾。单个分片仍受字节数组上限约束，一条分片消息可以超过 1 MiB。文本校验跨分片进行，提前退出未读完的消息会关闭连接。
+
 - `await socket.receive()` 返回合并后的完整消息，`opcode` 为 1 时是 UTF-8 文本，为 2 时是二进制，为 8 时是对端关闭消息。接收过程中自动应答 ping。
 - `await socket.sendText(text)` 和 `await socket.sendBinary(bytes)` 发送消息。消息最大 1 MiB。
 - `await socket.close(code, reason)` 发送关闭帧，然后可用 `receive()` 等待对端应答。`socket.abort()` 可立即释放连接，适合放在 `defer` 中。

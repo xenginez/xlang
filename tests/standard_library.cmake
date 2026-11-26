@@ -1679,7 +1679,7 @@ func async serve(server: http.Server) -> int32 {
 	request.close();
 	if (ws.subprotocol() != "test") { return 3; }
 	var message = await ws.receive();
-	if (message.opcode != 1 || encoding.decodeUtf8(message.data) != "hello") { return 4; }
+	if (message.opcode != 1 || encoding.decodeUtf8(message.data) != "你好") { return 4; }
 	await ws.sendText("welcome");
 	var binary = new byte[](130);
 	binary[0] = 255;
@@ -1698,6 +1698,51 @@ func async rejectUnmasked(server: http.Server) -> int32 {
 	defer { ws.abort(); }
 	try { await ws.receive(); return 6; }
 	catch (error: string) { return error == "invalid WebSocket frame" ? 42 : 7; }
+}
+
+func async rejectText(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	var ws = await request.upgradeWebSocket("");
+	defer { ws.abort(); }
+	try { await ws.receive(); return 27; }
+	catch (error: string) { return error == "invalid WebSocket message UTF-8" ? 42 : 28; }
+}
+
+func generator smallChunks() -> byte[] {
+	yield [1, 2];
+	yield [3, 4, 5];
+}
+
+func generator largeChunks() -> byte[] {
+	var part = new byte[](32768);
+	part[32767] = 255;
+	foreach (index : 0..33) {
+		part[0] = cast<byte>(index);
+		yield part;
+	}
+}
+
+func async streamMessages(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	var ws = await request.upgradeWebSocket("");
+	defer { ws.abort(); }
+	var uploaded = 0;
+	foreach (fragment : ws.receiveFragments()) {
+		if (fragment.opcode != 2) { return 29; }
+		foreach (unit : fragment.data) {
+			uploaded++;
+			if (cast<int32>(unit) != uploaded) { return 30; }
+		}
+	}
+	if (uploaded != 5) { return 31; }
+	var streaming = ws.sendBinaryStream(largeChunks());
+	var following = ws.sendText("after");
+	await streaming;
+	await following;
+	var closed = await ws.receive();
+	return closed.opcode == 8 ? 42 : 32;
 }
 
 func async echoClient(server: http.Server) -> int32 {
@@ -1737,9 +1782,9 @@ func async main() -> int32 {
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: test, other\r\n\r\n";
 	var head = encoding.bytes(request);
 	var payload: byte[] = [
-		1, 130, 1, 2, 3, 4, 105, 103,
+		1, 130, 1, 2, 3, 4, 229, 191,
 		137, 129, 1, 2, 3, 4, 113,
-		128, 131, 1, 2, 3, 4, 109, 110, 108
+		128, 132, 1, 2, 3, 4, 161, 231, 166, 185
 	];
 	var pipeline = new byte[](len(head) + len(payload));
 	foreach (unit, index : head) { pipeline[index] = unit; }
@@ -1772,6 +1817,16 @@ func async main() -> int32 {
 	var protocolError = await exact(invalid, 4);
 	if (protocolError[0] != 136 || protocolError[1] != 2 || protocolError[2] != 3 || protocolError[3] != 234 ||
 		await rejecting != 42) { return 16; }
+	var rejectingText = rejectText(server);
+	var badText = await net.connectAsync("127.0.0.1", server.port());
+	defer { badText.close(); }
+	badText.setTimeout(5000);
+	await badText.sendAllAsync(head);
+	await opening(badText);
+	await badText.sendAllAsync([1, 129, 1, 2, 3, 4, 229, 128, 129, 1, 2, 3, 4, 64]);
+	var encodingError = await exact(badText, 4);
+	if (encodingError[0] != 136 || encodingError[1] != 2 || encodingError[2] != 3 || encodingError[3] != 239 ||
+		await rejectingText != 42) { return 33; }
 	var echo = echoClient(server);
 	var url = $"ws://127.0.0.1:{server.port()}/echo?key=value";
 	var client = await http.connectWebSocket(url, "echo", [http.Header("X-Client", "loopback")], http.Options(5000, ""));
@@ -1788,6 +1843,28 @@ func async main() -> int32 {
 	await client.close(1000, "done");
 	var returnedClose = await client.receive();
 	if (returnedClose.opcode != 8 || await echo != 42) { return 24; }
+	var streaming = streamMessages(server);
+	var streamed = await http.connectWebSocket($"ws://127.0.0.1:{server.port()}/stream", "");
+	defer { streamed.abort(); }
+	await streamed.sendBinaryStream(smallChunks());
+	var parts = 0;
+	var finished = false;
+	foreach (fragment : streamed.receiveFragments()) {
+		if (fragment.opcode != 2 || finished) { return 34; }
+		if (fragment.finalFragment) {
+			if (len(fragment.data) != 0) { return 35; }
+			finished = true;
+		} else {
+			if (len(fragment.data) != 32768 || cast<int32>(fragment.data[0]) != parts || fragment.data[32767] != 255) { return 36; }
+			parts++;
+		}
+	}
+	if (parts != 33 || !finished) { return 37; }
+	var following = await streamed.receive();
+	if (following.opcode != 1 || encoding.decodeUtf8(following.data) != "after") { return 38; }
+	await streamed.close(1000, "");
+	var streamClose = await streamed.receive();
+	if (streamClose.opcode != 8 || await streaming != 42) { return 39; }
 	var raw = net.listen("127.0.0.1", 0);
 	defer { raw.close(); }
 	var wrong = invalidAccept(raw);

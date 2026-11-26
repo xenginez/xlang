@@ -4375,6 +4375,28 @@ namespace
 			}
 		}
 
+		void copy_bytes()
+		{
+			const auto source = pop_as<array_ref>();
+			const auto offset = pop_as<std::int32_t>();
+			const auto destination = pop_as<array_ref>();
+			if (source->element_type != value_type{basetype_t::byte_} ||
+				destination->element_type != value_type{basetype_t::byte_})
+				invalid("standard library expected byte[]");
+			const auto size = destination->elements.size();
+			if (offset < 0 || static_cast<std::size_t>(offset) > size ||
+				source->elements.size() > size - static_cast<std::size_t>(offset))
+			{
+				throw_exception(standard_string("invalid byte copy bounds"));
+				return;
+			}
+			if (source == destination)
+				return;
+			const auto guard = lock_managed();
+			for (std::size_t i = 0; i < source->elements.size(); ++i)
+				destination->elements[offset + i] = source->elements[i];
+		}
+
 		string_value standard_string(std::string_view text, std::span<const value> roots = {})
 		{
 			return string_value{allocate_string(text, roots)};
@@ -4525,6 +4547,11 @@ namespace
 			if (function == standard_function::shared_vm_instructions)
 			{
 				push_shared_integer(_shared_instruction_count);
+				return;
+			}
+			if (function == standard_function::copy_bytes)
+			{
+				copy_bytes();
 				return;
 			}
 			if (function == standard_function::run_parallel || function == standard_function::run_shared_vm)

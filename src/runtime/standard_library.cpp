@@ -381,7 +381,7 @@ x::standard_value x::standard_library::invoke(standard_function function, std::s
 	case fn::udp_send_async: case fn::net_resolve_async: case fn::tcp_connect_async:
 	case fn::tls_accept: case fn::tls_server_read: case fn::tls_server_write:
 	case fn::process_write: case fn::process_stdout: case fn::process_stderr: case fn::process_wait:
-	case fn::http_request: case fn::run_parallel: case fn::run_shared_vm: case fn::shared_vm_instructions:
+	case fn::http_request: case fn::run_parallel: case fn::run_shared_vm: case fn::shared_vm_instructions: case fn::copy_bytes:
 	case fn::parallel_channel_create: case fn::parallel_channel_send: case fn::parallel_channel_receive:
 	case fn::parallel_channel_close: case fn::parallel_atomic_create: case fn::parallel_atomic_load:
 	case fn::parallel_atomic_store: case fn::parallel_atomic_compare_exchange: case fn::parallel_atomic_add:

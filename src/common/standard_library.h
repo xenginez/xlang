@@ -45,6 +45,7 @@ namespace x
 		ffi_callbacks_available, ffi_retain_callback, ffi_release_callback,
 		gc_compaction_slices,
 		run_shared_vm, shared_vm_instructions,
+		copy_bytes,
 	};
 
 	inline constexpr std::size_t max_standard_arguments = 6;
@@ -218,6 +219,7 @@ namespace x
 		{"gcCompactionSlices", standard_type::int64_, {}},
 		{"runSharedVM", standard_type::worker_result, {standard_type::worker_function}, true},
 		{"sharedVMInstructions", standard_type::int64_, {}},
+		{"copyBytes", standard_type::void_, {standard_type::bytes, standard_type::int32_, standard_type::bytes}},
 	};
 
 	inline constexpr std::string_view standard_intrinsic_prefix = "std.internal.";
