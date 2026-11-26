@@ -718,9 +718,9 @@ func async readExactly(input: SocketReader, size: int32) -> byte[] {
 	return result;
 }
 
-struct WebSocketFrame { opcode: int32; finalFrame: bool; payload: byte[]; }
+struct WebSocketFrame { opcode: int32; finalFrame: bool; size: uint64; mask: byte[]; }
 
-func async readWebSocketFrame(input: SocketReader, masked: bool) -> WebSocketFrame {
+func async readWebSocketFrameHeader(input: SocketReader, masked: bool) -> WebSocketFrame {
 	var first = await readExactly(input, 2);
 	var flags = cast<int32>(first[0]);
 	var length = cast<int32>(first[1]);
@@ -731,24 +731,20 @@ func async readWebSocketFrame(input: SocketReader, masked: bool) -> WebSocketFra
 	}
 	length &= 127;
 	if (opcode >= 8 && (!finalFrame || length > 125)) { throw "invalid WebSocket control frame"; }
+	var size = cast<uint64>(length);
 	if (length >= 126) {
 		var width = length == 126 ? 2 : 8;
 		var extended = await readExactly(input, width);
-		length = 0;
+		if (width == 8 && extended[0] >= 128) { throw "invalid WebSocket frame length"; }
+		size = 0;
 		foreach (unit : extended) {
-			if (length > 4096) { throw "WebSocket frame exceeds the byte array size limit"; }
-			length = length * 256 + cast<int32>(unit);
+			size = size * 256 + cast<uint64>(unit);
 		}
-		if (length > 1048576) { throw "WebSocket frame exceeds the byte array size limit"; }
-		if (length < (width == 2 ? 126 : 65536)) { throw "invalid WebSocket frame length"; }
+		if (size < (width == 2 ? cast<uint64>(126) : cast<uint64>(65536))) { throw "invalid WebSocket frame length"; }
 	}
 	var mask: byte[] = [];
 	if (masked) { mask = await readExactly(input, 4); }
-	var buffer = await readExactly(input, length);
-	if (masked) {
-		foreach (unit, index : buffer) { buffer[index] = cast<byte>(cast<int32>(unit) ^ cast<int32>(mask[index % 4])); }
-	}
-	return WebSocketFrame(opcode, finalFrame, buffer);
+	return WebSocketFrame(opcode, finalFrame, size, mask);
 }
 
 func closeCodeAllowed(code: int32) -> bool {
@@ -772,6 +768,10 @@ public struct WebSocketFragment { opcode: int32; data: byte[]; finalFragment: bo
 
 class WebSocketReadState {
 	public var opcode: int32 = 0;
+	public var unread: uint64 = 0;
+	public var frameFinal: bool = false;
+	public var mask: byte[] = [];
+	public var maskPhase: int32 = 0;
 	var remaining: int32 = 0;
 	var low: int32 = 128;
 	var high: int32 = 191;
@@ -908,23 +908,31 @@ public class WebSocket {
 
 	func async readFragment(state: WebSocketReadState) -> WebSocketFragment {
 		try {
+			if (state.unread != 0) { return await this.readPayloadChunk(state); }
 			while (true) {
-				var frame = await readWebSocketFrame(this.input, !this.client);
-				if (frame.opcode == 8) {
-					closeCode(frame.payload);
-					if (!this.closing) {
-						this.closing = true;
-						await this.frame(8, frame.payload);
+				var frame = await readWebSocketFrameHeader(this.input, !this.client);
+				if (frame.opcode >= 8) {
+					var payload = await readExactly(this.input, cast<int32>(frame.size));
+					if (len(frame.mask) != 0) { host.maskBytes(payload, frame.mask, 0); }
+					if (frame.opcode == 8) {
+						closeCode(payload);
+						if (!this.closing) {
+							this.closing = true;
+							await this.frame(8, payload);
+						}
+						this.abort();
+						return WebSocketFragment(8, payload, true);
 					}
-					this.abort();
-					return WebSocketFragment(8, frame.payload, true);
+					if (frame.opcode == 9) { await this.frame(10, payload); }
+					continue;
 				}
-				if (frame.opcode == 9) { await this.frame(10, frame.payload); continue; }
-				if (frame.opcode == 10) { continue; }
 				if (frame.opcode == 0 ? state.opcode == 0 : state.opcode != 0) { throw "invalid WebSocket fragmentation"; }
 				if (frame.opcode != 0) { state.opcode = frame.opcode; }
-				if (state.opcode == 1) { state.accept(frame.payload, frame.finalFrame); }
-				return WebSocketFragment(state.opcode, frame.payload, frame.finalFrame);
+				state.unread = frame.size;
+				state.frameFinal = frame.finalFrame;
+				state.mask = frame.mask;
+				state.maskPhase = 0;
+				return await this.readPayloadChunk(state);
 			}
 		} catch (error: string) {
 			if (!this.closing) {
@@ -939,6 +947,19 @@ public class WebSocket {
 			throw error;
 		}
 		throw "WebSocket read ended without a fragment";
+	}
+
+	func async readPayloadChunk(state: WebSocketReadState) -> WebSocketFragment {
+		var size = state.unread > 65536 ? 65536 : cast<int32>(state.unread);
+		var payload = await readExactly(this.input, size);
+		if (len(state.mask) != 0) {
+			host.maskBytes(payload, state.mask, state.maskPhase);
+			state.maskPhase = (state.maskPhase + size) % 4;
+		}
+		state.unread -= cast<uint64>(size);
+		var last = state.frameFinal && state.unread == 0;
+		if (state.opcode == 1) { state.accept(payload, last); }
+		return WebSocketFragment(state.opcode, payload, last);
 	}
 
 	public func async receive() -> WebSocketMessage {

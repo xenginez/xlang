@@ -4397,6 +4397,27 @@ namespace
 				destination->elements[offset + i] = source->elements[i];
 		}
 
+		void mask_bytes()
+		{
+			const auto phase = pop_as<std::int32_t>();
+			const auto mask = pop_as<array_ref>();
+			const auto data = pop_as<array_ref>();
+			if (mask->element_type != value_type{basetype_t::byte_} ||
+				data->element_type != value_type{basetype_t::byte_})
+				invalid("standard library expected byte[]");
+			if (mask->elements.size() != 4 || phase < 0 || phase >= 4)
+			{
+				throw_exception(standard_string("invalid byte mask"));
+				return;
+			}
+			const auto guard = lock_managed();
+			std::array<std::uint64_t, 4> key;
+			for (std::size_t i = 0; i < key.size(); ++i)
+				key[i] = std::get<wide_integer>(mask->elements[i]).bits;
+			for (std::size_t i = 0; i < data->elements.size(); ++i)
+				std::get<wide_integer>(data->elements[i]).bits ^= key[(i + phase) % key.size()];
+		}
+
 		string_value standard_string(std::string_view text, std::span<const value> roots = {})
 		{
 			return string_value{allocate_string(text, roots)};
@@ -4552,6 +4573,11 @@ namespace
 			if (function == standard_function::copy_bytes)
 			{
 				copy_bytes();
+				return;
+			}
+			if (function == standard_function::mask_bytes)
+			{
+				mask_bytes();
 				return;
 			}
 			if (function == standard_function::run_parallel || function == standard_function::run_shared_vm)

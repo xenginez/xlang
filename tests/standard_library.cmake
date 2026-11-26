@@ -1745,6 +1745,26 @@ func async streamMessages(server: http.Server) -> int32 {
 	return closed.opcode == 8 ? 42 : 32;
 }
 
+func async streamSingleFrame(server: http.Server) -> int32 {
+	var request = await server.accept(5000);
+	defer { request.close(); }
+	var ws = await request.upgradeWebSocket("");
+	defer { ws.abort(); }
+	var total = 0;
+	var pieces = 0;
+	foreach (fragment : ws.receiveFragments()) {
+		if (fragment.opcode != 2 || len(fragment.data) > 65536 || len(fragment.data) % 32768 != 0) { return 40; }
+		foreach (index : 0..len(fragment.data) / 32768) {
+			var offset = index * 32768;
+			if (cast<int32>(fragment.data[offset]) != pieces || fragment.data[offset + 32767] != 255) { return 41; }
+			pieces++;
+		}
+		total += len(fragment.data);
+		if (fragment.finalFragment != (total == 1081344)) { return 43; }
+	}
+	return total == 1081344 && pieces == 33 ? 42 : 44;
+}
+
 func async echoClient(server: http.Server) -> int32 {
 	var request = await server.accept(5000);
 	defer { request.close(); }
@@ -1865,6 +1885,21 @@ func async main() -> int32 {
 	await streamed.close(1000, "");
 	var streamClose = await streamed.receive();
 	if (streamClose.opcode != 8 || await streaming != 42) { return 39; }
+	var singleFrame = streamSingleFrame(server);
+	var sender = await net.connectAsync("127.0.0.1", server.port());
+	defer { sender.close(); }
+	sender.setTimeout(5000);
+	await sender.sendAllAsync(head);
+	await opening(sender);
+	// One masked binary frame of 1,081,344 bytes.
+	await sender.sendAllAsync([130, 255, 0, 0, 0, 0, 0, 16, 128, 0, 4, 4, 4, 4]);
+	var wire = new byte[](32768);
+	wire[32767] = 251;
+	foreach (part : 0..33) {
+		wire[0] = cast<byte>(part ^ 4);
+		await sender.sendAllAsync(wire);
+	}
+	if (await singleFrame != 42) { return 45; }
 	var raw = net.listen("127.0.0.1", 0);
 	defer { raw.close(); }
 	var wrong = invalidAccept(raw);
