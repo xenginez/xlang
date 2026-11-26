@@ -68,16 +68,17 @@ public func openAppend(path: string) -> FileWriter { return FileWriter.open(path
 public enum ChangeKind { Created, Modified, Deleted }
 public struct FileChange { path: string; kind: ChangeKind; }
 
-public class DirectoryWatcher {
+public class FileSystemWatcher {
 	var handle: int32;
-	var root: string;
+	var path: string;
+	var singleFile: bool;
 
-	private construct(path: string) {
-		this.root = path;
-		this.handle = host.fsWatchOpen(path);
+	protected construct(path: string, singleFile: bool) {
+		this.path = path;
+		this.singleFile = singleFile;
+		this.handle = singleFile ? host.fsWatchOpenFile(path) : host.fsWatchOpen(path);
 	}
 
-	public func static open(path: string) -> DirectoryWatcher { return DirectoryWatcher(path); }
 	public func closed() -> bool { return this.handle == 0; }
 	public func close() {
 		host.fsWatchClose(this.handle);
@@ -91,18 +92,34 @@ public class DirectoryWatcher {
 			var event = events[index * 2];
 			var kind = event == "create" ? ChangeKind.Created :
 				(event == "delete" ? ChangeKind.Deleted : ChangeKind.Modified);
-			changes[index] = FileChange(join(this.root, events[index * 2 + 1]), kind);
+			var path = this.singleFile ? this.path : join(this.path, events[index * 2 + 1]);
+			changes[index] = FileChange(path, kind);
 		}
 		return changes;
 	}
 }
 
+public class DirectoryWatcher : FileSystemWatcher {
+	private construct(path: string) { super(path, false); }
+	public func static open(path: string) -> DirectoryWatcher { return DirectoryWatcher(path); }
+}
+
+public class FileWatcher : FileSystemWatcher {
+	private construct(path: string) { super(path, true); }
+	public func static open(path: string) -> FileWatcher { return FileWatcher(path); }
+}
+
 public func directoryWatchAvailable() -> bool { return host.fsWatchAvailable(); }
 public func openDirectoryWatcher(path: string) -> DirectoryWatcher { return DirectoryWatcher.open(path); }
+public func openFileWatcher(path: string) -> FileWatcher { return FileWatcher.open(path); }
 
-public func async generator watchDirectory(path: string, intervalMilliseconds: int32) -> FileChange {
-	if (intervalMilliseconds <= 0) { throw "directory watch interval must be positive"; }
-	var watcher = openDirectoryWatcher(path);
+func async generator watchNative(path: string, intervalMilliseconds: int32, singleFile: bool) -> FileChange {
+	if (intervalMilliseconds <= 0) {
+		throw singleFile ? "file watch interval must be positive" : "directory watch interval must be positive";
+	}
+	var watcher: FileSystemWatcher = null;
+	if (singleFile) { watcher = openFileWatcher(path); }
+	else { watcher = openDirectoryWatcher(path); }
 	defer { watcher.close(); }
 	while (true) {
 		var events = watcher.poll();
@@ -114,6 +131,14 @@ public func async generator watchDirectory(path: string, intervalMilliseconds: i
 		defer { tasks.cancel(pause); }
 		await pause;
 	}
+}
+
+public func watchDirectory(path: string, intervalMilliseconds: int32) -> generator<FileChange> {
+	return watchNative(path, intervalMilliseconds, false);
+}
+
+public func watchFileEvents(path: string, intervalMilliseconds: int32) -> generator<FileChange> {
+	return watchNative(path, intervalMilliseconds, true);
 }
 
 public func async generator watch(path: string, intervalMilliseconds: int32) -> FileChange {

@@ -8,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 #include "common/module_file.h"
 
@@ -41,13 +42,20 @@ namespace
 	class watcher
 	{
 	public:
-		explicit watcher(const std::filesystem::path &path)
+		watcher(const std::filesystem::path &path, std::filesystem::path file)
+			: _file(std::move(file))
 		{
 			const auto directory = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY,
 				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 				FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
 			if (directory == INVALID_HANDLE_VALUE) watch_error("cannot open directory watcher");
 			_directory.reset(directory);
+			if (!_file.empty())
+			{
+				FILE_CASE_SENSITIVE_INFO sensitivity{};
+				_case_sensitive = GetFileInformationByHandleEx(directory, FileCaseSensitiveInfo, &sensitivity, sizeof(sensitivity)) &&
+					(sensitivity.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0;
+			}
 			_event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
 			if (!_event) watch_error("cannot create directory watch event");
 			start();
@@ -93,8 +101,8 @@ namespace
 				case FILE_ACTION_REMOVED: case FILE_ACTION_RENAMED_OLD_NAME: kind = "delete"; break;
 				case FILE_ACTION_MODIFIED: kind = "modify"; break;
 				}
-				if (kind) append_event(events, kind,
-					std::wstring_view(record.FileName, record.FileNameLength / sizeof(wchar_t)));
+				const std::wstring_view name(record.FileName, record.FileNameLength / sizeof(wchar_t));
+				if (kind && matches(name)) append_event(events, kind, name);
 				if (record.NextEntryOffset == 0) break;
 				if (record.NextEntryOffset < prefix + record.FileNameLength || record.NextEntryOffset >= remaining ||
 					record.NextEntryOffset % alignof(DWORD) != 0)
@@ -106,6 +114,15 @@ namespace
 		}
 
 	private:
+		bool matches(std::wstring_view name) const
+		{
+			const auto &wanted = _file.native();
+			if (wanted.empty()) return true;
+			if (_case_sensitive) return name == wanted;
+			return CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
+				wanted.data(), static_cast<int>(wanted.size()), TRUE) == CSTR_EQUAL;
+		}
+
 		void start()
 		{
 			ResetEvent(_event.get());
@@ -119,9 +136,11 @@ namespace
 		}
 
 		watch_handle _directory, _event;
+		std::filesystem::path _file;
 		OVERLAPPED _operation{};
 		alignas(DWORD) std::array<std::byte, 65536> _buffer;
 		bool _pending = false;
+		bool _case_sensitive = false;
 	};
 #elif defined(__linux__)
 	[[noreturn]] void watch_error(const char *message)
@@ -132,7 +151,8 @@ namespace
 	class watcher
 	{
 	public:
-		explicit watcher(const std::filesystem::path &path)
+		watcher(const std::filesystem::path &path, std::filesystem::path file)
+			: _file(std::move(file))
 		{
 			_descriptor = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 			if (_descriptor < 0) watch_error("cannot open directory watcher");
@@ -164,14 +184,17 @@ namespace
 					throw std::runtime_error("watched directory is no longer available");
 				if (event.len == 0) continue;
 				const auto length = std::find(event.name, event.name + event.len, '\0') - event.name;
+				const std::string_view name(event.name, length);
+				if (!_file.empty() && name != _file.native()) continue;
 				const char *kind = event.mask & (IN_CREATE | IN_MOVED_TO) ? "create" :
 					event.mask & (IN_DELETE | IN_MOVED_FROM) ? "delete" : "modify";
-				append_event(events, kind, std::string_view(event.name, length));
+				append_event(events, kind, name);
 			}
 			return events;
 		}
 
 	private:
+		std::filesystem::path _file;
 		int _descriptor;
 	};
 #endif
@@ -197,15 +220,25 @@ bool x::directory_watches::available()
 #endif
 }
 
-std::int32_t x::directory_watches::open(const std::string &path)
+std::int32_t x::directory_watches::open(const std::string &path, bool single_file)
 {
 #if defined(_WIN32) || defined(__linux__)
 	if (path.empty() || path.find('\0') != std::string::npos) throw std::runtime_error("invalid directory watch path");
+	auto root = utf8_path(path);
+	std::filesystem::path file;
+	if (single_file)
+	{
+		file = root.filename();
+		if (file.empty() || file == "." || file == "..")
+			throw std::runtime_error("invalid file watch path");
+		root = root.parent_path();
+		if (root.empty()) root = ".";
+	}
 	if (!_state) _state = std::make_unique<state>();
 	if (_state->open_watches.size() >= 32 || _state->next > std::numeric_limits<std::int32_t>::max())
 		throw std::runtime_error("directory watch limit exceeded");
 	const auto handle = static_cast<std::int32_t>(_state->next);
-	_state->open_watches.emplace(handle, std::make_unique<watcher>(utf8_path(path)));
+	_state->open_watches.emplace(handle, std::make_unique<watcher>(root, std::move(file)));
 	++_state->next;
 	return handle;
 #else

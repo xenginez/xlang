@@ -1426,6 +1426,63 @@ func async main() -> int32 {
 expect_command(0 "^$" "^$" "${XC}" native_watch.x)
 expect_command(42 "^$" "^$" "${X}" run native_watch.xmod)
 
+file(MAKE_DIRECTORY "${work}/watch-file")
+file(REMOVE "${work}/watch-file/监听.tmp" "${work}/watch-file/sibling.tmp" "${work}/watch-file/staging.tmp")
+file(TO_CMAKE_PATH "${CMAKE_COMMAND}" cmake_executable)
+set(native_file_watch [=[
+import "std.fs" as fs;
+import "std.async" as tasks;
+import "std.processing" as process;
+
+func rename(source: string, target: string) {
+	if (process.run("@cmake_executable@", ["-E", "rename", source, target]) != 0) { throw "rename failed"; }
+}
+
+func async replaceLater(staged: string, target: string) {
+	await tasks.sleep(35);
+	rename(staged, target);
+}
+
+func async main() -> int32 {
+	if (!fs.directoryWatchAvailable()) { return 42; }
+	var target = "watch-file/监听.tmp";
+	var sibling = "watch-file/sibling.tmp";
+	var staged = "watch-file/staging.tmp";
+	var watcher = fs.openFileWatcher(target);
+	defer { watcher.close(); }
+	fs.writeText(sibling, "unrelated");
+	fs.writeText(staged, "new content");
+	rename(staged, target);
+	fs.writeText(target, "modified");
+	rename(target, staged);
+	var created = false;
+	var deleted = false;
+	foreach (attempt : 0..200) {
+		foreach (event : watcher.poll()) {
+			if (event.path != target) { return 1; }
+			if (event.kind == fs.ChangeKind.Created) { created = true; }
+			if (event.kind == fs.ChangeKind.Deleted) { deleted = true; }
+		}
+		if (created && deleted) { break; }
+		await tasks.sleep(5);
+	}
+	if (!created || !deleted) { return 2; }
+	watcher.close();
+	if (!watcher.closed()) { return 3; }
+	var producer = replaceLater(staged, target);
+	foreach (event : fs.watchFileEvents(target, 5)) {
+		if (event.path != target) { return 4; }
+		if (event.kind == fs.ChangeKind.Created) { break; }
+	}
+	await producer;
+	return 42;
+}
+]=])
+string(CONFIGURE "${native_file_watch}" native_file_watch @ONLY)
+file(WRITE "${work}/native_file_watch.x" "${native_file_watch}")
+expect_command(0 "^$" "^$" "${XC}" native_file_watch.x)
+expect_command(42 "^$" "^$" "${X}" run native_file_watch.xmod)
+
 if(DEFINED PROCESS_FIXTURE)
 	file(TO_CMAKE_PATH "${PROCESS_FIXTURE}" executable)
 	set(process_fixture [=[
