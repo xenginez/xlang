@@ -982,9 +982,22 @@ func runUntilCancelled() {
 	while (n >= 0) { n = (n + 1) % 127; }
 }
 
+func setCompleted(value: int32) { completed = value; }
+
 func async main() -> int32 {
 	var state = State();
 	state.link = state;
+	var waiting = threading.spawnShared<int32>(func() -> int32 {
+		var observed = completed;
+		while (observed < 1) { observed = completed; }
+		return observed;
+	});
+	setCompleted(3);
+	if (await waiting != 3) { return 9; }
+	var beforeGlobal = threading.sharedInstructions();
+	if (await threading.spawnShared<int32>(func() -> int32 { return completed; }) != 3 ||
+		threading.sharedInstructions() == beforeGlobal) { return 10; }
+	setCompleted(0);
 	var beforeRead = threading.sharedInstructions();
 	if (await threading.spawnShared<int32>(func([state]) -> int32 { return state.count; }) != 0 ||
 		threading.sharedInstructions() - beforeRead < 2) { return 7; }
@@ -1046,6 +1059,9 @@ func async main() -> int32 {
 ]=])
 expect_command(0 "^$" "^$" "${XC}" shared-vm.x)
 expect_command(42 "^$" "^$" "${X}" run shared-vm.xmod)
+if(JIT)
+	expect_command(42 "^$" "^$" "${X}" run --jit shared-vm.xmod)
+endif()
 
 file(WRITE "${work}/preemption.x" [=[
 import "std.threading" as threading;

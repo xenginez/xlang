@@ -1611,11 +1611,6 @@ namespace
 						push(standard_string(text));
 					break;
 				}
-				case opcode::ldglobal_:
-					if (std::holds_alternative<std::monostate>(_globals[arg]))
-						invalid("read of uninitialized global variable");
-					push(_globals[arg]);
-					break;
 				case opcode::stglobal_:
 				{
 					auto input = pop();
@@ -1623,6 +1618,7 @@ namespace
 					if (!_module._global.entries[arg].is_mutable &&
 						!std::holds_alternative<std::monostate>(_globals[arg]))
 						invalid("cannot update a const global variable");
+					const auto guard = lock_managed();
 					_globals[arg] = std::move(input);
 					break;
 				}
@@ -1741,7 +1737,7 @@ namespace
 				case opcode::typeof_:
 					reflect_type(pop());
 					break;
-				case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_:
+				case opcode::ldglobal_: case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_:
 				{
 					local_operands operands{_active->stack, frame.stack_base, max_values};
 					auto [loaded, count] = load_managed_operand(instruction, operands, frame.image ? *frame.image : _module);
@@ -2507,6 +2503,8 @@ namespace
 			};
 			switch (instruction.op)
 			{
+			case opcode::ldglobal_:
+				return {initialized(_globals[instruction.operand], "read of uninitialized global variable"), 0};
 			case opcode::arrlen_:
 				return {static_cast<std::int32_t>(operands.peek_as<array_ref>()->elements.size()), 1};
 			case opcode::ldelem_:
@@ -2533,7 +2531,7 @@ namespace
 		{
 			switch (instruction.op)
 			{
-			case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_: break;
+			case opcode::ldglobal_: case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_: break;
 			default: return false;
 			}
 			const std::shared_lock guard(_managed_access);
@@ -3305,7 +3303,7 @@ namespace
 			{
 			case opcode::ldloc_: case opcode::ldarg_: case opcode::ldc_i32_: case opcode::ldc_wide_integer_:
 			case opcode::ldc_floating_: case opcode::jmp_: case opcode::jz_:
-			case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_: break;
+			case opcode::ldglobal_: case opcode::arrlen_: case opcode::ldelem_: case opcode::ldtuple_: case opcode::ldfield_: break;
 			default: return false;
 			}
 
@@ -4080,8 +4078,12 @@ namespace
 			};
 			commit(mutations, &array_storage::elements);
 			commit(field_mutations, &object_storage::fields);
-			for (std::size_t i = 0; i < decoded.size(); ++i)
-				_globals[compiled->globals[i]] = decoded[i];
+			if (!decoded.empty())
+			{
+				const auto guard = lock_managed();
+				for (std::size_t i = 0; i < decoded.size(); ++i)
+					_globals[compiled->globals[i]] = decoded[i];
+			}
 			_active->stack.resize(base);
 			if (unobserved)
 				report_uncaught("uncaught task exception", *result);
