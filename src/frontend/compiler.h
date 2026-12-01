@@ -38,6 +38,7 @@ namespace x
 		const std::filesystem::path *previous_output = nullptr;
 		std::string_view library_version;
 		const compile_target *target = nullptr;
+		bool debug_information = false;
 	};
 
 	struct compiled_module

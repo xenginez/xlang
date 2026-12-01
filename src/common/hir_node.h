@@ -226,6 +226,9 @@ namespace x
 		std::vector<std::shared_ptr<hir_parameter>> parameters;
 		std::shared_ptr<hir_block_stmt> body;
 		std::string source_path;
+		std::string debug_name;
+		size_t name_line = 0;
+		size_t name_column = 0;
 		std::vector<std::shared_ptr<hir_type_ref>> template_params;
 
 		// parent class/struct/interface/namespace

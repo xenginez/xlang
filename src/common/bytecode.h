@@ -27,6 +27,9 @@ namespace x
 	inline constexpr std::string_view foreign_variadic_section_name = "foreign_variadic";
 	inline constexpr std::string_view foreign_threaded_section_name = "foreign_threaded";
 	inline constexpr std::string_view function_names_section_name = "function_names";
+	inline constexpr std::string_view source_locations_section_name = "source_locations";
+	inline constexpr std::string_view debug_names_section_name = "debug_function_names";
+	inline constexpr std::string_view debug_slots_section_name = "debug_variable_names";
 
 	inline bool valid_static_library_name(std::string_view name)
 	{

@@ -966,6 +966,8 @@ std::shared_ptr<x::declaration> x::parser::parse_function_declaration(bool const
 		}
 		function_node->name = prev().value();
 	}
+	function_node->name_line = prev().line();
+	function_node->name_column = prev().column();
 
 	if (!match(x::operator_t::leftparent_))
 	{
@@ -2613,6 +2615,8 @@ std::shared_ptr<x::expression> x::parser::parse_postfix()
 			}
 
 			member->member = prev().value();
+			member->name_line = prev().line();
+			member->name_column = prev().column();
 			expr = member;
 		}
 		else if (match(x::operator_t::inc_) || match(x::operator_t::dec_))
@@ -3388,6 +3392,8 @@ void x::parser::error(const std::string &message)
 {
 	_has_error = true;
 	const auto &token = _tokens[_current < _tokens.size() ? _current : _tokens.size() - 1];
-	x::logger::source_location loc{std::string(token.path()), token.line(), token.column()};
-	x::logger::log_error("parse", message, loc);
+	if (_report)
+		_report(token, message);
+	else
+		x::logger::log_error("parse", message, {std::string(token.path()), token.line(), token.column()});
 }

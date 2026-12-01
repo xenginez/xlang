@@ -92,6 +92,13 @@ namespace
 		if (const auto *override_dir = std::getenv("XLANG_STDLIB_DIR"); override_dir && *override_dir)
 			return std::filesystem::path(override_dir) / filename;
 	#endif
+		static const auto executable = process_executable_path();
+		if (!executable.empty())
+		{
+			const auto deployed = executable.parent_path().parent_path() / "lib" / "xlang" / filename;
+			if (std::filesystem::is_regular_file(deployed))
+				return deployed;
+		}
 		const auto source = utf8_path(XLANG_STDLIB_SOURCE) / filename;
 		if (std::filesystem::is_regular_file(source))
 			return source;
@@ -105,18 +112,23 @@ namespace
 	{
 	public:
 		source_loader(embedded_libraries &embedded, const module_environment *environment,
-			build_fingerprint *fingerprint, bool export_templates, const compile_target *target)
+			build_fingerprint *fingerprint, bool export_templates, const compile_target *target, const source_overlay *overlay)
 			: _embedded(embedded), _environment(environment), _fingerprint(fingerprint), _export_templates(export_templates),
-			  _target(target) {}
+			  _target(target), _overlay(overlay) {}
 
 		std::vector<source_module> load(const std::filesystem::path &root, std::string_view name)
 		{
-			_module_directory = _environment ? _environment->directory : std::filesystem::canonical(root).parent_path();
+			_module_directory = _environment ? _environment->directory : source_path(root).parent_path();
 			load_file(root, name, 0);
 			return std::move(_sources);
 		}
 
 	private:
+		std::filesystem::path source_path(const std::filesystem::path &path) const
+		{
+			return _overlay ? std::filesystem::weakly_canonical(path) : std::filesystem::canonical(path);
+		}
+
 		struct library_record
 		{
 			std::shared_ptr<const module_library_interface> exports;
@@ -371,7 +383,7 @@ namespace
 			throw std::runtime_error("package '" + import.source + "' is not a declared project dependency");
 		}
 
-		static std::shared_ptr<program_node> parse(std::span<const std::byte> bytes, std::string_view name)
+		std::shared_ptr<program_node> parse(std::span<const std::byte> bytes, std::string_view name) const
 		{
 			std::string_view source(bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data()), bytes.size());
 			if (source.starts_with("\xEF\xBB\xBF"))
@@ -383,13 +395,14 @@ namespace
 			{
 				if (token.is(token_t::unknown))
 				{
-					logger::log_error("scan", token.value(), {std::string(name), token.line(), token.column()});
+					if (!_overlay)
+						logger::log_error("scan", token.value(), {std::string(name), token.line(), token.column()});
 					throw diagnostics_reported{};
 				}
 			}
 			std::erase_if(tokens, [](const token &token) { return token.is_comment(); });
 
-			parser parser;
+			parser parser(_overlay ? parser::error_handler([](const token &, std::string_view) {}) : parser::error_handler{});
 			auto program = std::dynamic_pointer_cast<program_node>(parser.parse(tokens));
 			if (!program)
 				throw diagnostics_reported{};
@@ -420,10 +433,13 @@ namespace
 
 		std::size_t load_file(const std::filesystem::path &file, std::string_view name, std::size_t depth, bool standard = false)
 		{
-			const auto canonical = std::filesystem::canonical(file);
+			const auto canonical = source_path(file);
 			if (_environment && !standard)
 				require_path_within(canonical, _environment->source_boundary);
-			return load_source(canonical, {}, std::string(name), depth);
+			if (!_overlay)
+				return load_source(canonical, {}, std::string(name), depth);
+			const auto key = canonical.generic_u8string();
+			return load_source(canonical, {}, std::string(key.begin(), key.end()), depth);
 		}
 
 		std::size_t load_url(std::string_view reference, std::string_view base, std::size_t depth)
@@ -465,7 +481,16 @@ namespace
 				bytes = std::move(downloaded.bytes);
 			}
 			else
-				bytes = read_file(path);
+			{
+				const auto buffer = _overlay ? (*_overlay)(path) : std::nullopt;
+				if (buffer)
+				{
+					const auto contents = std::as_bytes(std::span(buffer->data(), buffer->size()));
+					bytes.assign(contents.begin(), contents.end());
+				}
+				else
+					bytes = read_file(path);
+			}
 			if (bytes.size() > module::max_file_size - _source_bytes)
 				throw std::runtime_error("source files exceed 16 MiB in total");
 			_source_bytes += bytes.size();
@@ -569,6 +594,8 @@ namespace
 						throw std::runtime_error("hash constraints require a remote binary module or URL package");
 					if (import->header && import->import_type != import_t::dynamic_ && import->import_type != import_t::static_)
 						throw std::runtime_error("C headers require a dynamic or static library import");
+					if (_overlay && (import->import_type == import_t::package_ || import->source.find("://") != std::string::npos))
+						continue;
 					if (import->import_type == import_t::module_)
 					{
 						const auto remote_binary = remote || import->source.find("://") != std::string::npos;
@@ -665,6 +692,7 @@ namespace
 		build_fingerprint *_fingerprint;
 		bool _export_templates;
 		const compile_target *_target;
+		const source_overlay *_overlay;
 		std::filesystem::path _module_directory;
 		module_type_pool _export_types;
 		std::map<std::filesystem::path, library_record> _library_exports;
@@ -675,10 +703,10 @@ namespace
 
 std::vector<x::source_module> x::load_source_modules(const std::filesystem::path &root, std::string_view display_name,
 	embedded_libraries &embedded, const module_environment *environment, build_fingerprint *fingerprint, bool export_templates,
-	const compile_target *target)
+	const compile_target *target, const source_overlay *overlay)
 try
 {
-	return source_loader(embedded, environment, fingerprint, export_templates, target).load(root, display_name);
+	return source_loader(embedded, environment, fingerprint, export_templates, target, overlay).load(root, display_name);
 }
 catch (const diagnostics_reported &)
 {

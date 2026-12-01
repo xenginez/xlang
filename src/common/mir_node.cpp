@@ -608,10 +608,16 @@ void x::mir_builder::set_insert_point(x::mir_basic_block *block)
 	_current_block = block;
 }
 
+std::pair<std::size_t, std::size_t> x::mir_builder::exchange_location(std::size_t line, std::size_t column)
+{
+	return std::exchange(_location, {line, column});
+}
+
 std::shared_ptr<x::mir_instruction> x::mir_builder::insert_instruction(std::shared_ptr<x::mir_instruction> inst)
 {
 	if (_current_block)
 	{
+		inst->set_location(_location.first, _location.second);
 		_current_block->add_instruction(inst);
 	}
 	return inst;

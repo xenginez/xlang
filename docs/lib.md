@@ -12,7 +12,8 @@
 | `std.fs`、`std.os`、`std.processing`、`std.time` | 文件路径和目录、宿主环境、进程、墙钟与单调时钟 |
 | `std.async`、`std.sync`、`std.concurrent`、`std.threading` | 异步操作与取消、协作式同步和任务组合，以及宿主工作线程上的并行执行 |
 | `std.net` | 主机名解析、IP 端点、TCP 流和 UDP 数据报 |
-| `std.http` | HTTP 和 HTTPS 客户端，提供请求、响应及可取消的异步传输 |
+| `std.http` | HTTP/HTTPS 客户端、流式 HTTP/1.1 服务端及 WebSocket 客户端和服务端 |
+| `std.http2`、`std.http3` | HTTP/2 和 HTTP/3 多路复用服务端 |
 
 ## 公共接口约定
 
@@ -21,13 +22,15 @@
 - 同步调用供简单程序使用。异步操作返回 `task<T>`，等待期间由调度器运行其他就绪任务。有界通道用容量表达背压，关闭后读方可以取完缓冲中的数据。
 - 时间戳用于记录发生时间，操作耗时和截止时间用单调时钟。套接字操作按开始时的超时设置计算截止时间。
 
-## 扩展方向
+## 传输
 
-`std.http` 将 HTTP 和 HTTPS 放在同一个请求与响应模型下，委托宿主的 libcurl 处理协议和证书校验。WebSocket 适合提供独立的连接和消息类型。大文件和长连接适合添加分段读写 API，使调用者能够按需消费数据。
+`std.http` 的 HTTP 和 HTTPS 客户端共用请求与响应模型，由 libcurl 处理协议和证书校验。流式 HTTP 和文件 API 支持分段读写。WebSocket 使用独立的连接和消息类型，支持分片读取和 `permessage-deflate` 压缩协商。HTTP/2 服务端支持明文和 TLS，HTTP/3 服务端使用 QUIC 和 TLS。
 
 ## 并行执行
 
 `std.threading.spawn` 将函数交给宿主工作线程池，返回可在调用方等待的任务。每项工作拥有独立的虚拟机、全局状态和 GC 堆。模块字节码在各虚拟机之间共享，捕获值、返回值和可复制的异常在虚拟机之间传递。复制保留同一数据图内的数组别名。
+
+`std.threading.spawnShared` 在同一个 VM 中创建任务，工作线程可执行部分计算和原子操作，普通堆写入和 I/O 由 VM 调度线程执行。
 
 `std.concurrent.parallelMapOrdered` 按工作线程数分批处理输入，结果与输入顺序一致。宿主线程优先处理自己的队列，队列空闲时从其他队列取任务。
 

@@ -129,4 +129,4 @@ endif()
 
 add_executable(x main.cpp)
 target_link_libraries(x PRIVATE xlang_runtime CLI11::CLI11 xlang_static_foreign_registry)
-install(TARGETS x RUNTIME DESTINATION ${INSTALL_BIN_DIR})
+install(TARGETS x RUNTIME DESTINATION ${INSTALL_BIN_DIR} COMPONENT xlang_tools)

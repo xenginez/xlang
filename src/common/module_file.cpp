@@ -1,9 +1,18 @@
 #include "module_file.h"
 
+#include <algorithm>
 #include <fstream>
 #include <random>
 #include <stdexcept>
 #include <system_error>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace
 {
@@ -37,6 +46,31 @@ namespace
 	private:
 		std::filesystem::path _directory;
 	};
+}
+
+std::filesystem::path x::process_executable_path()
+{
+#ifdef _WIN32
+	for (std::size_t size = 260; size <= 32768; size = std::min(size * 2, std::size_t{32768}))
+	{
+		std::wstring path(size, L'\0');
+		const auto count = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(size));
+		if (count == 0) break;
+		if (count < size) return std::filesystem::path(path.substr(0, count));
+		if (size == 32768) break;
+	}
+#elif defined(__linux__)
+	std::error_code error;
+	const auto path = std::filesystem::read_symlink("/proc/self/exe", error);
+	if (!error) return path;
+#elif defined(__APPLE__)
+	std::uint32_t size = 0;
+	_NSGetExecutablePath(nullptr, &size);
+	std::string path(size, '\0');
+	if (size && _NSGetExecutablePath(path.data(), &size) == 0)
+		return std::filesystem::absolute(path.c_str());
+#endif
+	return {};
 }
 
 std::filesystem::path x::utf8_path(std::string_view path)

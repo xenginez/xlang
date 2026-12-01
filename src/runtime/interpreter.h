@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <iosfwd>
 #include <filesystem>
 #include <span>
@@ -10,6 +11,34 @@
 namespace x
 {
 	enum class execution_mode { interpreted, jit, jit_only };
+
+	struct decoded_instruction;
+	struct debug_frame
+	{
+		std::size_t function;
+		std::string_view name;
+		std::uint32_t offset;
+		std::shared_ptr<const module> image;
+		std::size_t arguments;
+		std::size_t locals;
+	};
+	enum class debug_slots { arguments, locals };
+	struct debug_instruction
+	{
+		std::uint64_t task;
+		std::size_t depth;
+		std::size_t function;
+		std::string_view name;
+		std::uint32_t offset;
+		const decoded_instruction &instruction;
+		const std::shared_ptr<const module> &replacement;
+		std::function<debug_frame(std::size_t)> frame_at;
+		std::function<std::string(std::size_t, debug_slots, std::size_t)> slot_at;
+	};
+	using debug_hook = std::function<bool(const debug_instruction &)>;
+
+	std::int32_t debug_execution(const module &mod, std::ostream &output, const debug_hook &debugger,
+		const std::filesystem::path &module_directory = {});
 
 	std::int32_t execute(const module &mod, std::ostream &output, const std::filesystem::path &module_directory = {},
 		execution_mode mode = execution_mode::interpreted);

@@ -35,8 +35,8 @@ namespace
 	{
 	public:
 		hir_lowering(std::span<const source_module> sources, bool library, std::string_view entry,
-			const std::filesystem::path &module_directory)
-			: _sources(sources), _module(std::make_shared<hir_module>(sources.front().program->path())),
+			const std::filesystem::path &module_directory, const function_reference_handler &references)
+			: _sources(sources), _references(references), _module(std::make_shared<hir_module>(sources.front().program->path())),
 			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()),
 			  _module_named_types(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
@@ -1314,6 +1314,9 @@ namespace
 				qualified += function->parameters[i]->type->fullname;
 			}
 			function->set_fullname(qualified + ")");
+			function->debug_name = fullname;
+			function->name_line = source.name_line;
+			function->name_column = source.name_column;
 			if (source.is_generator)
 			{
 				if (function->return_type->is_void())
@@ -1322,6 +1325,7 @@ namespace
 				body->source_path = function->source_path;
 				body->set_location(source.line(), source.column());
 				body->set_fullname(function->fullname() + "<generator>");
+				body->debug_name = fullname + "<generator>";
 				body->parameters = function->parameters;
 				body->yield_type = function->return_type;
 				body->is_async = async_function;
@@ -3024,6 +3028,7 @@ namespace
 				fail(source, std::format("no overload of '{}' matches the function type", name));
 			if (selected->is_async)
 				fail(source, "use a closure to pass an async function as a value");
+			record_reference(source, *selected);
 			auto node = at<hir_closure_expr>(source);
 			node->target = selected;
 			node->result_type = std::move(signature);
@@ -3038,6 +3043,7 @@ namespace
 			auto node = at<hir_closure_expr>(source);
 			auto function = std::make_shared<hir_function>("<closure>");
 			function->set_fullname(std::format("<closure {}>", ++_closure_count));
+			function->debug_name = _function->debug_name.empty() ? "<closure>" : _function->debug_name + ".<closure>";
 			function->set_location(source.line(), source.column());
 			function->source_path = _sources[_source_index].program->path();
 			function->return_type = type(*source.return_type, true);
@@ -3269,7 +3275,26 @@ namespace
 			return instantiate_function(input, generic, std::move(types));
 		}
 
+		void record_reference(const ast_node &site, const hir_function &target) const
+		{
+			if (!_references || target.source_path.empty() || target.name_line == 0)
+				return;
+			if (const auto *member = dynamic_cast<const member_expression *>(&site))
+				_references(_sources[_source_index].program->path(), member->name_line, member->name_column, target);
+			else if (dynamic_cast<const identifier_expression *>(&site))
+				_references(_sources[_source_index].program->path(), site.line(), site.column(), target);
+		}
+
 		std::shared_ptr<hir_expression> lower_call(const call_expression &input, const std::shared_ptr<hir_type> &expected)
+		{
+			auto result = lower_call_expression(input, expected);
+			if (_references)
+				if (const auto *call = dynamic_cast<const hir_call_expr *>(result.get()); call && call->resolved_function)
+					record_reference(*input.callee, *call->resolved_function);
+			return result;
+		}
+
+		std::shared_ptr<hir_expression> lower_call_expression(const call_expression &input, const std::shared_ptr<hir_type> &expected)
 		{
 			const auto name = qualified_name(*input.callee);
 			auto node = at<hir_call_expr>(input);
@@ -3984,6 +4009,7 @@ namespace
 		}
 
 		std::span<const source_module> _sources;
+		const function_reference_handler &_references;
 		std::shared_ptr<hir_module> _module;
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
@@ -4039,9 +4065,9 @@ namespace
 }
 
 std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources, bool library,
-	std::string_view entry, const std::filesystem::path &module_directory)
+	std::string_view entry, const std::filesystem::path &module_directory, const function_reference_handler &references)
 {
 	if (sources.empty())
 		throw std::logic_error("expected at least one source module");
-	return hir_lowering(sources, library, entry, module_directory).result();
+	return hir_lowering(sources, library, entry, module_directory, references).result();
 }

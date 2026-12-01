@@ -60,10 +60,14 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		fingerprint.add(options.library ? "library" : "application");
 		fingerprint.add(options.entry);
 		fingerprint.add(options.library_version);
+		if (options.debug_information) fingerprint.add("debug_information");
 		if (options.target) fingerprint.add(options.target->triple);
 		fingerprint.add_path(directory);
 	}
 	embedded_libraries embedded;
+	const auto debug_path = options.debug_information ? std::filesystem::canonical(input).generic_u8string() : std::u8string{};
+	if (options.debug_information)
+		display_name = {reinterpret_cast<const char *>(debug_path.data()), debug_path.size()};
 	const auto sources = load_source_modules(input, display_name, embedded, options.environment,
 		options.previous_output ? &fingerprint : nullptr, options.library, options.target);
 	if (sources.empty())
@@ -84,7 +88,7 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 		const auto hir = generate_hir(sources, options.library, options.entry, directory);
 		const auto mir = generate_mir(*hir);
 		eliminate_nonescaping_aggregates(*mir);
-		result.bytecode = generate_bytecode(*mir);
+		result.bytecode = generate_bytecode(*mir, options.debug_information);
 		write_library_version(result.bytecode, options.library_version);
 		write_template_source(result.bytecode, sources.front().template_source);
 		write_embedded_libraries(result.bytecode, embedded);

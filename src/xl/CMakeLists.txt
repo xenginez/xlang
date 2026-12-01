@@ -1,19 +1,5 @@
-cmake_minimum_required(VERSION 3.10)
+add_executable(xl main.cpp navigation.cpp)
+target_include_directories(xl PRIVATE ../common)
+target_link_libraries(xl PRIVATE xlang_compiler xlang_tool_json)
 
-project(xl)
-
-file(GLOB_RECURSE SRC_FILES *.cpp)
-add_executable(xl ${SRC_FILES})
-target_compile_definitions(xl PRIVATE)
-target_include_directories(xl PRIVATE
-	${THIRD_PARTY_INCLUDE_DIRS}
-	${CMAKE_CURRENT_SOURCE_DIR}
-	${CMAKE_CURRENT_SOURCE_DIR}/../
-	${CMAKE_CURRENT_SOURCE_DIR}/../frontend
-	${CMAKE_CURRENT_SOURCE_DIR}/../middleend
-	${CMAKE_CURRENT_SOURCE_DIR}/../backend
-	${CMAKE_CURRENT_SOURCE_DIR}/../runtime)
-set_property(TARGET xl PROPERTY CXX_STANDARD 20)
-set_property(TARGET xl PROPERTY CMAKE_CXX_STANDARD_REQUIRED ON)
-
-install(TARGETS xl RUNTIME DESTINATION ${INSTALL_BIN_DIR})
+install(TARGETS xl RUNTIME DESTINATION ${INSTALL_BIN_DIR} COMPONENT xlang_tools)

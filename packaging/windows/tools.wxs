@@ -1,0 +1,58 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="xlang Tools" Manufacturer="xenginez" Version="$(var.XlangVersion)"
+           UpgradeCode="C9DED6EA-8010-4A7A-AA54-6D5527467A38" Scope="perUser">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of xlang Tools is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="FindInstalledFolder" Root="HKCU" Key="Software\xenginez\xlang" Name="InstallDir" Type="raw" />
+    </Property>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="XlangPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="xlang">
+          <Directory Id="XlangBin" Name="bin" />
+          <Directory Id="XlangLib" Name="lib">
+            <Directory Id="XlangStdlib" Name="xlang" />
+          </Directory>
+          <Directory Id="XlangLicenses" Name="licenses" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="XlangTools" Title="xlang tools and standard library">
+      <Component Id="ToolExecutables" Directory="XlangBin" Guid="E8658FA1-6BBC-464F-BBD3-32CD70CF84F0">
+        <RegistryValue Root="HKCU" Key="Software\xenginez\xlang" Name="InstallDir" Value="[INSTALLFOLDER]"
+                       Type="string" KeyPath="yes" />
+        <Environment Id="XlangUserPath" Name="Path" Action="set" Part="first" Value="[XlangBin]" />
+        <RemoveFolder Id="RemoveBin" On="uninstall" />
+        <File Source="bin\x.exe" />
+        <File Source="bin\xb.exe" />
+        <File Source="bin\xc.exe" />
+        <File Source="bin\xd.exe" />
+        <File Source="bin\xf.exe" />
+        <File Source="bin\xl.exe" />
+      </Component>
+      <Component Id="StandardModules" Directory="XlangStdlib" Guid="5592A08D-57C5-4C5B-83D5-4F47EDBDC591">
+        <RegistryValue Root="HKCU" Key="Software\xenginez\xlang" Name="StandardLibrary" Value="[XlangStdlib]"
+                       Type="string" KeyPath="yes" />
+        <RemoveFolder Id="RemoveStdlib" On="uninstall" />
+        <RemoveFolder Id="RemoveLib" Directory="XlangLib" On="uninstall" />
+        <?include StandardModules.wxi ?>
+      </Component>
+      <Component Id="XlangLicense" Directory="INSTALLFOLDER" Guid="CFB4ED46-DED2-4A39-B8DF-3449B1C3A14A">
+        <RegistryValue Root="HKCU" Key="Software\xenginez\xlang" Name="Version" Value="[ProductVersion]"
+                       Type="string" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <File Source="LICENSE" Name="LICENSE.txt" />
+      </Component>
+      <Component Id="ThirdPartyLicenses" Directory="XlangLicenses" Guid="8127C132-6D05-4784-9C4C-4ED48DF98246">
+        <RegistryValue Root="HKCU" Key="Software\xenginez\xlang" Name="Licenses" Value="[XlangLicenses]"
+                       Type="string" KeyPath="yes" />
+        <RemoveFolder Id="RemoveLicenses" On="uninstall" />
+        <File Source="licenses\CLI11.txt" />
+        <File Source="licenses\toml11.txt" />
+        <File Source="licenses\zlib.txt" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

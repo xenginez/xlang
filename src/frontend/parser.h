@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <functional>
 #include <span>
 #include <memory>
 #include <optional>
@@ -21,7 +22,8 @@ namespace x
 	class parser
 	{
 	public:
-		parser() = default;
+		using error_handler = std::function<void(const token &, std::string_view)>;
+		explicit parser(error_handler report = {}) : _report(std::move(report)) {}
 		~parser() = default;
 
 	public:
@@ -127,6 +129,7 @@ namespace x
 
 	private:
 		class nesting_guard;
+		error_handler _report;
 		size_t _current = 0;
 		size_t _nesting = 0;
 		bool _has_error = false;

@@ -13,6 +13,7 @@
 #include <vector>
 #include <string>
 #include <variant>
+#include <utility>
 
 #include "global.h"
 
@@ -341,6 +342,8 @@ namespace x
 		uint32_t next_block_id() { return _next_block_id++; }
 
 	public:
+		std::string source_path;
+		std::string debug_name;
 		bool is_external = false;
 		bool is_imported_member = false;
 		bool is_constructor = false;
@@ -456,6 +459,7 @@ namespace x
 	public:
 		void set_insert_point(mir_basic_block *block);
 		mir_basic_block *current_block() const { return _current_block; }
+		std::pair<std::size_t, std::size_t> exchange_location(std::size_t line, std::size_t column);
 
 	public:
 		// Terminators
@@ -561,6 +565,7 @@ namespace x
 	private:
 		mir_function *_function;
 		mir_basic_block *_current_block = nullptr;
+		std::pair<std::size_t, std::size_t> _location{};
 	};
 
 }

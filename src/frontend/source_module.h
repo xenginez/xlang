@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -42,8 +43,11 @@ namespace x
 		std::string template_source;
 	};
 
+	// Editor buffers take precedence over local files when present.
+	using source_overlay = std::function<std::optional<std::string_view>(const std::filesystem::path &)>;
+
 	// Module zero is the root source. Dependencies are resolved relative to the importer.
 	std::vector<source_module> load_source_modules(const std::filesystem::path &root, std::string_view display_name,
 		embedded_libraries &embedded, const module_environment *environment,
-		build_fingerprint *fingerprint, bool export_templates, const compile_target *target);
+		build_fingerprint *fingerprint, bool export_templates, const compile_target *target, const source_overlay *overlay = nullptr);
 }

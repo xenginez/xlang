@@ -14,7 +14,7 @@
 namespace x
 {
 	static constexpr std::int32_t magic = 0x786c616e; // 'xlan'
-	static constexpr const char *version = "0.1.0";
+	static constexpr const char *version = "0.1.1";
 
 	enum class arch_t
 	{

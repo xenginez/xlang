@@ -313,6 +313,8 @@ namespace x
 	public:
 		function_declaration(size_t line, size_t column) : declaration(x::astnode_t::function_declaration, line, column) {}
 		std::string name;
+		size_t name_line = 0;
+		size_t name_column = 0;
 		bool is_constructor = false;
 		bool is_generator = false;
 		qualified_t qualifiers = qualified_t::none_;
@@ -634,6 +636,8 @@ namespace x
 		member_expression(size_t line, size_t column) : expression(x::astnode_t::member_expression, line, column) {}
 		std::shared_ptr<ast_node> object;
 		std::string member;
+		size_t name_line = 0;
+		size_t name_column = 0;
 		void accept(ast_visitor &visitor) override;
 	};
 

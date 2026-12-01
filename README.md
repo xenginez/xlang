@@ -14,6 +14,8 @@ cmake --build build --config Debug
 ctest --test-dir build -C Debug --output-on-failure
 ```
 
+也可以通过 [Windows 安装包](packaging/windows/README.md) 安装命令行工具，供终端和 VS Code 使用。
+
 示例会输出 `Hello, xlang!`。`xc --check source.x` 只检查源码，省略 `-o` 时会在源文件旁写入同名的 `.xmod`。编译器优先选入口文件顶层的 `main`，也接受其中唯一一个位于命名空间内的 `main`。入口不接收参数，可返回 `int32`（进程退出码）或 `void`（退出码为 0）。
 
 `xb build app.xproj` 读取 TOML 项目文件并编译 `.xmod`。`xb check app.xproj` 只检查，省略项目路径时读取当前目录的 `xlang.xproj`。路径相对于项目文件，`root` 相对于 `sources`。`entry` 可指定入口函数的全名，也可通过 `xc --entry app.start` 直接指定。
@@ -87,6 +89,12 @@ AOT 和 JIT 支持类实例、字段访问、类与接口类型检查和转换�
 `xd disasm app.xmod` 离线查看模块的函数、入口、局部变量槽和字节码。`--function N` 按函数索引筛选。指令位置和跳转目标都是从函数字节码开头计算的十进制偏移，包含开头的 4 字节局部变量槽计数。旧模块也可以反汇编，缺少名称的函数用索引标识。
 
 `xd trace app.xmod` 解析依赖并用解释器运行模块，将实际执行的指令、任务编号、调用深度和函数位置输出到标准错误。程序继续使用标准输出，并保留原退出码。追踪中的函数索引按运行时链接后的模块计算。
+
+`xl --stdio` 通过标准输入输出运行语言服务器。在编辑器的 LSP 客户端中将 `xl` 设为启动命令。服务器检查打开和编辑中的源码，发布词法和语法诊断，修正错误或关闭文档后清除诊断。通过 F12 可跳转到同文件和本地导入源码中的函数定义，包括重载、命名空间函数和类方法。VS Code 用户可使用仓库中的 [xlang 扩展](plugins/vscode/README.md) 接入 `xl` 和 `xd`。
+
+用 `xc --debug source.x -o app.xmod` 生成带源码位置的模块，再运行 `xd debug app.xmod`。调试器在执行第一条指令前暂停，可输入 `break source.x:12` 在可执行的源码行上设置断点，或用 `break main` 设置函数入口断点。`continue` 继续执行，`step` 执行到下一处源码行位置，`stepi` 执行一条字节码。`backtrace` 显示当前任务的调用栈和限定函数名，`locals` 显示参数和已初始化局部变量的源码名与值，`clear` 清除断点，`quit` 结束调试。应用的标准输出与调试提示分别写入 stdout 和 stderr。
+
+预编译库可用 `xc --library --debug lib.x` 生成源码位置，以便在库内设置行断点。调试信息包含源码路径和变量名。较早的模块可继续使用函数断点、指令单步和槽位查看，重新编译后可读取变量名。源码调试覆盖当前解释器中的任务，独立 VM 工作线程和同步 C 回调中的执行留待后续支持。
 
 当前语法使用 `func` 和半角标点。已支持 `int32`（也可写为 `int`）、`bool`、字符串、局部变量及类型推断、函数调用、`if`、`while`、`break` 和 `continue`。局部变量需初始化，条件需为布尔值。整数溢出和除零会报运行时错误，`&&` 和 `||` 采用短路求值。
 
@@ -241,7 +249,7 @@ std::span<const x::static_foreign_symbol> x::static_foreign_symbols()
 
 类字段可重新排序、添加、移除或更改类型。现有对象保留身份和引用关系，名称和类型一致的字段保留原值，新加或改型的可变字段取类型默认值，构造后的新对象使用新版初始化逻辑。旧栈帧仍可访问它原来使用的字段，包括已移除或改型的字段。保留同名字段时，访问权限和可变性须一致。跨重载传入的 worker 对象保留名称和类型兼容的字段。
 
-`std.runtime.watchReload(path, intervalMilliseconds, onEvent)` 启动可取消的后台任务。它从进程当前目录解析相对路径，在替换文件创建或修改后尝试重载。Windows 和 Linux 上会优先读取原生目录事件，其余环境通过文件元数据检查变更。每次尝试向回调传递 `ReloadEvent`，其中包含是否应用了新版本和错误消息。
+`std.runtime.watchReload(path, intervalMilliseconds, onEvent)` 启动可取消的后台任务。它从进程当前目录解析相对路径，在替换文件创建或修改后尝试重载。Windows、Linux 和 macOS 上会优先读取原生目录事件，其余环境通过文件元数据检查变更。每次尝试向回调传递 `ReloadEvent`，其中包含是否应用了新版本和错误消息。
 
 `std.runtime.collectionStats()` 返回当前 VM 的 GC 指标，包括新生代和老年代节点数、各类收集次数、回收和移动的节点数、移动字节数，以及最近和最长的停顿时长。停顿时长以纳秒计。
 
@@ -277,7 +285,7 @@ GC 把标记、回收和移动工作分批安排在分配点和解释器安全�
 
 可用 `template<T: Base & Reader<V>, V>` 约束泛型参数。每个约束必须是类或接口，可以引用同一模板的其他类型参数。编译器在实例化时校验继承或实现关系，显式和推断的实参遵循相同规则。
 
-下文记录完整语言设计。
+下文保留语言设计说明。构建和运行方式以本节记录的当前实现为准。
 
 1. 概述
 xlang 是一门面向系统与应用的通用编程语言，结合了静态类型的严谨性与动态类型的灵活性。它设计为堆栈式虚拟机，支持垃圾回收（GC），既可解释执行，也可通过 LLVM 进行 JIT 编译优化，并最终可编译为自定义字节码模块。xlang 强调模块化与可扩展性，支持本地与远程导入，并能够与 C 语言库无缝交互。
@@ -505,9 +513,9 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 		1. 解释执行
 			* 运行时加载模块文件
 			* 基于栈的虚拟机逐条解释指令
-			* 支持断点调试和热重载
+			* 支持源码断点、指令追踪和热重载
 		2. JIT 编译
-			* 运行时分析热点代码
+			* 在函数首次调用时尝试编译
 			* 将字节码翻译为 LLVM IR
 			* 通过 LLVM 优化并生成机器码
 			* 缓存编译后的代码供后续调用
@@ -836,22 +844,19 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 		entry = "namespace.mainfunc" # 执行入口函数
 
 		[build]
-		type = "module" # 或者是 "executable"
-		arch = ["x86_64", "arm64"] # 目标支持的架构
-		platform = ["linux", "windows", "macos", "android", "ios"] # 目标支持的平台
+		type = "module" # 也可使用 "executable" 或 "library"
+		output = "build/my-app.xmod"
 
 		[dependencies]
-		directories = ["", ""] # 本地 C 库查找路径
-		std = { git = "https://github.com/x-lang/std", tag = "v1.0" } # git 引入工程
-		http = { url = "https://example.com/modules/http" hash = "a7f3c8e2b9d1f4e6a2c5b8d0e3f1a4c7b9e2d5f8a1c4e7b0d3f6a9c2e5f8b1" } # url 引入模块
+		math = { path = "../math/xlang.xproj", version = "1.2.3" }
 		```
 
 8. 工具链
 	* xc: 编译器, 将.x源文件编译为字节码模块
 	* xb: 项目构建，处理依赖和链接
-	* xd: 字节码反汇编和指令追踪。源码断点、单步执行和变量查看仍在规划中
+	* xd: 字节码反汇编、指令追踪、源码行与函数入口断点、单步、限定调用栈和源码变量查看
 	* xf: 代码格式化工具
-	* xl: 语言服务器协议支持
+	* xl: 通过语言服务器协议提供词法和语法诊断及函数定义跳转
 
 9. 设计哲学
 	* 可预测性：静态类型确保编译时捕获错误
@@ -862,10 +867,7 @@ xlang 是一门面向系统与应用的通用编程语言，结合了静态类�
 	* 渐进优化：从解释到 JIT 的平滑过渡
 	* 易用性：async/await 语法简化异步编程，降低并发编程门槛
 
-10. 未来发展
-	* 实现增量编译
-	* 添加更丰富的标准库
-	* 可导入C/C++头文件进行混合编程
-	* 根据build参数直接编译成本地机器码
-	* 兼容动态语言（如 Lua、Python）的互操作
-	* 运行时移除对 LLVM 的依赖使用自定义 JIT 编译
+10. 后续工作
+	* 完善 `xl` 的编辑器集成，包括语义诊断和补全
+	* 扩展 `xd` 的调试范围和复合值查看能力
+	* 完善跨平台构建、测试和发布流程

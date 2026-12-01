@@ -13,6 +13,9 @@ if(WIN32)
 endif()
 find_package(Git QUIET)
 
+add_library(xlang_tool_json STATIC common/tool_json.cpp)
+target_compile_features(xlang_tool_json PUBLIC cxx_std_20)
+
 add_subdirectory(x)
 add_subdirectory(xc)
 add_subdirectory(xb)
@@ -48,6 +51,8 @@ if(BUILD_TESTING)
 		-P ${PROJECT_SOURCE_DIR}/tests/standard_library.cmake)
 	find_program(XLANG_TEST_NODE node)
 	if(XLANG_TEST_NODE)
+		add_test(NAME xlang.language_server
+			COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/language_server.cjs" $<TARGET_FILE:xl>)
 		add_test(NAME xlang.websocket_compression
 			COMMAND "${XLANG_TEST_NODE}" "${PROJECT_SOURCE_DIR}/tests/websocket_compression.cjs"
 			$<TARGET_FILE:xc> $<TARGET_FILE:x>)
@@ -107,6 +112,9 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXD=$<TARGET_FILE:xd> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/instruction_trace.cmake)
+	add_test(NAME xlang.debugger
+		COMMAND ${CMAKE_COMMAND} -DXC=$<TARGET_FILE:xc> -DXD=$<TARGET_FILE:xd>
+		-P ${PROJECT_SOURCE_DIR}/tests/debugger.cmake)
 	if(XLANG_ENABLE_FFI)
 		add_library(xlang_foreign_fixture SHARED ../tests/foreign_fixture.c)
 		target_link_libraries(xlang_foreign_fixture PRIVATE Threads::Threads)

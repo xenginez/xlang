@@ -1,0 +1,141 @@
+{
+  "name": "xlang",
+  "displayName": "xlang",
+  "description": "Language diagnostics and source debugging for xlang.",
+  "version": "0.1.1",
+  "publisher": "xenginez",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Debuggers"
+  ],
+  "main": "./src/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "activationEvents": [
+    "onDebugResolve:xlang",
+    "onDebugAdapterDescriptor:xlang"
+  ],
+  "scripts": {
+    "test": "node --test tests/adapter.test.js",
+    "package": "npx --yes @vscode/vsce@4.1.1 package --allow-missing-repository"
+  },
+  "dependencies": {
+    "@vscode/debugadapter": "1.68.0",
+    "vscode-languageclient": "9.0.1"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "xlang",
+        "aliases": [
+          "xlang",
+          "Xlang"
+        ],
+        "extensions": [
+          ".x"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "xlang",
+        "scopeName": "source.xlang",
+        "path": "./syntaxes/xlang.tmLanguage.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "xlang"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "xlang",
+        "label": "xlang",
+        "languages": [
+          "xlang"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "type": "object",
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the .x source or .xmod module.",
+                "default": "${file}"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the program. Defaults to the workspace folder, or the program directory for a standalone file."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop before executing the first source statement.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "xlang",
+            "request": "launch",
+            "name": "Debug current xlang file",
+            "program": "${file}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "xlang: Debug a source or module",
+            "body": {
+              "type": "xlang",
+              "request": "launch",
+              "name": "Debug current xlang file",
+              "program": "${file}"
+            }
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "xlang",
+      "properties": {
+        "xlang.xlPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Path to the xlang language server (xl). An empty value searches the workspace toolchain and PATH."
+        },
+        "xlang.xdPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Path to the xlang debugger (xd). An empty value searches the workspace toolchain and PATH."
+        },
+        "xlang.xcPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Path to the xlang compiler (xc). An empty value searches the workspace toolchain and PATH."
+        }
+      }
+    }
+  }
+}

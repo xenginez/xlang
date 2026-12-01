@@ -23,7 +23,7 @@ namespace
 	class module_writer
 	{
 	public:
-		explicit module_writer(const mir_module &mir)
+		module_writer(const mir_module &mir, bool debug_information)
 		{
 			_module._version = module_version;
 			for (const auto &function : mir.functions)
@@ -103,9 +103,14 @@ namespace
 			write_object_contracts(mir);
 			write_exports(mir);
 			write_function_names(mir);
+			if (debug_information)
+				write_debug_names(mir);
 
+			module::custom_section::entry locations{std::string(source_locations_section_name), {}};
 			for (const auto &function : mir.functions)
-				write_function(*function);
+				write_function(*function, debug_information ? &locations.data : nullptr);
+			if (!locations.data.empty())
+				_module._custom.entries.push_back(std::move(locations));
 			write_imports(mir);
 		}
 
@@ -123,6 +128,32 @@ namespace
 				}
 			if (!section.data.empty())
 				_module._custom.entries.push_back(std::move(section));
+		}
+
+		void write_debug_names(const mir_module &mir)
+		{
+			module::custom_section::entry functions{std::string(debug_names_section_name), {}};
+			module::custom_section::entry variables{std::string(debug_slots_section_name), {}};
+			for (const auto &function : mir.functions)
+			{
+				if (function->debug_name.empty() || function->is_external || function->is_abstract || function->is_imported_member)
+					continue;
+				const auto index = _functions.at(function.get());
+				module::write_u32(functions.data, index);
+				module::write_u32(functions.data, string_index(function->debug_name));
+				const auto write_slots = [&](const auto &slots, std::uint32_t kind) {
+					for (const auto &slot : slots)
+						if (!slot->name.empty())
+							for (auto word : {index, string_index(slot->name), kind, slot->index})
+								module::write_u32(variables.data, word);
+				};
+				write_slots(function->parameters, 0);
+				write_slots(function->locals, 1);
+			}
+			if (!functions.data.empty())
+				_module._custom.entries.push_back(std::move(functions));
+			if (!variables.data.empty())
+				_module._custom.entries.push_back(std::move(variables));
 		}
 
 		void write_object_contracts(const mir_module &mir)
@@ -441,17 +472,31 @@ namespace
 		class function_writer
 		{
 		public:
-			function_writer(module_writer &owner, const mir_function &function, std::vector<std::byte> &code)
+			function_writer(module_writer &owner, const mir_function &function, std::vector<std::byte> &code,
+				std::vector<std::byte> *locations)
 				: _owner(owner), _code(code), _slot_count(static_cast<std::uint32_t>(function.locals.size()))
 			{
 				module::write_u32(_code, 0);
+				const auto path = locations && !function.source_path.empty() ? _owner.string_index(function.source_path) : no_module_index;
+				const auto index = _owner._functions.at(&function);
 				for (const auto &block : function.blocks)
 				{
 					if (!block->terminator())
 						throw std::logic_error("MIR block has no terminator");
 					_offsets.emplace(block.get(), static_cast<std::uint32_t>(_code.size()));
+					std::optional<std::pair<std::size_t, std::size_t>> previous;
 					for (const auto &inst : block->instructions)
+					{
+						const auto offset = _code.size();
 						emit(*inst);
+						const auto location = std::pair{inst->line(), inst->column()};
+						if (path == no_module_index || _code.size() == offset || previous == location)
+							continue;
+						previous = location;
+						for (const auto word : {index, path, static_cast<std::uint32_t>(offset),
+							static_cast<std::uint32_t>(location.first), static_cast<std::uint32_t>(location.second)})
+							module::write_u32(*locations, word);
+					}
 				}
 				patch_u32(0, _slot_count);
 				for (const auto &branch : _branches)
@@ -888,7 +933,7 @@ namespace
 			std::vector<branch> _branches;
 		};
 
-		void write_function(const mir_function &function)
+		void write_function(const mir_function &function, std::vector<std::byte> *locations)
 		{
 			auto &code = _module._code.entries.emplace_back().code;
 			if (function.is_abstract || function.is_external || function.is_imported_member || !function.imported_module.empty())
@@ -897,7 +942,7 @@ namespace
 				module::write_u8(code, static_cast<std::uint8_t>(opcode::halt_));
 			}
 			else
-				function_writer(*this, function, code);
+				function_writer(*this, function, code, locations);
 		}
 
 		x::module _module;
@@ -911,7 +956,7 @@ namespace
 	};
 }
 
-x::module x::generate_bytecode(const mir_module &mir)
+x::module x::generate_bytecode(const mir_module &mir, bool debug_information)
 {
-	return module_writer(mir).result();
+	return module_writer(mir, debug_information).result();
 }

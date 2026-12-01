@@ -9,6 +9,7 @@
 #include <deque>
 #include <exception>
 #include <format>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -19,6 +20,7 @@
 #include <set>
 #include <shared_mutex>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <streambuf>
 #include <system_error>
@@ -44,6 +46,7 @@ namespace
 {
 	using namespace x;
 	using opcode = bytecode_t;
+	struct debugger_stopped {};
 	struct array_storage;
 	struct object_storage;
 	struct tuple_storage;
@@ -363,6 +366,7 @@ namespace
 		int pc = code_start;
 		std::vector<exception_handler> handlers;
 		std::vector<cleanup_return> cleanups;
+		int debug_pc = code_start;
 	};
 
 	enum class task_status { pending, finished, failed, cancelled };
@@ -1300,8 +1304,8 @@ namespace
 	public:
 		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
 			std::ostream *trace = nullptr, std::stop_token worker_stop = {},
-			std::shared_ptr<parallel_worker_budget> worker_budget = {})
-			: _module(mod), _module_directory(module_directory), _output(output), _trace(trace),
+			std::shared_ptr<parallel_worker_budget> worker_budget = {}, const debug_hook *debugger = nullptr)
+			: _module(mod), _module_directory(module_directory), _output(output), _trace(trace), _debugger(debugger),
 			  _foreign(module_directory), _standard_library(output), _worker_stop(std::move(worker_stop)),
 			  _worker_budget(std::move(worker_budget))
 		{
@@ -1311,7 +1315,7 @@ namespace
 				invalid("unsupported module section in the interpreter");
 			if (mod._function.entries.size() != mod._code.entries.size())
 				invalid("function and code section sizes differ");
-			if (_trace)
+			if (_trace || _debugger)
 				_function_names = module_function_names(mod);
 			if (mod._global.entries.size() > max_values)
 				invalid("global slot limit exceeded");
@@ -1637,7 +1641,7 @@ namespace
 					gc_instructions = 0;
 					advance_heap();
 				}
-				if (!callback && !_trace && _active->shared_vm && _active->critical_depth == 0 &&
+				if (!callback && !_trace && !_debugger && _active->shared_vm && _active->critical_depth == 0 &&
 					dispatch_instruction_slice(*_active, quantum - executed + 1))
 				{
 					_active = nullptr;
@@ -1649,6 +1653,8 @@ namespace
 				const auto [op, arg, extra, ignored] = instruction;
 				if (_trace)
 					write_trace(frame, offset, instruction);
+				if (_debugger && !callback)
+					debug_step(frame, offset, instruction);
 				if (local_operands{_active->stack, frame.stack_base, max_values}.
 					execute(instruction, frame.locals, frame.arguments, frame.pc))
 					continue;
@@ -1925,6 +1931,53 @@ namespace
 				_active->frames.size(), index, name.empty() ? "" : " ", name, offset, format_instruction(instruction));
 			if (!*_trace)
 				invalid("cannot write instruction trace");
+		}
+
+		static void write_debug_value(std::ostream &out, const value &item)
+		{
+			if (std::holds_alternative<std::monostate>(item))
+				out << "<unset>";
+			else if (const auto integer = integer_value(item))
+				out << (integer->negative ? "-" : "") << integer->magnitude;
+			else if (const auto *flag = std::get_if<bool>(&item))
+				out << (*flag ? "true" : "false");
+			else if (const auto *text = std::get_if<string_value>(&item))
+			{
+				out << std::quoted(text->text().substr(0, 160));
+				if (text->text().size() > 160)
+					out << "...";
+			}
+			else if (const auto *number = std::get_if<floating_value>(&item))
+				out << std::format("{}", number->number);
+			else if (const auto *enumeration = std::get_if<enum_value>(&item))
+				out << enumeration->number;
+			else if (const auto *object = std::get_if<object_ref>(&item); object && !*object)
+				out << "null";
+			else
+				out << "<reference>";
+		}
+
+		void debug_step(frame &current, int offset, const decoded_instruction &instruction)
+		{
+			current.debug_pc = offset;
+			const auto &stack = _active->frames;
+			const auto frame_at = [&](std::size_t depth) {
+				const auto &frame = stack.at(stack.size() - 1 - depth);
+				const auto index = static_cast<std::size_t>(frame.target - _functions.data());
+				return debug_frame{index, _function_names[index], static_cast<std::uint32_t>(frame.debug_pc),
+					frame.image, frame.arguments.size(), frame.locals.size()};
+			};
+			const auto slot_at = [&](std::size_t depth, debug_slots kind, std::size_t slot) {
+				const auto &frame = stack.at(stack.size() - 1 - depth);
+				const auto &slots = kind == debug_slots::arguments ? frame.arguments : frame.locals;
+				std::ostringstream output;
+				write_debug_value(output, slots.at(slot));
+				return std::move(output).str();
+			};
+			const auto index = static_cast<std::size_t>(current.target - _functions.data());
+			if (!(*_debugger)({_active->trace_id, stack.size(), index, _function_names[index],
+				static_cast<std::uint32_t>(offset), instruction, current.image, frame_at, slot_at}))
+				throw debugger_stopped{};
 		}
 
 		std::optional<foreign_type> foreign_abi_type(const value_type &type, bool parameter,
@@ -3549,7 +3602,7 @@ namespace
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			task->shared_vm = shared_vm;
-			if (_trace)
+			if (_trace || _debugger)
 				task->trace_id = _next_trace_id++;
 			task->frames.push_back({&target, target.code, _replacement, 0,
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
@@ -4787,6 +4840,7 @@ namespace
 		std::filesystem::path _module_directory;
 		std::ostream &_output;
 		std::ostream *_trace;
+		const debug_hook *_debugger;
 		std::vector<std::string_view> _function_names;
 		std::uint64_t _next_trace_id = 1;
 		foreign_runtime _foreign;
@@ -4868,4 +4922,17 @@ std::int32_t x::trace_execution(const module &mod, std::ostream &output, std::os
 	const std::filesystem::path &module_directory)
 {
 	return interpreter(mod, output, module_directory, &trace).run();
+}
+
+std::int32_t x::debug_execution(const module &mod, std::ostream &output, const debug_hook &debugger,
+	const std::filesystem::path &module_directory)
+{
+	try
+	{
+		return interpreter(mod, output, module_directory, nullptr, {}, {}, &debugger).run();
+	}
+	catch (const debugger_stopped &)
+	{
+		return 0;
+	}
 }

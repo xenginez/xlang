@@ -83,6 +83,13 @@ namespace
 
 		void statement(const hir_statement &node)
 		{
+			const auto previous = _builder.exchange_location(node.line(), node.column());
+			lower_statement(node);
+			_builder.exchange_location(previous.first, previous.second);
+		}
+
+		void lower_statement(const hir_statement &node)
+		{
 			switch (node.kind())
 			{
 			case hirnode_t::stmt_block:
@@ -1060,6 +1067,8 @@ std::shared_ptr<x::mir_module> x::generate_mir(const hir_module &hir)
 		auto target = std::make_shared<mir_function>(source->name());
 		target->set_fullname(source->fullname());
 		target->set_location(source->line(), source->column());
+		target->source_path = source->source_path;
+		target->debug_name = source->debug_name;
 		target->return_type = result->find_type(source->return_type->fullname);
 		target->access = source->access;
 		target->is_abstract = source->is_abstract;

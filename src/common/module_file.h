@@ -8,6 +8,7 @@
 
 namespace x
 {
+	std::filesystem::path process_executable_path();
 	std::filesystem::path utf8_path(std::string_view path);
 	void require_path_within(const std::filesystem::path &path, const std::filesystem::path &directory);
 	std::vector<std::byte> read_file(const std::filesystem::path &path);

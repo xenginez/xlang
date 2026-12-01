@@ -35,7 +35,7 @@ add_library(xlang_compiler STATIC
 )
 target_include_directories(xlang_compiler PRIVATE ../common ../frontend "${CMAKE_CURRENT_BINARY_DIR}")
 set_source_files_properties(../frontend/source_module.cpp PROPERTIES COMPILE_DEFINITIONS
-	"XLANG_STDLIB_SOURCE=\"${PROJECT_SOURCE_DIR}/lib\";XLANG_STDLIB_INSTALLED=\"${INSTALL_LIB_DIR}/xlang\"")
+	"XLANG_STDLIB_SOURCE=\"${PROJECT_SOURCE_DIR}/lib\";XLANG_STDLIB_INSTALLED=\"${CMAKE_INSTALL_PREFIX}/${INSTALL_LIB_DIR}/xlang\"")
 target_link_libraries(xlang_compiler PUBLIC xlang_module)
 option(XLANG_ENABLE_C_HEADERS "Import C header declarations with libclang" OFF)
 if(XLANG_ENABLE_C_HEADERS)
@@ -56,4 +56,4 @@ endif()
 
 add_executable(xc main.cpp)
 target_link_libraries(xc PRIVATE xlang_compiler xlang_native xlang_loader CLI11::CLI11)
-install(TARGETS xc RUNTIME DESTINATION ${INSTALL_BIN_DIR})
+install(TARGETS xc RUNTIME DESTINATION ${INSTALL_BIN_DIR} COMPONENT xlang_tools)

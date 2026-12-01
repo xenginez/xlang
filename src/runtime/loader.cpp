@@ -523,10 +523,12 @@ namespace
 				const bool variadic = record.name == foreign_variadic_section_name;
 				const bool threaded = record.name == foreign_threaded_section_name;
 				const bool abstract = record.name == abstract_classes_section_name;
-				const bool names = record.name == function_names_section_name;
-				if (!foreign && !variadic && !threaded && !abstract && !names && record.name != public_fields_section_name)
+				const bool names = record.name == function_names_section_name || record.name == debug_names_section_name;
+				const bool slots = record.name == debug_slots_section_name;
+				const bool locations = record.name == source_locations_section_name;
+				if (!foreign && !variadic && !threaded && !abstract && !names && !slots && !locations && record.name != public_fields_section_name)
 					continue;
-				const auto width = (foreign ? 3 : (names || variadic) ? 2 : 1) * sizeof(std::uint32_t);
+				const auto width = (locations ? 5 : slots ? 4 : foreign ? 3 : (names || variadic) ? 2 : 1) * sizeof(std::uint32_t);
 				if (!seen.insert(record.name).second || record.data.size() % width != 0)
 					throw std::runtime_error("invalid linked module metadata '" + record.name + "'");
 				auto &dest = _metadata[record.name];
@@ -542,12 +544,18 @@ namespace
 						module::write_u32(dest, fixed);
 						continue;
 					}
-					if (names)
+					if (names || locations || slots)
 					{
 						std::uint32_t name;
 						offset += module::read_u32(record.data, offset, name);
 						module::write_u32(dest, physical_functions(index));
 						module::write_u32(dest, indices.strings(name));
+						for (int field = 0; field < (locations ? 3 : slots ? 2 : 0); ++field)
+						{
+							std::uint32_t value;
+							offset += module::read_u32(record.data, offset, value);
+							module::write_u32(dest, value);
+						}
 						continue;
 					}
 					const auto linked = threaded ? physical_functions(index) : foreign ? indices.functions(index) :
@@ -681,7 +689,8 @@ std::vector<std::byte> x::reload_module_signature(const module &image, bool igno
 	for (const auto &section : image._custom.entries)
 	{
 		const auto &name = section.name;
-		if (name == "build_fingerprint" || (ignore_class_layout && name == public_fields_section_name))
+		if (name == "build_fingerprint" || name == source_locations_section_name ||
+			name == debug_names_section_name || name == debug_slots_section_name || (ignore_class_layout && name == public_fields_section_name))
 			continue;
 		const bool foreign = name == foreign_functions_section_name || name == static_foreign_functions_section_name;
 		if (foreign || name == function_names_section_name || name == enum_contracts_section_name ||
