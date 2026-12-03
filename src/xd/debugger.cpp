@@ -216,32 +216,30 @@ namespace
 
 		bool observe(const x::debug_instruction &state)
 		{
+			if (state.waiting && !_machine)
+				return true;
 			if (state.replacement && state.replacement != _replacement)
 			{
 				_replacement_locations.emplace(*state.replacement);
 				_replacement = state.replacement;
 			}
 			const auto &locations = state.replacement ? *_replacement_locations : _initial_locations;
-			const auto *source = locations.find(state.function, state.offset);
+			const auto *source = state.depth ? locations.find(state.function, state.offset) : nullptr;
 			const position point{state.task, state.depth, state.function, state.offset, source ? source->line : 0};
 
-			if (_machine && (!_started || ++_instructions == 128))
+			if (_machine && (state.waiting || !_started || ++_instructions == 128))
 			{
 				_instructions = 0;
 				if (!read_commands(state, locations, point, !_started, false))
 					return false;
 			}
 
-			const auto [previous, first_instruction] = _previous.try_emplace(state.task, point);
-			const auto same_line = !first_instruction && point.same_line(previous->second);
-			const bool source_break = source && source->offset == state.offset &&
-				(!same_line || state.offset <= previous->second.offset) && matching_breakpoint(*source);
-			previous->second = point;
-			const bool function_break = state.offset == x::bytecode_header_size &&
-				(_function_breaks.contains(state.name) || _function_breaks.contains(locations.function_name(state.function, state.name)));
 			const bool pause = std::exchange(_pause, false);
+			if (state.waiting && !pause)
+				return true;
+
 			std::string_view reason;
-			if (source_break || function_break)
+			if (!state.waiting && at_breakpoint(state, locations, point, source))
 				reason = "breakpoint";
 			else if (pause)
 				reason = "pause";
@@ -284,6 +282,18 @@ namespace
 				return task == other.task && depth == other.depth && function == other.function && line == other.line;
 			}
 		};
+
+		bool at_breakpoint(const x::debug_instruction &state, const debug_symbols &locations,
+			const position &point, const source_location *source)
+		{
+			const auto [previous, first_instruction] = _previous.try_emplace(state.task, point);
+			const auto same_line = !first_instruction && point.same_line(previous->second);
+			const bool source_break = source && source->offset == state.offset &&
+				(!same_line || state.offset <= previous->second.offset) && matching_breakpoint(*source);
+			previous->second = point;
+			return source_break || (state.offset == x::bytecode_header_size &&
+				(_function_breaks.contains(state.name) || _function_breaks.contains(locations.function_name(state.function, state.name))));
+		}
 
 		bool should_step(const position &point, bool has_source) const
 		{

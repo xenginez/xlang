@@ -46,6 +46,7 @@ namespace x
 		std::function<debug_frame(std::size_t)> frame_at;
 		std::function<bool(std::size_t, debug_slots, std::size_t)> slot_initialized;
 		std::function<debug_value(std::size_t, debug_slots, std::size_t)> slot_at;
+		bool waiting = false;
 	};
 	using debug_hook = std::function<bool(const debug_instruction &)>;
 

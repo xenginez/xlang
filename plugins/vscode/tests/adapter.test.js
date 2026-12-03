@@ -179,6 +179,36 @@ test('VS Code debug adapter launches a precompiled module and can pause a runnin
 	await fs.access(binary);
 });
 
+test('VS Code can pause a waiting VM and inspect its suspended frame', async t => {
+	const { program, client } = await fixture(t, [
+		'import "std.async" as tasks;',
+		'func async main() -> int32 {',
+		'    var answer = 42;',
+		'    await tasks.sleep(1200);',
+		'    return answer;',
+		'}',
+	].join('\n'));
+	await client.launch(program);
+	const { breakpoints } = await client.request('setBreakpoints', { source: { path: program }, breakpoints: [{ line: 4 }] });
+	assert.equal(breakpoints[0].verified, true);
+	await client.request('configurationDone');
+	assert.equal((await client.event('stopped')).body.reason, 'breakpoint');
+	const running = client.messages.length;
+	await client.request('continue', { threadId: 1 });
+	await new Promise(resolve => setTimeout(resolve, 100));
+	await client.request('pause', { threadId: 1 });
+	assert.equal((await client.event('stopped', running)).body.reason, 'pause');
+	const frame = await client.frame();
+	assert.equal(frame.name, 'main');
+	assert.equal(frame.line, 4);
+	const locals = (await client.request('scopes', { frameId: frame.id })).scopes[1];
+	const { variables } = await client.request('variables', { variablesReference: locals.variablesReference });
+	assert.equal(variables.find(variable => variable.name === 'answer')?.value, '42');
+	await client.request('continue', { threadId: 1 });
+	assert.equal((await client.event('exited')).body.exitCode, 42);
+	await client.event('terminated');
+});
+
 test('VS Code expands nested values, pages array elements and invalidates references when stepping', async t => {
 	const lines = [
 		'struct Point { x: int32; y: int32; }',

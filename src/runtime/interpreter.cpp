@@ -1667,7 +1667,10 @@ namespace
 				if (_trace)
 					write_trace(frame, offset, instruction);
 				if (_debugger)
-					debug_step(frame, offset, instruction);
+				{
+					frame.debug_pc = offset;
+					debug_task(*_active, instruction);
+				}
 				if (local_operands{_active->stack, frame.stack_base, max_values}.
 					execute(instruction, frame.locals, frame.arguments, frame.pc))
 					continue;
@@ -2046,14 +2049,21 @@ namespace
 			return result;
 		}
 
-		void debug_step(frame &current, int offset, const decoded_instruction &instruction)
+		void notify_debugger(const debug_instruction &state)
 		{
-			current.debug_pc = offset;
 			const std::lock_guard lock(_debugger->mutex);
-			if (_debugger->stopped)
+			if (_debugger->stopped || !_debugger->hook(state))
+			{
+				_debugger->stopped = true;
 				throw debugger_stopped{};
+			}
+		}
+
+		void debug_task(const task_storage &task, const decoded_instruction &instruction, bool waiting = false)
+		{
+			const auto &current = task.frames.back();
 			const auto frame_at_depth = [&](std::size_t depth) -> const frame & {
-				const auto *stack = &_active->frames;
+				const auto *stack = &task.frames;
 				for (auto caller = _foreign_callback_callers.rbegin(); depth >= stack->size() &&
 					caller != _foreign_callback_callers.rend(); ++caller)
 				{
@@ -2065,7 +2075,7 @@ namespace
 				}
 				return stack->at(stack->size() - 1 - depth);
 			};
-			auto depth = _active->frames.size();
+			auto depth = task.frames.size();
 			for (const auto *caller : _foreign_callback_callers)
 				if (caller)
 					depth += caller->frames.size();
@@ -2087,12 +2097,23 @@ namespace
 				return describe_debug_value(slot_at(depth, kind, slot));
 			};
 			const auto index = static_cast<std::size_t>(current.target - _functions.data());
-			if (!_debugger->hook({_active->trace_id, depth, index, _function_names[index], static_cast<std::uint32_t>(offset),
-				instruction, current.image ? current.image : _debug_image, frame_at, initialized, describe}))
-			{
-				_debugger->stopped = true;
-				throw debugger_stopped{};
-			}
+			notify_debugger({task.trace_id, depth, index, _function_names[index], static_cast<std::uint32_t>(current.debug_pc),
+				instruction, current.image ? current.image : _debug_image, frame_at, initialized, describe, waiting});
+		}
+
+		void debug_wait()
+		{
+			const task_storage *task = nullptr;
+			for (const auto *pending : _pending_tasks)
+				if (!pending->frames.empty() && (!task || pending->trace_id > task->trace_id))
+					task = pending;
+
+			// A waiting VM has no instruction to execute. Retain the last frame location for inspection.
+			const decoded_instruction idle{};
+			if (task)
+				debug_task(*task, idle, true);
+			else
+				notify_debugger({0, 0, 0, {}, 0, idle, _debug_image, {}, {}, {}, true});
 		}
 
 		std::optional<foreign_type> foreign_abi_type(const value_type &type, bool parameter,
@@ -3115,6 +3136,8 @@ namespace
 
 		void wait_for_pending_work()
 		{
+			if (_debugger)
+				debug_wait();
 			using clock = std::chrono::steady_clock;
 			const bool files = !_file_tasks.empty();
 			const bool sockets = !_socket_tasks.empty();
