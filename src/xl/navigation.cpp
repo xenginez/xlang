@@ -36,6 +36,11 @@ namespace
 		return lowercase(xl::path_name(path.extension())) == ".x";
 	}
 
+	bool ignored_project_entry(const std::filesystem::path &name)
+	{
+		return name == ".git" || name == "build" || name == "node_modules" || name == "3rd" || name == "install";
+	}
+
 	bool interpolation_mentions(const x::token &token, std::string_view name)
 	{
 		if (token.is_identifier())
@@ -213,12 +218,17 @@ bool xl::workspace::close(std::string_view uri)
 
 bool xl::workspace::invalidate_document(std::string_view uri, const std::optional<std::filesystem::path> &path)
 {
-	std::erase_if(_source_index, [&](const auto &entry) {
-		return entry.first == uri || (path && _path(entry.first) == path);
-	});
+	const auto canonical_uri = path ? file_uri(*path) : std::string(uri);
+	_source_index.erase(std::string(uri));
+	_source_index.erase(canonical_uri);
+	if (path)
+		for (const auto &[opened_uri, opened_path] : _paths)
+			if (opened_path == *path)
+				_source_index.erase(opened_uri);
+
 	bool dependent = false;
 	std::erase_if(_analyses, [&](const auto &entry) {
-		if (entry.first == uri)
+		if (entry.first == uri || entry.first == canonical_uri)
 			return true;
 		const bool affected = path && entry.second.dependencies.contains(*path);
 		dependent |= affected;
@@ -227,6 +237,52 @@ bool xl::workspace::invalidate_document(std::string_view uri, const std::optiona
 	if (path)
 		_disk.erase(*path);
 	return dependent;
+}
+
+void xl::workspace::save(std::string_view uri)
+{
+	const auto path = _path(uri);
+	if (!_project_paths || !path || !workspace_file(*path) || _project_paths->contains(*path))
+		return;
+	for (const auto &[folder_uri, folder] : folders)
+	{
+		const auto relative = path->lexically_relative(folder);
+		if (!relative.empty() && std::ranges::none_of(relative, [](const auto &part) {
+			return part == ".." || ignored_project_entry(part);
+		}))
+		{
+			std::error_code error;
+			if (std::filesystem::is_regular_file(*path, error))
+				_project_paths->insert(*path);
+			return;
+		}
+	}
+}
+
+void xl::workspace::disk_changed(std::string_view uri, bool membership_changed)
+{
+	const auto path = _path(uri);
+	if (!path)
+		return;
+	const bool source = workspace_file(*path);
+	if (membership_changed && lowercase(path_name(path->extension())) != ".xmod")
+	{
+		std::error_code error;
+		if (!source || std::filesystem::is_directory(*path, error))
+		{
+			invalidate();
+			return;
+		}
+		_project_paths.reset();
+	}
+	if (!source)
+	{
+		// Binary modules and native headers can change semantic results without changing source names.
+		_analyses.clear();
+		return;
+	}
+	if (!_uris.contains(*path))
+		invalidate_document(uri, path);
 }
 
 void xl::workspace::invalidate()
@@ -687,8 +743,7 @@ std::vector<std::string> xl::workspace::project_sources()
 			for (; !error && it != end; it.increment(error))
 			{
 				const auto &path = it->path();
-				const auto name = path.filename();
-				if (name == ".git" || name == "build" || name == "node_modules" || name == "3rd" || name == "install")
+				if (ignored_project_entry(path.filename()))
 				{
 					it.disable_recursion_pending();
 					continue;

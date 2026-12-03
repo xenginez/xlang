@@ -406,7 +406,22 @@ namespace
 
 		void notification(std::string_view method, const json *params)
 		{
-			if (method == "workspace/didChangeWatchedFiles" || method == "workspace/didChangeConfiguration")
+			if (method == "workspace/didChangeWatchedFiles")
+			{
+				if (!params) throw x::json_error("missing params");
+				std::vector<std::pair<std::string_view, bool>> changes;
+				for (const auto &change : required(*params, "changes").items())
+				{
+					const auto type = unsigned_integer(required(change, "type"));
+					if (type < 1 || type > 3) throw x::json_error("invalid watched file change type");
+					changes.emplace_back(required(change, "uri").string(), type != 2);
+				}
+				for (const auto &[uri, membership_changed] : changes)
+					_workspace.disk_changed(uri, membership_changed);
+				if (!changes.empty()) refresh({}, true);
+				return;
+			}
+			if (method == "workspace/didChangeConfiguration")
 			{
 				_workspace.invalidate();
 				refresh({}, true);
@@ -447,7 +462,7 @@ namespace
 				}
 				else if (method == "textDocument/didSave")
 				{
-					_workspace.invalidate();
+					_workspace.save(uri);
 					refresh({}, true);
 				}
 				else

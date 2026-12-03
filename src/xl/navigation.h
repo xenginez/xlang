@@ -53,6 +53,8 @@ namespace xl
 	public:
 		bool store(std::string_view uri, std::int64_t version, std::string text);
 		bool close(std::string_view uri);
+		void save(std::string_view uri);
+		void disk_changed(std::string_view uri, bool membership_changed);
 		void invalidate();
 		std::shared_ptr<const document> get(std::string_view uri);
 		std::optional<document_view> from_path(std::string_view path);

@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 
 function frame(message) {
 	const body = typeof message === 'string' ? message : JSON.stringify(message);
@@ -365,3 +366,97 @@ try {
 	fs.rmSync(dependencyPath, { force: true });
 	fs.rmdirSync(directory);
 }
+
+async function checkDiskChanges() {
+	const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'xlang-watched-files-'));
+	const providerPath = path.join(folder, 'provider.x');
+	const consumerPath = path.join(folder, 'consumer.x');
+	const savedPath = path.join(folder, 'saved.x');
+	const main = pathToFileURL(path.join(folder, 'main.x')).href;
+	const consumer = pathToFileURL(consumerPath).href;
+	const saved = pathToFileURL(savedPath).href;
+	const source = 'import "./provider.x" as p; func main() -> int32 { return p.answer(); }';
+	const consumerSource = 'import "./provider.x" as p; func fromDisk() -> int32 { return p.answer(); }';
+	const savedSource = 'func savedSource() {}';
+	fs.writeFileSync(providerPath, 'public func answer() -> int32 { return 42; }');
+
+	const child = spawn(process.argv[2], ['--stdio']);
+	const closed = once(child, 'close');
+	const stdout = child.stdout[Symbol.asyncIterator]();
+	const deadline = setTimeout(() => child.kill(), 10000);
+	let stderr = '';
+	child.stderr.on('data', bytes => { stderr += bytes.toString(); });
+	const send = message => child.stdin.write(frame(message));
+	const watch = (file, type) => send(notification('workspace/didChangeWatchedFiles', {
+		changes: [{ uri: pathToFileURL(file).href, type }],
+	}));
+	let pending = Buffer.alloc(0);
+	async function reply(message) {
+		send(message);
+		for (;;) {
+			const split = pending.indexOf('\r\n\r\n');
+			if (split >= 0) {
+				const header = /^Content-Length: (\d+)$/.exec(pending.subarray(0, split).toString());
+				assert.ok(header);
+				const end = split + 4 + Number(header[1]);
+				if (pending.length >= end) {
+					const [result] = decode(pending.subarray(0, end));
+					pending = pending.subarray(end);
+					if (result.id === message.id) {
+						assert.equal(result.error, undefined);
+						return result.result;
+					}
+					continue;
+				}
+			}
+			const bytes = await stdout.next();
+			assert.ok(!bytes.done, stderr || 'Language server exited before replying');
+			pending = Buffer.concat([pending, bytes.value]);
+		}
+	}
+	const references = () => reply(onDocument('refs', 'references', main, {
+		position: position(0, source.indexOf('answer')), context: { includeDeclaration: false },
+	}));
+	const symbols = query => reply(request('symbols', 'workspace/symbol', { query }));
+	try {
+		await reply(request('init', 'initialize', { capabilities: {}, rootUri: pathToFileURL(folder).href }));
+		send(notification('initialized', {}));
+		send(open(main, source));
+		assert.equal((await references()).length, 1);
+		assert.deepEqual(await symbols('savedSource'), []);
+
+		send(open(saved, savedSource));
+		fs.writeFileSync(savedPath, savedSource);
+		send(notification('textDocument/didSave', { textDocument: { uri: saved } }));
+		send(notification('textDocument/didClose', { textDocument: { uri: saved } }));
+		assert.deepEqual((await symbols('savedSource')).map(item => item.location.uri), [saved]);
+
+		fs.writeFileSync(consumerPath, consumerSource);
+		watch(consumerPath, 1);
+		assert.ok((await references()).some(item => item.uri === consumer));
+		fs.writeFileSync(consumerPath, 'func fromDisk() -> int32 { return 7; }');
+		watch(consumerPath, 2);
+		assert.deepEqual((await references()).map(item => item.uri), [main]);
+
+		fs.writeFileSync(providerPath, 'public func different() -> int32 { return 42; }');
+		watch(providerPath, 2);
+		assert.deepEqual(await references(), []);
+		fs.unlinkSync(consumerPath);
+		watch(consumerPath, 3);
+		assert.deepEqual(await symbols('fromDisk'), []);
+		await reply(request('finish', 'shutdown'));
+		send(notification('exit'));
+		child.stdin.end();
+		assert.equal((await closed)[0], 0, stderr);
+	} finally {
+		clearTimeout(deadline);
+		child.kill();
+		for (const file of [providerPath, consumerPath, savedPath]) fs.rmSync(file, { force: true });
+		fs.rmdirSync(folder);
+	}
+}
+
+checkDiskChanges().catch(error => {
+	console.error(error);
+	process.exitCode = 1;
+});
