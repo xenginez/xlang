@@ -23,6 +23,17 @@ namespace x
 		std::size_t locals;
 	};
 	enum class debug_slots { arguments, locals };
+	struct debug_value
+	{
+		std::string text;
+		std::string type;
+		std::string name;
+		const void *identity = nullptr;
+		std::size_t children = 0;
+		bool indexed = false;
+		// Child views are valid only for the duration of the debug hook.
+		std::function<debug_value(std::size_t)> child_at;
+	};
 	struct debug_instruction
 	{
 		std::uint64_t task;
@@ -33,7 +44,8 @@ namespace x
 		const decoded_instruction &instruction;
 		const std::shared_ptr<const module> &replacement;
 		std::function<debug_frame(std::size_t)> frame_at;
-		std::function<std::string(std::size_t, debug_slots, std::size_t)> slot_at;
+		std::function<bool(std::size_t, debug_slots, std::size_t)> slot_initialized;
+		std::function<debug_value(std::size_t, debug_slots, std::size_t)> slot_at;
 	};
 	using debug_hook = std::function<bool(const debug_instruction &)>;
 

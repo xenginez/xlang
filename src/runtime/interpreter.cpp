@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdlib>
@@ -47,6 +48,13 @@ namespace
 	using namespace x;
 	using opcode = bytecode_t;
 	struct debugger_stopped {};
+	struct debug_session
+	{
+		const debug_hook &hook;
+		std::mutex mutex;
+		std::atomic_uint64_t next_task{1};
+		std::atomic_bool stopped{false};
+	};
 	struct array_storage;
 	struct object_storage;
 	struct tuple_storage;
@@ -1304,9 +1312,10 @@ namespace
 	public:
 		interpreter(const module &mod, std::ostream &output, const std::filesystem::path &module_directory,
 			std::ostream *trace = nullptr, std::stop_token worker_stop = {},
-			std::shared_ptr<parallel_worker_budget> worker_budget = {}, const debug_hook *debugger = nullptr)
+			std::shared_ptr<parallel_worker_budget> worker_budget = {}, debug_session *debugger = nullptr,
+			std::shared_ptr<const module> debug_image = {})
 			: _module(mod), _module_directory(module_directory), _output(output), _trace(trace), _debugger(debugger),
-			  _foreign(module_directory), _standard_library(output), _worker_stop(std::move(worker_stop)),
+			  _debug_image(std::move(debug_image)), _foreign(module_directory), _standard_library(output), _worker_stop(std::move(worker_stop)),
 			  _worker_budget(std::move(worker_budget))
 		{
 			if (mod._version != module_version)
@@ -1574,6 +1583,8 @@ namespace
 		{
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			_root = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
+			if (_debugger && _worker_stop.stop_possible())
+				_root->trace_id = _debugger->next_task.fetch_add(1, std::memory_order_relaxed);
 			_root->observed = _worker_stop.stop_possible();
 			_active = _root;
 			_pending_tasks.insert(_root);
@@ -1585,6 +1596,8 @@ namespace
 			std::uint32_t gc_instructions = 0;
 			for (;;)
 			{
+				if (_debugger && _debugger->stopped)
+					throw debugger_stopped{};
 				if (callback && callback->status != task_status::pending)
 					return;
 				if (!callback)
@@ -1653,7 +1666,7 @@ namespace
 				const auto [op, arg, extra, ignored] = instruction;
 				if (_trace)
 					write_trace(frame, offset, instruction);
-				if (_debugger && !callback)
+				if (_debugger)
 					debug_step(frame, offset, instruction);
 				if (local_operands{_active->stack, frame.stack_base, max_values}.
 					execute(instruction, frame.locals, frame.arguments, frame.pc))
@@ -1933,6 +1946,14 @@ namespace
 				invalid("cannot write instruction trace");
 		}
 
+		static std::size_t debug_preview_length(std::string_view text)
+		{
+			auto size = std::min<std::size_t>(160, text.size());
+			while (size < text.size() && size > 0 && (static_cast<unsigned char>(text[size]) & 0xc0) == 0x80)
+				--size;
+			return size;
+		}
+
 		static void write_debug_value(std::ostream &out, const value &item)
 		{
 			if (std::holds_alternative<std::monostate>(item))
@@ -1943,8 +1964,9 @@ namespace
 				out << (*flag ? "true" : "false");
 			else if (const auto *text = std::get_if<string_value>(&item))
 			{
-				out << std::quoted(text->text().substr(0, 160));
-				if (text->text().size() > 160)
+				const auto size = debug_preview_length(text->text());
+				out << std::quoted(text->text().substr(0, size));
+				if (size < text->text().size())
 					out << "...";
 			}
 			else if (const auto *number = std::get_if<floating_value>(&item))
@@ -1957,27 +1979,120 @@ namespace
 				out << "<reference>";
 		}
 
+		debug_value describe_debug_value(const value &item) const
+		{
+			debug_value result;
+			if (!std::holds_alternative<std::monostate>(item))
+			{
+				try { append_type_name(result.type, type_of(item), 0, 160); }
+				catch (const std::runtime_error &) { result.type.clear(); }
+			}
+			const auto &image = current_module();
+			std::span<const value> children;
+			std::span<const std::uint32_t> members;
+			std::span<const module::type_section::struct_type::field> fields;
+			if (const auto *array = std::get_if<array_ref>(&item); array && *array)
+			{
+				children = (*array)->elements.view();
+				result.identity = array->node();
+				result.text = std::format("Array({})", children.size());
+			}
+			else if (const auto *tuple = std::get_if<tuple_ref>(&item); tuple && *tuple)
+			{
+				children = (*tuple)->elements.view();
+				result.identity = tuple->node();
+				if (const auto *record = std::get_if<module::type_section::struct_type>(&image._type.entries[(*tuple)->type_index].info))
+				{
+					fields = record->fields;
+					result.text = std::format("{} ({} fields)", result.type.empty() ? "struct" : result.type, children.size());
+				}
+				else
+					result.text = std::format("Tuple({})", children.size());
+			}
+			else if (const auto *object = std::get_if<object_ref>(&item); object && *object)
+			{
+				members = class_type(image, (*object)->type_index).member_indices;
+				children = (*object)->fields.view().first(members.size());
+				result.identity = object->node();
+				result.text = std::format("{} ({} fields)", result.type.empty() ? "object" : result.type, children.size());
+			}
+			else if (const auto *closure = std::get_if<closure_ref>(&item); closure && *closure)
+			{
+				children = (*closure)->captures.view();
+				result.identity = closure->node();
+				result.text = std::format("Closure({} captures)", children.size());
+			}
+			else
+			{
+				std::ostringstream output;
+				write_debug_value(output, item);
+				result.text = std::move(output).str();
+			}
+			result.children = children.size();
+			result.indexed = members.empty() && fields.empty();
+			if (!children.empty())
+				result.child_at = [this, image = &image, children, members, fields](std::size_t index) {
+					auto child = describe_debug_value(children[index]);
+					if (!members.empty() || !fields.empty())
+					{
+						const auto name = members.empty() ? fields[index].name : image->_member.entries[members[index]].name;
+						const auto &text = image->_string.strings[name];
+						child.name = text.substr(0, debug_preview_length(text));
+					}
+					else
+						child.name = std::format("[{}]", index);
+					return child;
+				};
+			return result;
+		}
+
 		void debug_step(frame &current, int offset, const decoded_instruction &instruction)
 		{
 			current.debug_pc = offset;
-			const auto &stack = _active->frames;
+			const std::lock_guard lock(_debugger->mutex);
+			if (_debugger->stopped)
+				throw debugger_stopped{};
+			const auto frame_at_depth = [&](std::size_t depth) -> const frame & {
+				const auto *stack = &_active->frames;
+				for (auto caller = _foreign_callback_callers.rbegin(); depth >= stack->size() &&
+					caller != _foreign_callback_callers.rend(); ++caller)
+				{
+					depth -= stack->size();
+					if (*caller)
+						stack = &(*caller)->frames;
+					else
+						throw std::out_of_range("invalid debugger frame");
+				}
+				return stack->at(stack->size() - 1 - depth);
+			};
+			auto depth = _active->frames.size();
+			for (const auto *caller : _foreign_callback_callers)
+				if (caller)
+					depth += caller->frames.size();
 			const auto frame_at = [&](std::size_t depth) {
-				const auto &frame = stack.at(stack.size() - 1 - depth);
+				const auto &frame = frame_at_depth(depth);
 				const auto index = static_cast<std::size_t>(frame.target - _functions.data());
 				return debug_frame{index, _function_names[index], static_cast<std::uint32_t>(frame.debug_pc),
-					frame.image, frame.arguments.size(), frame.locals.size()};
+					frame.image ? frame.image : _debug_image, frame.arguments.size(), frame.locals.size()};
 			};
-			const auto slot_at = [&](std::size_t depth, debug_slots kind, std::size_t slot) {
-				const auto &frame = stack.at(stack.size() - 1 - depth);
+			const auto slot_at = [&](std::size_t depth, debug_slots kind, std::size_t slot) -> const value & {
+				const auto &frame = frame_at_depth(depth);
 				const auto &slots = kind == debug_slots::arguments ? frame.arguments : frame.locals;
-				std::ostringstream output;
-				write_debug_value(output, slots.at(slot));
-				return std::move(output).str();
+				return slots.at(slot);
+			};
+			const auto initialized = [&](std::size_t depth, debug_slots kind, std::size_t slot) {
+				return !std::holds_alternative<std::monostate>(slot_at(depth, kind, slot));
+			};
+			const auto describe = [&](std::size_t depth, debug_slots kind, std::size_t slot) {
+				return describe_debug_value(slot_at(depth, kind, slot));
 			};
 			const auto index = static_cast<std::size_t>(current.target - _functions.data());
-			if (!(*_debugger)({_active->trace_id, stack.size(), index, _function_names[index],
-				static_cast<std::uint32_t>(offset), instruction, current.image, frame_at, slot_at}))
+			if (!_debugger->hook({_active->trace_id, depth, index, _function_names[index], static_cast<std::uint32_t>(offset),
+				instruction, current.image ? current.image : _debug_image, frame_at, initialized, describe}))
+			{
+				_debugger->stopped = true;
 				throw debugger_stopped{};
+			}
 		}
 
 		std::optional<foreign_type> foreign_abi_type(const value_type &type, bool parameter,
@@ -2295,12 +2410,12 @@ namespace
 			return text;
 		}
 
-		void append_type_name(std::string &text, const value_type &type, std::size_t depth) const
+		void append_type_name(std::string &text, const value_type &type, std::size_t depth, std::size_t limit = module::max_file_size) const
 		{
 			if (depth >= max_inheritance_depth)
 				invalid("reflected type nesting limit exceeded");
 			const auto append = [&](std::string_view part) {
-				if (part.size() > module::max_file_size - text.size())
+				if (part.size() > limit - text.size())
 					invalid("string allocation limit exceeded");
 				text.append(part);
 			};
@@ -2309,7 +2424,7 @@ namespace
 				{
 					if (i)
 						append(", ");
-					append_type_name(text, read_type(_module, elements[i]), depth + 1);
+					append_type_name(text, read_type(_module, elements[i]), depth + 1, limit);
 				}
 			};
 			if (type.enum_index)
@@ -2322,7 +2437,7 @@ namespace
 				const auto element = read_type(_module, array.type_index);
 				if (element.function_index)
 					append("(");
-				append_type_name(text, element, depth + 1);
+				append_type_name(text, element, depth + 1, limit);
 				append(element.function_index ? ")[]" : "[]");
 			}
 			else if (type.tuple_index)
@@ -2347,7 +2462,7 @@ namespace
 				if (signature.results.empty())
 					append("void");
 				else
-					append_type_name(text, read_type(_module, signature.results.front()), depth + 1);
+					append_type_name(text, read_type(_module, signature.results.front()), depth + 1, limit);
 			}
 			else if (type.task_index)
 			{
@@ -2356,14 +2471,14 @@ namespace
 				if (result == no_module_index)
 					append("void");
 				else
-					append_type_name(text, read_type(_module, result), depth + 1);
+					append_type_name(text, read_type(_module, result), depth + 1, limit);
 				append(">");
 			}
 			else if (type.generator_index)
 			{
 				const auto element = generator_element(_module, *type.generator_index);
 				append("generator<");
-				append_type_name(text, read_type(_module, element), depth + 1);
+				append_type_name(text, read_type(_module, element), depth + 1, limit);
 				append(">");
 			}
 			else if (const auto *integer = integer_format_of(type.base))
@@ -3008,7 +3123,7 @@ namespace
 			const bool instructions = !_instruction_slices.empty();
 			const bool shared = !_shared_tasks.empty();
 			auto deadline = _timers.empty() ? clock::time_point::max() : _timers.begin()->first;
-			if (_worker_stop.stop_possible() || !_process_tasks.empty() || _queued_foreign_callbacks != 0 ||
+			if (_debugger || _worker_stop.stop_possible() || !_process_tasks.empty() || _queued_foreign_callbacks != 0 ||
 				static_cast<int>(files) + static_cast<int>(sockets) + static_cast<int>(http) +
 					static_cast<int>(parallel) + static_cast<int>(instructions) + static_cast<int>(shared) > 1)
 				deadline = std::min(deadline, clock::now() + std::chrono::milliseconds(2));
@@ -3364,15 +3479,21 @@ namespace
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			const auto id = _workers->submit([original = &_module, image = _replacement, directory = _module_directory,
-				budget = _workers->budget(), index, captures = std::move(captures),
+				budget = _workers->budget(), debugger = _debugger, debug_image = _replacement ? _replacement : _debug_image,
+				index, captures = std::move(captures),
 				aggregates = std::move(aggregates)](std::stop_token stop) {
 				worker_output buffer;
 				std::ostream output(&buffer);
 				worker_result result;
 				try
 				{
-					result = interpreter(image ? *image : *original, output, directory, nullptr, std::move(stop), budget)
+					result = interpreter(image ? *image : *original, output, directory, nullptr, std::move(stop), budget,
+						debugger, debug_image)
 						.run_worker(index, captures, aggregates);
+				}
+				catch (const debugger_stopped &)
+				{
+					return worker_result{{std::string(cancellation_message), {}}, true, {}};
 				}
 				catch (const std::runtime_error &error)
 				{
@@ -3602,7 +3723,9 @@ namespace
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *task = keep(std::make_unique<task_storage>(type_index, _task_slots));
 			task->shared_vm = shared_vm;
-			if (_trace || _debugger)
+			if (_debugger)
+				task->trace_id = _debugger->next_task.fetch_add(1, std::memory_order_relaxed);
+			else if (_trace)
 				task->trace_id = _next_trace_id++;
 			task->frames.push_back({&target, target.code, _replacement, 0,
 				{_active->stack.begin() + base, _active->stack.end()}, std::vector<value>(target.local_count)});
@@ -4265,7 +4388,9 @@ namespace
 			prepare_allocation(1, _task_slots, max_values, "task allocation limit exceeded");
 			auto *callback = keep(std::make_unique<task_storage>(no_module_index, _task_slots));
 			callback->observed = true;
-			if (_trace)
+			if (_debugger)
+				callback->trace_id = _active ? _active->trace_id : _debugger->next_task.fetch_add(1, std::memory_order_relaxed);
+			else if (_trace)
 				callback->trace_id = _next_trace_id++;
 			_pending_tasks.insert(callback);
 			_foreign_callback_callers.push_back(_active);
@@ -4356,6 +4481,11 @@ namespace
 			for (const auto &event : _foreign.take_callback_events())
 			{
 				if (event.reply && !event.reply->claim()) continue;
+				if (_debugger && _debugger->stopped)
+				{
+					if (event.reply) event.reply->finish({});
+					continue;
+				}
 				const auto found = std::ranges::find_if(_retained_foreign_callbacks,
 					[&](const auto &entry) { return entry.second.serial == event.serial; });
 				if (found == _retained_foreign_callbacks.end())
@@ -4369,6 +4499,10 @@ namespace
 					auto result = call_foreign_callback(found->second.function, *signature, event.arguments);
 					if (event.reply) event.reply->finish(std::move(result));
 				}
+				catch (const debugger_stopped &)
+				{
+					if (event.reply) event.reply->finish({});
+				}
 				catch (const foreign_callback_exception &failure)
 				{
 					if (event.reply) event.reply->finish({});
@@ -4381,6 +4515,8 @@ namespace
 					throw;
 				}
 			}
+			if (_debugger && _debugger->stopped)
+				throw debugger_stopped{};
 		}
 
 		void call_foreign(const foreign_signature &signature, std::size_t base)
@@ -4840,7 +4976,8 @@ namespace
 		std::filesystem::path _module_directory;
 		std::ostream &_output;
 		std::ostream *_trace;
-		const debug_hook *_debugger;
+		debug_session *_debugger;
+		std::shared_ptr<const module> _debug_image;
 		std::vector<std::string_view> _function_names;
 		std::uint64_t _next_trace_id = 1;
 		foreign_runtime _foreign;
@@ -4929,7 +5066,8 @@ std::int32_t x::debug_execution(const module &mod, std::ostream &output, const d
 {
 	try
 	{
-		return interpreter(mod, output, module_directory, nullptr, {}, {}, &debugger).run();
+		debug_session session{debugger};
+		return interpreter(mod, output, module_directory, nullptr, {}, {}, &session).run();
 	}
 	catch (const debugger_stopped &)
 	{

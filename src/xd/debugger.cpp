@@ -232,10 +232,11 @@ namespace
 					return false;
 			}
 
-			const auto same_line = _previous && point.same_line(*_previous);
+			const auto [previous, first_instruction] = _previous.try_emplace(state.task, point);
+			const auto same_line = !first_instruction && point.same_line(previous->second);
 			const bool source_break = source && source->offset == state.offset &&
-				(!same_line || state.offset <= _previous->offset) && matching_breakpoint(*source);
-			_previous = point;
+				(!same_line || state.offset <= previous->second.offset) && matching_breakpoint(*source);
+			previous->second = point;
 			const bool function_break = state.offset == x::bytecode_header_size &&
 				(_function_breaks.contains(state.name) || _function_breaks.contains(locations.function_name(state.function, state.name)));
 			const bool pause = std::exchange(_pause, false);
@@ -264,6 +265,11 @@ namespace
 	private:
 		enum class mode { running, entry, source, next, out, instruction };
 		enum class command_result { stay, resume, quit };
+		struct stopped_variables
+		{
+			std::map<const void *, std::uint32_t> references;
+			std::map<std::uint32_t, x::debug_value> values;
+		};
 
 		struct position
 		{
@@ -283,8 +289,8 @@ namespace
 		{
 			const bool advanced = !_step_from.line || (has_source && !point.same_line(_step_from));
 			const bool same_task = point.task == _step_from.task;
-			if (_mode == mode::instruction) return true;
-			if (_mode == mode::source) return advanced;
+			if (_mode == mode::instruction) return same_task;
+			if (_mode == mode::source) return same_task && advanced;
 			if (_mode == mode::next) return same_task && point.depth <= _step_from.depth && (_instruction_step || advanced);
 			if (_mode == mode::out) return same_task && point.depth < _step_from.depth && (_instruction_step || advanced);
 			return false;
@@ -347,7 +353,7 @@ namespace
 						for (std::size_t i = 0; i < count; ++i)
 						{
 							const auto [name, value] = variable(state, 0, kind, i, named);
-							std::cerr << name << " = " << value << '\\n';
+							std::cerr << name << " = " << value.text << '\n';
 							printed = true;
 						}
 					}
@@ -375,6 +381,8 @@ namespace
 		bool read_commands(const x::debug_instruction &state, const debug_symbols &locations,
 			const position &point, bool wait, bool stopped)
 		{
+			// Views point into the halted VM and must be released before execution resumes.
+			stopped_variables seen;
 			while (const auto message = _channel.read(wait))
 			{
 				std::uint32_t id = 0;
@@ -383,7 +391,7 @@ namespace
 					const auto request = x::parse_json(*message);
 					id = number(required(request, "id"));
 					std::string body = "{}";
-					const auto result = handle_command(request, state, locations, point, stopped, body);
+					const auto result = handle_command(request, state, locations, point, stopped, seen, body);
 					_channel.send(std::format(R"({{"id":{},"body":{}}})", id, body));
 					if (result != command_result::stay)
 						return result == command_result::resume;
@@ -397,7 +405,7 @@ namespace
 		}
 
 		command_result handle_command(const x::json &request, const x::debug_instruction &state,
-			const debug_symbols &locations, const position &point, bool stopped, std::string &body)
+			const debug_symbols &locations, const position &point, bool stopped, stopped_variables &seen, std::string &body)
 		{
 			const auto &command = required(request, "command").string();
 			if (command == "quit")
@@ -421,7 +429,7 @@ namespace
 				if (command == "stack")
 					body = stack(state, number(required(request, "start")), number(required(request, "count")));
 				else if (command == "variables")
-					body = variables(state, request);
+					body = variables(state, request, seen);
 				else
 				{
 					if (command == "continue") _mode = mode::running;
@@ -516,7 +524,7 @@ namespace
 				{
 					if (slot.index >= limit)
 						throw std::runtime_error("debug variable slot is out of range");
-					if (state.slot_at(depth, kind, slot.index) != "<unset>")
+					if (state.slot_initialized(depth, kind, slot.index))
 						result.push_back(slot);
 				}
 				return result;
@@ -528,7 +536,7 @@ namespace
 			return names ? names->size() : kind == x::debug_slots::arguments ? frame.arguments : frame.locals;
 		}
 
-		static std::pair<std::string, std::string> variable(const x::debug_instruction &state, std::size_t depth,
+		static std::pair<std::string, x::debug_value> variable(const x::debug_instruction &state, std::size_t depth,
 			x::debug_slots kind, std::size_t index, const variable_list &names)
 		{
 			if (!names)
@@ -569,27 +577,71 @@ namespace
 			return result + "]}";
 		}
 
-		std::string variables(const x::debug_instruction &state, const x::json &request) const
+		void append_variable(std::string &output, std::string_view name, const x::debug_value &value, stopped_variables &seen)
 		{
+			if (output.back() != '[')
+				output += ',';
+			output += std::format(R"({{"name":{},"value":{})", x::quote_json(name), x::quote_json(value.text));
+			if (!value.type.empty())
+				output += ",\"type\":" + x::quote_json(value.type);
+			if (value.children != 0)
+			{
+				auto found = seen.references.find(value.identity);
+				if (found == seen.references.end())
+				{
+					if (_next_variable_reference == UINT32_MAX)
+						throw x::json_error("debug variable reference limit exceeded");
+					found = seen.references.emplace(value.identity, ++_next_variable_reference).first;
+					seen.values.emplace(found->second, value);
+				}
+				output += std::format(R"(,"reference":{},"{}":{})", found->second,
+					value.indexed ? "indexedVariables" : "namedVariables", value.children);
+			}
+			output += '}';
+		}
+
+		std::string variables(const x::debug_instruction &state, const x::json &request, stopped_variables &seen)
+		{
+			const auto start = static_cast<std::size_t>(number(required(request, "start")));
+			const auto requested_count = number(required(request, "count"));
+			const auto count = std::min<std::size_t>(requested_count ? requested_count : 4096, 4096);
+			const auto *requested_filter = request.find("filter");
+			const auto filter = requested_filter ? std::string_view(requested_filter->string()) : std::string_view{};
+			if (requested_filter && filter != "named" && filter != "indexed")
+				throw x::json_error("invalid debug variable filter");
+			const auto end_at = [&](std::size_t total) {
+				return start < total ? start + std::min(count, total - start) : start;
+			};
+			std::string result = R"({"variables":[)";
+			if (const auto *reference = request.find("reference"))
+			{
+				const auto parent = seen.values.find(number(*reference));
+				if (parent == seen.values.end())
+					throw x::json_error("debug variable reference is no longer available");
+				const auto &value = parent->second;
+				if (filter.empty() || (filter == "indexed") == value.indexed)
+					for (auto i = start, end = end_at(value.children); i < end; ++i)
+					{
+						const auto child = value.child_at(i);
+						append_variable(result, child.name, child, seen);
+					}
+				return result + "]}";
+			}
 			const auto depth = number(required(request, "frame"));
 			if (depth >= state.depth)
 				throw x::json_error("debug stack frame is unavailable");
 			const auto &kind = required(request, "kind").string();
 			if (kind != "arguments" && kind != "locals")
 				throw x::json_error("invalid debug variable scope");
+			if (filter == "indexed")
+				return result + "]}";
 			const auto frame = state.frame_at(depth);
 			const auto scope = kind == "arguments" ? x::debug_slots::arguments : x::debug_slots::locals;
 			const auto names = visible_variables(state, frame, depth, scope);
-			const auto total = variable_count(frame, scope, names);
-			const auto start = static_cast<std::size_t>(number(required(request, "start")));
-			const auto count = std::min<std::size_t>(number(required(request, "count")), 4096);
-			const auto end = std::min(total, start + (count ? count : 4096));
-			std::string result = R"({"variables":[)";
-			for (auto i = start; i < end; ++i)
+			for (auto i = start, end = end_at(variable_count(frame, scope, names)); i < end; ++i)
 			{
-				if (i != start) result += ',';
 				const auto [name, value] = variable(state, depth, scope, i, names);
-				result += std::format(R"({{"name":{},"value":{}}})", x::quote_json(name), x::quote_json(value));
+				append_variable(result, name, value, seen);
 			}
 			return result + "]}";
 		}
@@ -654,7 +706,7 @@ namespace
 		std::map<std::string, std::filesystem::path, std::less<>> _paths;
 		std::map<std::filesystem::path, std::set<std::uint32_t>> _source_breaks;
 		std::set<std::string, std::less<>> _function_breaks;
-		std::optional<position> _previous;
+		std::map<std::uint64_t, position> _previous;
 		position _step_from{};
 		mode _mode = mode::instruction;
 		debug_channel _channel;
@@ -663,6 +715,7 @@ namespace
 		bool _pause = false;
 		bool _instruction_step = false;
 		unsigned _instructions = 0;
+		std::uint32_t _next_variable_reference = 0;
 	};
 
 	class program_input

@@ -23,10 +23,13 @@ class XlangDebugSession extends DebugSession {
 		this.frameHandles = new Map();
 		this.frames = new Map();
 		this.scopes = new Map();
+		this.variableHandles = new Map();
 		this.nextHandle = 1;
+		this.stopVersion = 0;
 	}
 
-	initializeRequest(response) {
+	initializeRequest(response, args) {
+		this.variableTypes = Boolean(args?.supportsVariableType);
 		response.body = {
 			supportsConfigurationDoneRequest: true,
 			supportsFunctionBreakpoints: true,
@@ -207,7 +210,11 @@ class XlangDebugSession extends DebugSession {
 
 	async stackTraceRequest(response, args) {
 		try {
+			const version = this.stopVersion;
 			const result = await this.xd.request('stack', { start: args.startFrame ?? 0, count: args.levels ?? 0 });
+			if (version !== this.stopVersion) {
+				throw new Error('The debug stack is no longer available.');
+			}
 			response.body = {
 				totalFrames: result.total,
 				stackFrames: result.frames.map(frame => this.stackFrame(frame)),
@@ -253,14 +260,32 @@ class XlangDebugSession extends DebugSession {
 		try {
 			const scope = this.scopes.get(args.variablesReference);
 			if (!scope) {
-				throw new Error('The variable scope is no longer available.');
+				throw new Error('The debug variable is no longer available.');
 			}
-			const { variables } = await this.xd.request('variables', { ...scope, start: args.start ?? 0, count: args.count ?? 0 });
-			response.body = { variables: variables.map(variable => ({ ...variable, variablesReference: 0 })) };
+			const { variables } = await this.xd.request('variables', {
+				...scope, filter: args.filter, start: args.start ?? 0, count: args.count ?? 0,
+			});
+			if (this.scopes.get(args.variablesReference) !== scope) {
+				throw new Error('The debug variable is no longer available.');
+			}
+			response.body = { variables: variables.map(({ reference, type, ...variable }) => ({
+				...variable, ...(this.variableTypes && type ? { type } : {}),
+				variablesReference: reference ? this.variableHandle(reference) : 0,
+			})) };
 			this.sendResponse(response);
 		} catch (error) {
 			this.fail(response, error);
 		}
+	}
+
+	variableHandle(reference) {
+		let handle = this.variableHandles.get(reference);
+		if (!handle) {
+			handle = this.nextHandle++;
+			this.variableHandles.set(reference, handle);
+			this.scopes.set(handle, { reference });
+		}
+		return handle;
 	}
 
 	continueRequest(response, args) { return this.resume(response, 'continue', args); }
@@ -312,9 +337,11 @@ class XlangDebugSession extends DebugSession {
 	}
 
 	clearHandles() {
+		++this.stopVersion;
 		this.frameHandles.clear();
 		this.frames.clear();
 		this.scopes.clear();
+		this.variableHandles.clear();
 	}
 
 	fail(response, error) {

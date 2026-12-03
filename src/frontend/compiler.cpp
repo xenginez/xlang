@@ -87,7 +87,9 @@ std::optional<x::compiled_module> x::compile_source(const std::filesystem::path 
 	{
 		const auto hir = generate_hir(sources, options.library, options.entry, directory);
 		const auto mir = generate_mir(*hir);
-		eliminate_nonescaping_aggregates(*mir);
+		// Preserve aggregate locals so the debugger can inspect their values.
+		if (!options.debug_information)
+			eliminate_nonescaping_aggregates(*mir);
 		result.bytecode = generate_bytecode(*mir, options.debug_information);
 		write_library_version(result.bytecode, options.library_version);
 		write_template_source(result.bytecode, sources.front().template_source);

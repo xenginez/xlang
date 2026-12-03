@@ -62,6 +62,73 @@ endif()
 run(0 empty "" "${XC}" --library deps/math.x)
 file(WRITE "${work}/legacy" "break add\ncontinue\nlocals\nquit\n")
 run(0 legacy "" "${XD}" debug program.xmod)
-if(NOT debug_output MATCHES "arg\\[0\\] = 40")
+if(NOT debug_output MATCHES "arg\\[0\\] = 40\n")
 	message(FATAL_ERROR "Legacy argument slot was unavailable:\n${debug_output}")
+endif()
+
+file(WRITE "${work}/worker.x" [=[import "std.threading" as threading;
+func workerResult(input: int32) -> int32 {
+	var answer = input + 2;
+	return answer;
+}
+func async main() -> int32 {
+	var pending = threading.spawn<int32>(func() -> int32 { return workerResult(40); });
+	return await pending;
+}
+]=])
+run(0 empty "" "${XC}" --debug worker.x)
+file(WRITE "${work}/worker-commands" "break worker.x:3\ncontinue\nbacktrace\nlocals\nstep\nlocals\ncontinue\n")
+run(42 worker-commands "" "${XD}" debug worker.xmod)
+if(NOT debug_output MATCHES "worker.x:3:[0-9]+ task=[1-9][0-9]* .* workerResult " OR
+	NOT debug_output MATCHES "#0 fn=#[0-9]+ workerResult" OR NOT debug_output MATCHES "input = 40" OR
+	NOT debug_output MATCHES "answer = 42")
+	message(FATAL_ERROR "Worker source breakpoint, stack or step failed:\n${debug_output}")
+endif()
+file(WRITE "${work}/worker-quit" "break worker.x:3\ncontinue\nquit\n")
+run(0 worker-quit "" "${XD}" debug worker.xmod)
+
+if(FIXTURE)
+	get_filename_component(fixture_name "${FIXTURE}" NAME)
+	file(COPY "${FIXTURE}" DESTINATION "${work}")
+	set(callback_source [=[import "./@fixture_name@", type=dynamic as native;
+import "std.ffi" as ffi;
+[extern="native.store_callback"] func store(callback: cptr);
+[extern="native.invoke_stored"] func invoke(input: int32) -> int32;
+[extern="native.call_result_on_thread"] [threaded] func invokeOnThread(callback: cptr, input: int32) -> int32;
+func directCallback(input: int32) -> int32 {
+	var answer = input + 1;
+	return answer;
+}
+func queuedCallback(input: int32, borrowed: cptr) -> int32 {
+	var answer = input + 1;
+	return answer;
+}
+func main() -> int32 {
+	var direct = ffi.retain(directCallback);
+	defer { store(null); ffi.release(direct); }
+	store(direct);
+	var first = invoke(19);
+	var queued = ffi.retainSynchronous(queuedCallback, 2000);
+	defer { ffi.release(queued); }
+	return first + invokeOnThread(queued, 21);
+}
+]=])
+	string(CONFIGURE "${callback_source}" callback_source @ONLY)
+	file(WRITE "${work}/callbacks.x" "${callback_source}")
+	run(0 empty "" "${XC}" --debug callbacks.x)
+	file(WRITE "${work}/callback-commands" "break callbacks.x:7\nbreak callbacks.x:11\ncontinue\nbacktrace\nlocals\ncontinue\nbacktrace\nlocals\nstep\nlocals\ncontinue\n")
+	run(42 callback-commands "" "${XD}" debug callbacks.xmod)
+	foreach(pattern IN ITEMS
+		"#0 fn=#[0-9]+ directCallback"
+		"#0 fn=#[0-9]+ queuedCallback"
+		"#1 fn=#[0-9]+ main"
+		"input = 19"
+		"input = 21"
+		"answer = 22")
+		if(NOT debug_output MATCHES "${pattern}")
+			message(FATAL_ERROR "Missing callback debugger output ${pattern}:\n${debug_output}")
+		endif()
+	endforeach()
+	file(WRITE "${work}/callback-quit" "break callbacks.x:11\ncontinue\nquit\n")
+	run(0 callback-quit "" "${XD}" debug callbacks.xmod)
 endif()

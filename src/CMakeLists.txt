@@ -112,12 +112,10 @@ if(BUILD_TESTING)
 		COMMAND ${CMAKE_COMMAND}
 		-DXC=$<TARGET_FILE:xc> -DXD=$<TARGET_FILE:xd> -DX=$<TARGET_FILE:x>
 		-P ${PROJECT_SOURCE_DIR}/tests/instruction_trace.cmake)
-	add_test(NAME xlang.debugger
-		COMMAND ${CMAKE_COMMAND} -DXC=$<TARGET_FILE:xc> -DXD=$<TARGET_FILE:xd>
-		-P ${PROJECT_SOURCE_DIR}/tests/debugger.cmake)
 	if(XLANG_ENABLE_FFI)
 		add_library(xlang_foreign_fixture SHARED ../tests/foreign_fixture.c)
 		target_link_libraries(xlang_foreign_fixture PRIVATE Threads::Threads)
+		set(debugger_fixture -DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture>)
 		add_test(NAME xlang.foreign_calls
 			COMMAND ${CMAKE_COMMAND}
 			-DXC=$<TARGET_FILE:xc> -DX=$<TARGET_FILE:x> -DFIXTURE=$<TARGET_FILE:xlang_foreign_fixture>
@@ -135,6 +133,9 @@ if(BUILD_TESTING)
 			-DC_HEADERS=${XLANG_ENABLE_C_HEADERS}
 			-P ${PROJECT_SOURCE_DIR}/tests/foreign_calls.cmake)
 	endif()
+	add_test(NAME xlang.debugger
+		COMMAND ${CMAKE_COMMAND} -DXC=$<TARGET_FILE:xc> -DXD=$<TARGET_FILE:xd> ${debugger_fixture}
+		-P ${PROJECT_SOURCE_DIR}/tests/debugger.cmake)
 	if(XLANG_ENABLE_JIT)
 		add_test(NAME xlang.jit
 			COMMAND ${CMAKE_COMMAND}

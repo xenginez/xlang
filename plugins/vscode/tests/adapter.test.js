@@ -52,17 +52,22 @@ class Client {
 		return this.wait(message => message.type === 'event' && message.event === name, after);
 	}
 
-	async request(command, args = {}) {
+	reply(command, args = {}) {
 		const seq = ++this.sequence;
 		const reply = this.wait(message => message.type === 'response' && message.request_seq === seq);
 		this.session.handleMessage({ type: 'request', seq, command, arguments: args });
-		const result = await reply;
+		return reply;
+	}
+
+	async request(command, args = {}) {
+		const result = await this.reply(command, args);
 		assert.ok(result.success, command + ': ' + (result.body?.error?.variables?.message ?? result.message));
 		return result.body;
 	}
 
 	async launch(program, options = {}) {
-		const capability = await this.request('initialize', { adapterID: 'xlang', pathFormat: 'path', linesStartAt1: true, columnsStartAt1: true });
+		const capability = await this.request('initialize', { adapterID: 'xlang', pathFormat: 'path',
+			linesStartAt1: true, columnsStartAt1: true, supportsVariableType: true, supportsVariablePaging: true });
 		assert.equal(capability.supportsConfigurationDoneRequest, true);
 		await this.request('launch', { program, ...options });
 		await this.event('initialized');
@@ -172,4 +177,85 @@ test('VS Code debug adapter launches a precompiled module and can pause a runnin
 	await client.request('disconnect');
 	await client.event('terminated');
 	await fs.access(binary);
+});
+
+test('VS Code expands nested values, pages array elements and invalidates references when stepping', async t => {
+	const lines = [
+		'struct Point { x: int32; y: int32; }',
+		'class Parent { public var inherited: int32 = 12; }',
+		'class Node : Parent {',
+		'    public var next: Node = null;',
+		'    public var data: int32[] = [10, 20, 30];',
+		'}',
+		'func main() -> int32 {',
+		'    var node = Node();',
+		'    node.next = node;',
+		'    var alias = node;',
+		'    var pair = (Point(2, 3), node.data);',
+		'    var empty = new int32[](0);',
+		'    var absent: Node = null;',
+		'    var saved = 41;',
+		'    var callback = func([saved]) -> int32 { return saved; };',
+		'    node.data[1] = 90;',
+		'    return callback();',
+		'}',
+	];
+	const { program, client } = await fixture(t, lines.join('\n'));
+	await client.launch(program);
+	const { breakpoints } = await client.request('setBreakpoints', { source: { path: program }, breakpoints: [{ line: 16 }] });
+	assert.equal(breakpoints[0].verified, true);
+	await client.request('configurationDone');
+	assert.equal((await client.event('stopped')).body.reason, 'breakpoint');
+
+	const members = async (variablesReference, page = {}) =>
+		(await client.request('variables', { variablesReference, ...page })).variables;
+	const locals = async () => {
+		const frame = await client.frame();
+		const scopes = (await client.request('scopes', { frameId: frame.id })).scopes;
+		return Object.fromEntries((await members(scopes[1].variablesReference)).map(variable => [variable.name, variable]));
+	};
+	const values = await locals();
+	const { variablesReference: object } = values.node;
+	assert.ok(object > 0);
+	assert.equal(values.node.type, 'Node');
+	assert.equal(values.node.namedVariables, 3);
+	assert.equal(values.alias.variablesReference, object);
+	assert.equal(values.empty.value, 'Array(0)');
+	assert.equal(values.empty.variablesReference, 0);
+	assert.equal(values.absent.value, 'null');
+	assert.equal(values.absent.variablesReference, 0);
+	assert.equal(values.saved.type, 'int32');
+	const fields = Object.fromEntries((await members(object, { filter: 'named' })).map(variable => [variable.name, variable]));
+	assert.equal(fields.inherited.value, '12');
+	assert.equal(fields.next.variablesReference, object);
+	assert.deepEqual(await members(object, { filter: 'indexed' }), []);
+	assert.equal(fields.data.indexedVariables, 3);
+	const array = fields.data.variablesReference;
+	const page = await members(array, { filter: 'indexed', start: 1, count: 1 });
+	assert.deepEqual(page.map(({ name, value }) => ({ name, value })), [{ name: '[1]', value: '20' }]);
+	assert.deepEqual(await members(array, { start: 100, count: 5 }), []);
+	assert.equal(values.pair.indexedVariables, 2);
+	const tuple = await members(values.pair.variablesReference);
+	assert.equal(tuple[1].variablesReference, array);
+	assert.equal(tuple[0].type, 'Point');
+	assert.equal(tuple[0].namedVariables, 2);
+	assert.deepEqual((await members(tuple[0].variablesReference)).map(({ name, value }) => ({ name, value })),
+		[{ name: 'x', value: '2' }, { name: 'y', value: '3' }]);
+	assert.deepEqual((await members(values.callback.variablesReference)).map(({ name, value }) => ({ name, value })),
+		[{ name: '[0]', value: '41' }]);
+
+	const after = client.messages.length;
+	await client.request('next', { threadId: 1 });
+	await client.event('stopped', after);
+	const stale = await client.reply('variables', { variablesReference: array });
+	assert.equal(stale.success, false);
+	assert.match(stale.body.error.variables.message, /no longer available/);
+	const current = await locals();
+	assert.notEqual(current.node.variablesReference, object);
+	const updatedFields = await members(current.node.variablesReference);
+	const updatedArray = updatedFields.find(field => field.name === 'data').variablesReference;
+	assert.equal((await members(updatedArray, { start: 1, count: 1 }))[0].value, '90');
+	await client.request('continue', { threadId: 1 });
+	assert.equal((await client.event('exited')).body.exitCode, 41);
+	await client.event('terminated');
 });
