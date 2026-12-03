@@ -1290,6 +1290,25 @@ func main() -> int32 { return math.answer(); }
 ]=])
 expect_command(0 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_STDLIB_DIR=${work}/stdlib-override" "${XC}" override.x)
 expect_command(42 "^$" "^$" "${CMAKE_COMMAND}" -E env "XLANG_STDLIB_DIR=${work}/absent" "${X}" run override.xmod)
+
+if(CMAKE_HOST_WIN32 OR CMAKE_HOST_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
+	set(installed "${work}/relocated")
+	file(MAKE_DIRECTORY "${installed}/bin" "${installed}/lib/xlang")
+	get_filename_component(compiler_name "${XC}" NAME)
+	file(COPY "${XC}" DESTINATION "${installed}/bin")
+	if(CMAKE_HOST_WIN32)
+		get_filename_component(compiler_dir "${XC}" DIRECTORY)
+		file(GLOB compiler_dlls "${compiler_dir}/*.dll")
+		if(compiler_dlls)
+			file(COPY ${compiler_dlls} DESTINATION "${installed}/bin")
+		endif()
+	endif()
+	file(COPY "${work}/stdlib-override/numeric.x" DESTINATION "${installed}/lib/xlang")
+	expect_command(0 "^$" "^$" "${CMAKE_COMMAND}" -E env --unset=XLANG_STDLIB_DIR
+		"${installed}/bin/${compiler_name}" override.x -o relocated.xmod)
+	expect_command(42 "^$" "^$" "${X}" run relocated.xmod)
+endif()
+
 file(REMOVE "${work}/watch-target")
 file(WRITE "${work}/async-files.x" [=[
 import "std.fs" as fs;
