@@ -69,9 +69,22 @@ namespace xl
 		std::map<std::string, std::filesystem::path, std::less<>> folders;
 
 	private:
+		struct source_index
+		{
+			std::set<std::string, std::less<>> identifiers;
+			bool imports = false;
+		};
+
+		struct reference_search
+		{
+			std::set<site> sites;
+			bool complete = true;
+		};
+
 		analysis inspect(std::string_view uri);
 		std::vector<std::string> project_sources();
-		bool names(std::string_view uri, std::string_view identifier);
+		const source_index &index(std::string_view uri);
+		reference_search find_references(std::string_view uri, const target &value, const std::vector<std::string> &project);
 		std::string rename_project(std::string_view uri, const document &doc, std::size_t offset,
 			const target &value, const std::optional<std::string> &name);
 		bool invalidate_document(std::string_view uri, const std::optional<std::filesystem::path> &path);
@@ -83,7 +96,7 @@ namespace xl
 		std::map<std::filesystem::path, std::shared_ptr<const document>> _disk;
 		std::map<std::string, analysis, std::less<>> _analyses;
 		std::optional<std::set<std::filesystem::path>> _project_paths;
-		std::map<std::string, std::set<std::string, std::less<>>, std::less<>> _identifiers;
+		std::map<std::string, source_index, std::less<>> _source_index;
 	};
 
 	const symbol *declared_symbol(const std::vector<symbol> &symbols, std::size_t offset);

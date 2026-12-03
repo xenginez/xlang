@@ -290,6 +290,42 @@ try {
 		fs.rmSync(consumerPath, { force: true });
 	}
 
+	const scopedPath = path.join(directory, 'scoped');
+	const providerPath = path.join(scopedPath, 'provider.x');
+	const importerPath = path.join(scopedPath, 'importer.x');
+	const externalPath = path.join(directory, 'external.x');
+	const provider = pathToFileURL(providerPath).href;
+	const external = pathToFileURL(externalPath).href;
+	const declarationText = 'public func answer() -> int32 { return 42; }';
+	const externalText = 'import "./scoped/provider.x" as p; public func consume() -> int32 { return p.answer(); }';
+	fs.mkdirSync(scopedPath);
+	try {
+		fs.writeFileSync(providerPath, declarationText);
+		fs.writeFileSync(importerPath, 'import "../external.x" as ext; func main() -> int32 { return ext.consume(); }');
+		fs.writeFileSync(externalPath, externalText);
+		const positionAtName = position(0, declarationText.indexOf('answer'));
+		const boundary = exchange([
+			request('scope-init', 'initialize', { capabilities: {}, rootUri: pathToFileURL(scopedPath).href }),
+			notification('initialized', {}), open(provider, declarationText),
+			onDocument('outside-refs', 'references', provider, { position: positionAtName, context: { includeDeclaration: false } }),
+			onDocument('outside-prepare', 'prepareRename', provider, { position: positionAtName }),
+			onDocument('outside-rename', 'rename', provider, { position: positionAtName, newName: 'calculate' }),
+			open(external, externalText),
+			onDocument('opened-rename', 'rename', provider, { position: positionAtName, newName: 'calculate' }),
+			request('end', 'shutdown'), notification('exit'),
+		]);
+		const outside = location(external, 0, externalText.indexOf('answer'), 'answer');
+		assert.deepEqual(boundary.replies.get('outside-refs').result, [outside]);
+		assert.equal(boundary.replies.get('outside-prepare').result, null);
+		assert.equal(boundary.replies.get('outside-rename').result, null);
+		assert.deepEqual(boundary.replies.get('opened-rename').result.changes[external], [
+			{ range: outside.range, newText: 'calculate' },
+		]);
+	} finally {
+		for (const file of [providerPath, importerPath, externalPath]) fs.rmSync(file, { force: true });
+		fs.rmdirSync(scopedPath);
+	}
+
 	const editSource = 'func main() { var s = "😀"; }';
 	const emoji = editSource.indexOf('😀');
 	const transaction = exchange([

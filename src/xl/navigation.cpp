@@ -213,7 +213,7 @@ bool xl::workspace::close(std::string_view uri)
 
 bool xl::workspace::invalidate_document(std::string_view uri, const std::optional<std::filesystem::path> &path)
 {
-	std::erase_if(_identifiers, [&](const auto &entry) {
+	std::erase_if(_source_index, [&](const auto &entry) {
 		return entry.first == uri || (path && _path(entry.first) == path);
 	});
 	bool dependent = false;
@@ -233,7 +233,7 @@ void xl::workspace::invalidate()
 {
 	_analyses.clear();
 	_disk.clear();
-	_identifiers.clear();
+	_source_index.clear();
 	_project_paths.reset();
 }
 
@@ -483,29 +483,45 @@ std::string xl::workspace::definition(std::string_view uri, const document &doc,
 	return "null";
 }
 
+xl::workspace::reference_search xl::workspace::find_references(std::string_view uri, const target &value,
+	const std::vector<std::string> &project)
+{
+	reference_search result;
+	result.sites.insert(value.declaration);
+	const auto collect = [&](const analysis &checked) {
+		for (const auto &[origin, resolved] : checked.references)
+			if (resolved && resolved->declaration == value.declaration)
+				result.sites.insert(origin);
+	};
+	collect(analyze(uri));
+	const auto declaration_path = x::utf8_path(value.declaration.path);
+	for (const auto &candidate : project)
+	{
+		const auto &source = index(candidate);
+		const bool mentions_name = source.identifiers.contains(value.name);
+		if (!mentions_name && !source.imports && candidate != uri)
+			continue;
+		const auto &checked = analyze(candidate);
+		if (!checked.complete && (mentions_name || checked.dependencies.contains(declaration_path)))
+			result.complete = false;
+		if (candidate != uri)
+			collect(checked);
+	}
+	return result;
+}
+
 std::string xl::workspace::references(std::string_view uri, const document &doc, std::size_t offset,
 	bool include_declaration, bool highlights)
 {
 	const auto value = resolve(uri, doc, offset);
 	if (!value)
 		return "[]";
-	std::set<site> sites;
-	if (include_declaration)
-		sites.insert(value->declaration);
-	const auto collect = [&](const analysis &search) {
-		for (const auto &[origin, resolved] : search.references)
-			if (resolved && resolved->declaration == value->declaration && (include_declaration || origin != value->declaration))
-				sites.insert(origin);
-	};
-	collect(analyze(uri));
-	if (!highlights && !value->local)
-		for (const auto &candidate : project_sources())
-			if (candidate != uri && names(candidate, value->name))
-				collect(analyze(candidate));
+	const auto project = highlights || value->local ? std::vector<std::string>{} : project_sources();
+	const auto found = find_references(uri, *value, project);
 	const auto current = identity(uri);
 	std::vector<std::string> results;
-	for (const auto &origin : sites)
-		if (!highlights || origin.path == current)
+	for (const auto &origin : found.sites)
+		if ((include_declaration || origin != value->declaration) && (!highlights || origin.path == current))
 			if (const auto document = from_path(origin.path))
 			{
 				const auto extent = document->doc->extent_at(origin.line, origin.column);
@@ -574,18 +590,34 @@ std::string xl::workspace::rename_project(std::string_view uri, const document &
 	if (!symbol || symbol->name != value.name || !project_rename_kind(symbol->kind))
 		return "null";
 
-	std::map<std::string, std::set<site>, std::less<>> occurrences;
-	occurrences[declaration->uri].insert(value.declaration);
+	const auto references = find_references(uri, value, project);
+	if (!references.complete)
+		return "null";
+	std::map<std::string, std::string, std::less<>> editable;
+	for (const auto &candidate : project)
+		editable.emplace(identity(candidate), candidate);
+	std::map<std::string, std::vector<span>, std::less<>> occurrences;
+	for (const auto &origin : references.sites)
+	{
+		const auto file = editable.find(origin.path);
+		if (file == editable.end())
+			return "null";
+		const auto source = get(file->second);
+		if (!source)
+			return "null";
+		const auto extent = source->extent_at(origin.line, origin.column);
+		if (source->source.slice(extent) != value.name)
+			return "null";
+		occurrences[file->second].push_back(extent);
+	}
 	for (const auto &candidate : project)
 	{
-		if (!names(candidate, value.name))
+		if (!index(candidate).identifiers.contains(value.name))
 			continue;
 		const auto source = get(candidate);
 		if (!source)
 			return "null";
 		const auto &checked = analyze(candidate);
-		if (!checked.complete)
-			return "null";
 		const auto path = identity(candidate);
 		for (std::size_t i = 0; i < source->tokens.size(); ++i)
 		{
@@ -598,14 +630,8 @@ std::string xl::workspace::rename_project(std::string_view uri, const document &
 			if (origin == value.declaration)
 				continue;
 			const auto resolved = checked.references.find(origin);
-			if (resolved != checked.references.end())
-			{
-				if (!resolved->second)
-					return "null";
-				if (resolved->second->declaration == value.declaration)
-					occurrences[candidate].insert(origin);
-			}
-			else if (!declared_symbol(source->symbols, source->spans[i].begin))
+			if (resolved != checked.references.end() ? !resolved->second :
+				!declared_symbol(source->symbols, source->spans[i].begin))
 				return "null";
 		}
 	}
@@ -618,15 +644,15 @@ std::string xl::workspace::rename_project(std::string_view uri, const document &
 		return R"({"changes":{}})";
 
 	std::vector<std::string> changes;
-	for (const auto &[file, sites] : occurrences)
+	for (const auto &[file, ranges] : occurrences)
 	{
-		if (names(file, *name))
+		if (index(file).identifiers.contains(*name))
 			throw x::json_error("newName already appears in an affected document");
 		const auto source = get(file);
 		std::vector<std::string> edits;
-		for (const auto &origin : sites)
+		for (const auto &range : ranges)
 			edits.push_back(std::format(R"({{"range":{},"newText":{}}})",
-				source->source.range(source->extent_at(origin.line, origin.column)), x::quote_json(*name)));
+				source->source.range(range), x::quote_json(*name)));
 		changes.push_back(std::format("{}:{}", x::quote_json(file), json_array(edits)));
 	}
 	auto result = json_array(changes);
@@ -679,15 +705,18 @@ std::vector<std::string> xl::workspace::project_sources()
 	return results;
 }
 
-bool xl::workspace::names(std::string_view uri, std::string_view identifier)
+const xl::workspace::source_index &xl::workspace::index(std::string_view uri)
 {
-	if (const auto found = _identifiers.find(uri); found != _identifiers.end())
-		return found->second.contains(identifier);
-	std::set<std::string, std::less<>> result;
+	if (const auto found = _source_index.find(uri); found != _source_index.end())
+		return found->second;
+	source_index result;
 	if (const auto doc = get(uri))
 		for (const auto &token : doc->tokens)
-			collect_identifiers(token, result);
-	return _identifiers.emplace(uri, std::move(result)).first->second.contains(identifier);
+		{
+			collect_identifiers(token, result.identifiers);
+			result.imports |= token.is(x::keyword_t::import_);
+		}
+	return _source_index.emplace(uri, std::move(result)).first->second;
 }
 
 std::string xl::workspace::symbols(std::string_view query)
