@@ -38,10 +38,9 @@ std::vector<x::token> x::scanner::tokens(std::string_view path, std::string_view
 		if (spans)
 		{
 			auto end = _pos;
-			if (tokens.back().is_comment() && source.substr(begin, 2) == "//" && source[end - 1] == '\n')
+			if (tokens.back().is_comment() && source.substr(begin, 2) == "//" && (source[end - 1] == '\n' || source[end - 1] == '\r'))
 			{
-				--end;
-				if (source[end - 1] == '\r')
+				if (source[--end] == '\n' && source[end - 1] == '\r')
 					--end;
 			}
 			spans->push_back({begin, end});
@@ -164,7 +163,7 @@ x::scanner::unicode x::scanner::get()
 		}
 	}
 
-	if (ch == U'\n')
+	if (ch == U'\n' || (ch == U'\r' && (_pos == _source.size() || _source[_pos] != '\n')))
 	{
 		_line++;
 		_column = 1;
@@ -363,8 +362,10 @@ x::token x::scanner::scan_comment()
 			unicode ch = get();
 			if (ch == invalid_utf8)
 				return {x::token_t::unknown, "invalid UTF-8 in comment", _path, start_line, start_column};
-			if (ch == U'\n')
+			if (ch == U'\n' || ch == U'\r')
 			{
+				if (ch == U'\r' && peek() == U'\n')
+					get();
 				break;
 			}
 			push(value, ch);

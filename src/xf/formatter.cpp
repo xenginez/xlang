@@ -84,14 +84,15 @@ namespace
 
 	void append_line_breaks(std::string &output, std::string_view gap)
 	{
-		for (auto line = gap.find('\n'); line != std::string_view::npos; line = gap.find('\n'))
+		for (auto line = gap.find_first_of("\r\n"); line != std::string_view::npos; line = gap.find_first_of("\r\n"))
 		{
-			output += line != 0 && gap[line - 1] == '\r' ? "\r\n" : "\n";
-			gap.remove_prefix(line + 1);
+			const auto width = gap.substr(line).starts_with("\r\n") ? 2 : 1;
+			output += gap.substr(line, width);
+			gap.remove_prefix(line + width);
 		}
 	}
 
-	std::string apply_layout(const lexical_source &input, bool inline_spaces)
+	std::string apply_layout(const lexical_source &input, bool inline_spaces, std::string_view indentation)
 	{
 		std::string output;
 		output.reserve(input.source.size());
@@ -105,16 +106,18 @@ namespace
 			const auto gap = input.source.substr(previous_end, begin - previous_end);
 			if (is_closer(text) && depth != 0)
 				--depth;
-			if (index == 0 || gap.find('\n') != std::string_view::npos)
+			if (index == 0 || gap.find_first_of("\r\n") != std::string_view::npos)
 			{
 				append_line_breaks(output, gap);
 				auto indent = depth;
 				for (auto next = index + 1; is_closer(text) && indent != 0 && next < count &&
 					input.tokens[next].line() == input.tokens[index].line() && is_closer(input.spelling(next)); ++next)
 					--indent;
-				if (output.size() > module::max_file_size || indent > module::max_file_size - output.size())
+				if (output.size() > module::max_file_size ||
+					(!indentation.empty() && indent > (module::max_file_size - output.size()) / indentation.size()))
 					throw std::runtime_error("formatted file exceeds 16 MiB");
-				output.append(indent, '\t');
+				for (std::size_t level = 0; level < indent; ++level)
+					output += indentation;
 			}
 			else if (!inline_spaces)
 				output += gap;
@@ -129,8 +132,11 @@ namespace
 		}
 		if (count != 0)
 		{
-			const auto newline = input.source.find('\n');
-			output += newline != std::string_view::npos && newline != 0 && input.source[newline - 1] == '\r' ? "\r\n" : "\n";
+			const auto newline = input.source.find_first_of("\r\n");
+			if (newline == std::string_view::npos)
+				output += '\n';
+			else
+				output += input.source.substr(newline, input.source.substr(newline).starts_with("\r\n") ? 2 : 1);
 		}
 		return output;
 	}
@@ -146,7 +152,7 @@ namespace
 	}
 }
 
-std::string x::format_source(std::string_view path, std::string_view source)
+std::string x::format_source(std::string_view path, std::string_view source, std::string_view indentation)
 {
 	const auto has_bom = source.starts_with(bom);
 	if (has_bom)
@@ -155,10 +161,10 @@ std::string x::format_source(std::string_view path, std::string_view source)
 	for (const auto &token : input.tokens)
 		if (token.is(token_t::unknown))
 			throw std::runtime_error(std::format("{}({}:{}): {}", path, token.line(), token.column(), token.value()));
-	auto output = apply_layout(input, true);
+	auto output = apply_layout(input, true, indentation);
 	if (!same_tokens(input, lexical_source(path, output)))
 	{
-		output = apply_layout(input, false);
+		output = apply_layout(input, false, indentation);
 		if (!same_tokens(input, lexical_source(path, output)))
 			throw std::runtime_error("formatting would change the token stream");
 	}

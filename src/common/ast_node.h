@@ -243,6 +243,8 @@ namespace x
 	public:
 		parameter_node(size_t line, size_t column) : ast_node(x::astnode_t::parameter_node, line, column) {}
 		std::string name;
+		size_t name_line = 0;
+		size_t name_column = 0;
 		std::shared_ptr<x::type_node> type;
 		void accept(ast_visitor &visitor) override;
 	};
@@ -253,6 +255,12 @@ namespace x
 		declaration(x::astnode_t type_node, size_t line, size_t column) : ast_node(type_node, line, column) {}
 		std::vector<std::shared_ptr<attribute_node>> attributes;
 		access_modifier_t access_modifier;
+		size_t name_line = 0;
+		size_t name_column = 0;
+		size_t start_line = 0;
+		size_t start_column = 0;
+		size_t end_line = 0;
+		size_t end_column = 0;
 	};
 
 	class using_node : public declaration
@@ -313,8 +321,6 @@ namespace x
 	public:
 		function_declaration(size_t line, size_t column) : declaration(x::astnode_t::function_declaration, line, column) {}
 		std::string name;
-		size_t name_line = 0;
-		size_t name_column = 0;
 		bool is_constructor = false;
 		bool is_generator = false;
 		qualified_t qualifiers = qualified_t::none_;
@@ -401,6 +407,8 @@ namespace x
 	public:
 		local_statement(size_t line, size_t column) : statement(x::astnode_t::local_statement, line, column) {}
 		std::string name;
+		size_t name_line = 0;
+		size_t name_column = 0;
 		bool is_const = false;
 		std::shared_ptr<x::type_node> type;
 		std::shared_ptr<x::expression> initializer;
@@ -680,7 +688,13 @@ namespace x
 		closure_expression(size_t line, size_t column) : expression(x::astnode_t::closure_expression, line, column) {}
 		std::shared_ptr<x::type_node> return_type;
 		std::vector<std::shared_ptr<x::parameter_node>> parameters;
-		std::vector<std::string> capture_list;
+		struct capture
+		{
+			std::string name;
+			std::size_t line;
+			std::size_t column;
+		};
+		std::vector<capture> capture_list;
 		std::shared_ptr<x::ast_node> body;
 		void accept(ast_visitor &visitor) override;
 	};

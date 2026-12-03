@@ -1,27 +1,19 @@
 #include "navigation.h"
 
 #include <algorithm>
-#include <filesystem>
 #include <format>
-#include <optional>
+#include <set>
 
+#include "common/ast_node.h"
 #include "common/hir_node.h"
 #include "common/module_file.h"
 #include "common/tool_json.h"
 #include "frontend/hir_generation.h"
-#include "frontend/scanner.h"
+#include "frontend/source_diagnostic.h"
 #include "frontend/source_module.h"
 
 namespace
 {
-	std::size_t codepoint_bytes(unsigned char lead)
-	{
-		if (lead >= 0xf0 && lead <= 0xf4) return 4;
-		if (lead >= 0xe0 && lead <= 0xef) return 3;
-		if (lead >= 0xc2 && lead <= 0xdf) return 2;
-		return 1;
-	}
-
 	unsigned hex_digit(char digit)
 	{
 		if (digit >= '0' && digit <= '9') return digit - '0';
@@ -30,233 +22,684 @@ namespace
 		return 16;
 	}
 
-	std::optional<std::filesystem::path> file_path(std::string_view uri)
-	try
+	std::string lowercase(std::string_view text)
 	{
-		if (!uri.starts_with("file://"))
-			return {};
-		uri.remove_prefix(7);
-		const auto slash = uri.find('/');
-		if (slash == std::string_view::npos)
-			return {};
-		const auto host = uri.substr(0, slash);
-		uri.remove_prefix(slash);
-		std::string path;
-		if (!host.empty() && host != "localhost")
-		{
-#ifdef _WIN32
-			path = "//" + std::string(host);
-#else
-			return {};
-#endif
-		}
-		for (std::size_t i = 0; i < uri.size(); ++i)
-		{
-			auto ch = uri[i];
-			if (ch == '%')
-			{
-				if (i + 2 >= uri.size())
-					return {};
-				const auto hi = hex_digit(uri[i + 1]);
-				const auto lo = hex_digit(uri[i + 2]);
-				if (hi > 15 || lo > 15)
-					return {};
-				ch = static_cast<char>((hi << 4) | lo);
-				i += 2;
-			}
-			if (ch == '\0')
-				return {};
-			path += ch;
-		}
-#ifdef _WIN32
-		if (path.size() > 2 && path[0] == '/' && path[2] == ':')
-			path.erase(0, 1);
-#endif
-		std::error_code error;
-		const auto result = std::filesystem::weakly_canonical(x::utf8_path(path), error);
-		if (error || !result.is_absolute())
-			return {};
+		std::string result(text);
+		for (auto &ch : result)
+			if (ch >= 'A' && ch <= 'Z')
+				ch += 'a' - 'A';
 		return result;
 	}
-	catch (const std::filesystem::filesystem_error &)
+
+	bool workspace_file(const std::filesystem::path &path)
 	{
-		return {};
+		return lowercase(xl::path_name(path.extension())) == ".x";
 	}
 
-	std::string file_uri(const std::filesystem::path &path)
+	bool interpolation_mentions(const x::token &token, std::string_view name)
 	{
-		const auto text = path.generic_u8string();
-		std::string uri = text.starts_with(u8"//") ? "file:" : text.starts_with(u8"/") ? "file://" : "file:///";
-		constexpr std::string_view hex = "0123456789ABCDEF";
-		for (const auto ch : text)
+		if (token.is_identifier())
+			return token.value() == name;
+		if (token.is(x::token_t::interpolated_string))
+			for (const auto &part : token.interpolation_parts())
+				for (const auto &nested : part.expression)
+					if (interpolation_mentions(nested, name))
+						return true;
+		return false;
+	}
+
+	void collect_identifiers(const x::token &token, std::set<std::string, std::less<>> &names)
+	{
+		if (token.is_identifier())
+			names.emplace(token.value());
+		if (token.is(x::token_t::interpolated_string))
+			for (const auto &part : token.interpolation_parts())
+				for (const auto &nested : part.expression)
+					collect_identifiers(nested, names);
+	}
+
+	bool project_rename_kind(int kind)
+	{
+		switch (kind)
 		{
-			if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-				ch == '/' || ch == ':' || ch == '-' || ch == '_' || ch == '.' || ch == '~')
-				uri += static_cast<char>(ch);
-			else
-			{
-				uri += '%';
-				uri += hex[ch >> 4];
-				uri += hex[ch & 15];
-			}
-		}
-		return uri;
-	}
-
-	struct definition
-	{
-		std::string file;
-		std::size_t line;
-		std::size_t column;
-		std::string name;
-
-		bool operator==(const definition &) const = default;
-	};
-}
-
-xl::source_text::source_text(std::string_view text) : _text(text)
-{
-	if (_text.starts_with("\xef\xbb\xbf"))
-		_text.remove_prefix(3);
-	_lines.push_back(0);
-	for (std::size_t i = 0; i < _text.size(); ++i)
-		if (_text[i] == '\n')
-			_lines.push_back(i + 1);
-}
-
-std::string_view xl::source_text::line_text(std::size_t line) const
-{
-	const auto start = _lines.at(line);
-	const auto end = line + 1 < _lines.size() ? _lines[line + 1] - 1 : _text.size();
-	auto text = _text.substr(start, end - start);
-	if (text.ends_with('\r'))
-		text.remove_suffix(1);
-	return text;
-}
-
-std::size_t xl::source_text::utf16_column(std::size_t line, std::size_t column) const
-{
-	const auto text = line_text(line);
-	std::size_t units = 0;
-	for (std::size_t scalar = 1, offset = 0; scalar < column && offset < text.size(); ++scalar)
-	{
-		const auto width = std::min(text.size() - offset, codepoint_bytes(text[offset]));
-		offset += width;
-		units += width == 4 ? 2 : 1;
-	}
-	return units;
-}
-
-std::size_t xl::source_text::scalar_width(std::size_t line, std::size_t column) const
-{
-	const auto text = line_text(line);
-	std::size_t offset = 0;
-	for (std::size_t scalar = 1; scalar < column && offset < text.size(); ++scalar)
-		offset += std::min(text.size() - offset, codepoint_bytes(text[offset]));
-	return offset == text.size() ? 0 : (codepoint_bytes(text[offset]) == 4 ? 2 : 1);
-}
-
-std::size_t xl::source_text::utf16_length(std::string_view text)
-{
-	std::size_t units = 0;
-	for (std::size_t offset = 0; offset < text.size();)
-	{
-		const auto width = std::min(text.size() - offset, codepoint_bytes(text[offset]));
-		offset += width;
-		units += width == 4 ? 2 : 1;
-	}
-	return units;
-}
-
-std::string xl::find_definition(const open_documents &documents, std::string_view uri,
-	std::size_t line, std::size_t character)
-{
-	const auto opened = documents.find(uri);
-	const auto root = file_path(uri);
-	if (!root || opened == documents.end())
-		return "null";
-	const source_text origin(opened->second.text);
-	if (line >= origin.lines())
-		return "null";
-
-	x::scanner scanner;
-	const auto tokens = scanner.tokens(uri, origin.view());
-	const auto query = std::ranges::find_if(tokens, [&](const auto &token) {
-		if (token.line() != line + 1 || !token.is_identifier())
+		case 5: case 10: case 11: case 12: case 13: case 14: case 23:
+			return true;
+		default:
 			return false;
-		const auto start = origin.utf16_column(line, token.column());
-		return character >= start && character < start + source_text::utf16_length(token.value());
-	});
-	if (query == tokens.end())
-		return "null";
-
-	std::map<std::filesystem::path, open_documents::const_iterator> files;
-	for (auto document = documents.begin(); document != documents.end(); ++document)
-		if (const auto path = file_path(document->first))
-			files.emplace(*path, document);
-	const x::source_overlay overlay = [&](const auto &path) -> std::optional<std::string_view> {
-		if (const auto found = files.find(path); found != files.end())
-			return found->second->second.text;
-		return {};
-	};
-
-	const auto root_text = root->generic_u8string();
-	const std::string root_name(root_text.begin(), root_text.end());
-	std::optional<definition> found;
-	bool ambiguous = false;
-	try
-	{
-		x::embedded_libraries embedded;
-		const auto sources = x::load_source_modules(*root, root_name, embedded, nullptr, nullptr, false, nullptr, &overlay);
-		if (!sources.empty())
-		{
-			x::generate_hir(sources, true, {}, root->parent_path(),
-				[&](std::string_view path, std::size_t line, std::size_t column, const x::hir_function &target) {
-					if (path != root_name || line != query->line() || column != query->column())
-						return;
-					definition candidate{target.source_path, target.name_line, target.name_column, std::string(target.name())};
-					if (found && *found != candidate)
-						ambiguous = true;
-					else
-						found = std::move(candidate);
-				});
 		}
 	}
-	catch (const std::runtime_error &)
-	{
-		// A definition found before an unrelated semantic error is still usable.
-	}
-	if (!found || ambiguous)
-		return "null";
 
+	const xl::symbol *unique_declaration(const std::vector<xl::symbol> &symbols, std::size_t offset)
+	{
+		for (const auto &symbol : symbols)
+		{
+			if (symbol.name_span.begin <= offset && offset < symbol.name_span.end &&
+				std::ranges::count(symbols, symbol.name, &xl::symbol::name) == 1)
+				return &symbol;
+			if (symbol.kind == 3 && symbol.extent.begin <= offset && offset < symbol.extent.end)
+				if (const auto *nested = unique_declaration(symbol.children, offset))
+					return nested;
+		}
+		return nullptr;
+	}
+
+	void workspace_symbols(std::vector<std::string> &results, const xl::document &doc, std::string_view uri,
+		const std::vector<xl::symbol> &symbols, std::string_view query, std::string_view parent = {})
+	{
+		for (const auto &symbol : symbols)
+		{
+			if (results.size() >= 256)
+				return;
+			const auto qualified = parent.empty() ? symbol.name : std::format("{}.{}", parent, symbol.name);
+			if (lowercase(qualified).find(query) != std::string::npos)
+				results.push_back(std::format(R"({{"name":{},"kind":{},"location":{},"containerName":{}}})",
+					x::quote_json(symbol.name), symbol.kind, doc.location(uri, symbol.name_span), x::quote_json(parent)));
+			workspace_symbols(results, doc, uri, symbol.children, query, qualified);
+		}
+	}
+}
+
+std::optional<std::filesystem::path> xl::file_path(std::string_view uri)
+try
+{
+	if (!uri.starts_with("file://") || uri.find_first_of("?#") != std::string_view::npos)
+		return {};
+	uri.remove_prefix(7);
+	const auto slash = uri.find('/');
+	if (slash == std::string_view::npos)
+		return {};
+	const auto host = uri.substr(0, slash);
+	uri.remove_prefix(slash);
+	std::string path;
+	if (!host.empty() && lowercase(host) != "localhost")
+	{
+#ifdef _WIN32
+		path = "//" + std::string(host);
+#else
+		return {};
+#endif
+	}
+	for (std::size_t i = 0; i < uri.size(); ++i)
+	{
+		auto ch = uri[i];
+		if (ch == '%')
+		{
+			if (i + 2 >= uri.size())
+				return {};
+			const auto hi = hex_digit(uri[i + 1]);
+			const auto lo = hex_digit(uri[i + 2]);
+			if (hi > 15 || lo > 15)
+				return {};
+			ch = static_cast<char>((hi << 4) | lo);
+			i += 2;
+		}
+		if (ch == '\0')
+			return {};
+		path += ch;
+	}
+#ifdef _WIN32
+	if (path.size() > 2 && path[0] == '/' && path[2] == ':')
+		path.erase(0, 1);
+#endif
+	std::error_code error;
+	const auto result = std::filesystem::weakly_canonical(x::utf8_path(path), error);
+	if (error || !result.is_absolute())
+		return {};
+	return result;
+}
+catch (const std::filesystem::filesystem_error &)
+{
+	return {};
+}
+
+std::string xl::file_uri(const std::filesystem::path &path)
+{
+	const auto text = path.generic_u8string();
+	std::string uri = text.starts_with(u8"//") ? "file:" : text.starts_with(u8"/") ? "file://" : "file:///";
+	constexpr std::string_view hex = "0123456789ABCDEF";
+	for (const auto ch : text)
+	{
+		if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+			ch == '/' || ch == ':' || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+			uri += static_cast<char>(ch);
+		else
+		{
+			uri += '%';
+			uri += hex[ch >> 4];
+			uri += hex[ch & 15];
+		}
+	}
+	return uri;
+}
+
+std::string xl::path_name(const std::filesystem::path &path)
+{
+	const auto text = path.generic_u8string();
+	return {text.begin(), text.end()};
+}
+
+bool xl::workspace::store(std::string_view uri, std::int64_t version, std::string text)
+{
+	auto doc = std::make_shared<document>(uri, version, std::move(text));
+	const auto path = _path(uri);
+	if (path)
+	{
+		_paths.insert_or_assign(std::string(uri), *path);
+		_uris.insert_or_assign(*path, uri);
+	}
+	_opened.insert_or_assign(std::string(uri), std::move(doc));
+	return invalidate_document(uri, path);
+}
+
+bool xl::workspace::close(std::string_view uri)
+{
+	const auto closed = _path(uri);
+	if (const auto found = _paths.find(uri); found != _paths.end())
+	{
+		const auto path = found->second;
+		_uris.erase(path);
+		_paths.erase(found);
+		for (const auto &[other, candidate] : _paths)
+			if (candidate == path)
+			{
+				_uris.emplace(path, other);
+				break;
+			}
+	}
+	if (const auto found = _opened.find(uri); found != _opened.end())
+		_opened.erase(found);
+	return invalidate_document(uri, closed);
+}
+
+bool xl::workspace::invalidate_document(std::string_view uri, const std::optional<std::filesystem::path> &path)
+{
+	std::erase_if(_identifiers, [&](const auto &entry) {
+		return entry.first == uri || (path && _path(entry.first) == path);
+	});
+	bool dependent = false;
+	std::erase_if(_analyses, [&](const auto &entry) {
+		if (entry.first == uri)
+			return true;
+		const bool affected = path && entry.second.dependencies.contains(*path);
+		dependent |= affected;
+		return affected;
+	});
+	if (path)
+		_disk.erase(*path);
+	return dependent;
+}
+
+void xl::workspace::invalidate()
+{
+	_analyses.clear();
+	_disk.clear();
+	_identifiers.clear();
+	_project_paths.reset();
+}
+
+std::optional<std::filesystem::path> xl::workspace::_path(std::string_view uri) const
+{
+	if (const auto found = _paths.find(uri); found != _paths.end())
+		return found->second;
+	return file_path(uri);
+}
+
+std::string xl::workspace::identity(std::string_view uri) const
+{
+	if (const auto path = _path(uri))
+		return path_name(*path);
+	return std::string(uri);
+}
+
+std::shared_ptr<const xl::document> xl::workspace::read(const std::filesystem::path &path)
+try
+{
+	if (const auto found = _uris.find(path); found != _uris.end())
+		return _opened.at(found->second);
+	if (const auto found = _disk.find(path); found != _disk.end())
+		return found->second;
+	std::error_code error;
+	if (!std::filesystem::is_regular_file(path, error))
+		return {};
+	const auto bytes = x::read_file(path);
+	std::string_view text(bytes.empty() ? "" : reinterpret_cast<const char *>(bytes.data()), bytes.size());
+	if (text.starts_with("\xef\xbb\xbf"))
+		text.remove_prefix(3);
+	auto doc = std::make_shared<document>(path_name(path), 0, std::string(text));
+	if (_disk.size() < 64 && bytes.size() < 256 * 1024)
+		_disk.emplace(path, doc);
+	return doc;
+}
+catch (const std::runtime_error &)
+{
+	return {};
+}
+
+std::shared_ptr<const xl::document> xl::workspace::get(std::string_view uri)
+{
+	if (const auto found = _opened.find(uri); found != _opened.end())
+		return found->second;
+	if (const auto path = _path(uri))
+		return read(*path);
+	return {};
+}
+
+std::optional<xl::document_view> xl::workspace::from_path(std::string_view name)
+{
+	if (const auto direct = _opened.find(name); direct != _opened.end())
+		return document_view{direct->first, direct->second};
+	const auto path = x::utf8_path(name);
+	if (!path.is_absolute())
+		return {};
+	if (const auto found = _uris.find(path); found != _uris.end())
+		return document_view{found->second, _opened.at(found->second)};
+	if (auto doc = read(path))
+		return document_view{file_uri(path), std::move(doc)};
+	return {};
+}
+
+const xl::analysis &xl::workspace::analyze(std::string_view uri)
+{
+	if (const auto found = _analyses.find(uri); found != _analyses.end())
+		return found->second;
+	return _analyses.emplace(uri, inspect(uri)).first->second;
+}
+
+xl::analysis xl::workspace::inspect(std::string_view uri)
+{
+	analysis result;
+	const auto doc = get(uri);
+	if (!doc)
+		return result;
+	result.diagnostics = doc->diagnostics;
+	if (!doc->program || !result.diagnostics.empty())
+		return result;
+
+	const auto root = _path(uri);
+	const auto name = identity(uri);
+	const x::source_overlay overlay = [&](const auto &path) -> std::optional<std::string_view> {
+		result.dependencies.insert(path);
+		if (const auto found = _uris.find(path); found != _uris.end())
+			return _opened.at(found->second)->source.text();
+		return {};
+	};
+	std::vector<x::source_module> sources;
+	bool complete = true;
+	const auto record = [&](site origin, target value) {
+		if (origin.line == 0 || value.declaration.line == 0)
+			return;
+		const auto found = result.references.find(origin);
+		if (found == result.references.end())
+			result.references.emplace(std::move(origin), std::move(value));
+		else if (found->second && found->second->declaration != value.declaration)
+			found->second.reset();
+	};
+	const auto report = [&](span where, std::string_view code, std::string_view message) {
+		result.diagnostics.push_back({where, std::string(code), std::string(message)});
+	};
+	std::string_view stage = "import";
 	try
 	{
-		const auto target_file = x::utf8_path(found->file);
-		if (!target_file.is_absolute())
-			return "null";
-		const auto open_target = files.find(target_file);
-		const auto target_uri = open_target == files.end() ? file_uri(target_file) : open_target->second->first;
-		std::vector<std::byte> disk;
-		std::string_view text;
-		if (open_target == files.end())
+		if (root)
 		{
-			disk = x::read_file(target_file);
-			text = {disk.empty() ? "" : reinterpret_cast<const char *>(disk.data()), disk.size()};
+			x::embedded_libraries embedded;
+			sources = x::load_source_modules(*root, name, embedded, nullptr, nullptr, false, nullptr, &overlay);
 		}
 		else
-			text = open_target->second->second.text;
-
-		const source_text target(text);
-		const auto target_line = found->line - 1;
-		if (target_line >= target.lines())
-			return "null";
-		const auto start = target.utf16_column(target_line, found->column);
-		const auto end = start + source_text::utf16_length(found->name);
-		return std::format(R"({{"uri":{},"range":{{"start":{{"line":{},"character":{}}},"end":{{"line":{},"character":{}}}}}}})",
-			x::quote_json(target_uri), target_line, start, target_line, end);
+		{
+			// A file-less editor can analyze declarations without a relative import base.
+			sources.push_back({doc->program});
+			sources.front().unresolved_editor_imports = std::ranges::any_of(doc->program->nodes, [](const auto &node) {
+				const auto *import = dynamic_cast<const x::import_node *>(node.get());
+				return import && import->source != "std.internal" && import->source != "std.async";
+			});
+		}
+		if (sources.empty())
+			return result;
+		for (const auto &[alias, index] : sources.front().dependencies)
+			if (!sources[index].embedded && !sources[index].remote)
+				result.imports.emplace(alias, x::utf8_path(sources[index].program->path()));
+		complete = std::ranges::none_of(sources, &x::source_module::unresolved_editor_imports);
+		stage = "semantic";
+		x::generate_hir(sources, true, {}, root ? root->parent_path() : std::filesystem::path{},
+			[&](std::string_view path, std::size_t line, std::size_t column, const x::hir_function &function) {
+				target value{{function.source_path, function.name_line, function.name_column}, function.name(), "", {}, true};
+				value.detail = function.is_async ? "async func " : "func ";
+				value.detail += function.debug_name.empty() ? function.name() : function.debug_name;
+				value.detail += '(';
+				for (const auto &parameter : function.parameters)
+				{
+					if (!value.parameters.empty())
+						value.detail += ", ";
+					value.parameters.push_back(std::format("{}: {}", parameter->name, parameter->type->name));
+					value.detail += value.parameters.back();
+				}
+				value.detail += ')';
+				if (function.return_type && !function.return_type->is_void())
+					value.detail += " -> " + function.return_type->name;
+				record({std::string(path), line, column}, std::move(value));
+			}, [&](std::string_view path, std::size_t line, std::size_t column, const x::source_symbol &symbol, std::string_view type,
+				const x::source_symbol *nominal_type) {
+				using kind = x::source_symbol_kind;
+				target value{{std::string(symbol.path), symbol.line, symbol.column}, std::string(symbol.name), "", {}, false};
+				value.local = symbol.kind == kind::local || symbol.kind == kind::parameter;
+				value.nominal = symbol.kind == kind::type;
+				value.parameter = symbol.kind == kind::parameter;
+				value.type_name = type;
+				value.detail = value.nominal ? std::format("type {}", type) :
+					std::format("{}{}: {}", value.parameter ? "" : "var ", symbol.name, type);
+				if (nominal_type)
+					value.type_definition = site{std::string(nominal_type->path), nominal_type->line, nominal_type->column};
+				record({std::string(path), line, column}, std::move(value));
+			});
+		result.complete = complete;
 	}
-	catch (const std::runtime_error &)
+	catch (const x::source_diagnostic &problem)
 	{
-		return "null";
+		if (!complete)
+			return result;
+		if (problem.path == name)
+			report(doc->extent_at(problem.line, problem.column), stage, problem.message);
+		else
+		{
+			std::vector<bool> visited(sources.size());
+			const auto reaches = [&](const auto &self, std::size_t index) -> bool {
+				if (visited[index])
+					return false;
+				visited[index] = true;
+				if (sources[index].program->path() == problem.path)
+					return true;
+				return std::ranges::any_of(sources[index].dependencies, [&](const auto &dependency) { return self(self, dependency.second); });
+			};
+			for (const auto &node : doc->program->nodes)
+				if (const auto *import = dynamic_cast<const x::import_node *>(node.get()); import && !sources.empty())
+					if (const auto found = sources.front().dependencies.find(import->alias);
+						found != sources.front().dependencies.end() && reaches(reaches, found->second))
+					{
+						report(doc->extent_at(import->line(), import->column()), stage, problem.what());
+						break;
+					}
+		}
 	}
+	catch (const std::runtime_error &problem)
+	{
+		if (complete)
+			report({0, 0}, stage, problem.what());
+	}
+	return result;
+}
+
+const xl::symbol *xl::declared_symbol(const std::vector<symbol> &symbols, std::size_t offset)
+{
+	for (const auto &symbol : symbols)
+	{
+		if (symbol.name_span.begin <= offset && offset < symbol.name_span.end)
+			return &symbol;
+		if (symbol.extent.begin <= offset && offset < symbol.extent.end)
+			if (const auto *nested = declared_symbol(symbol.children, offset))
+				return nested;
+	}
+	return nullptr;
+}
+
+std::optional<xl::target> xl::workspace::resolve(std::string_view uri, const document &doc, std::size_t offset)
+{
+	const auto index = doc.token_at(offset);
+	if (!index || !doc.tokens[*index].is_identifier())
+		return {};
+	const auto &token = doc.tokens[*index];
+	const site origin{identity(uri), token.line(), token.column()};
+	const auto &observed = analyze(uri).references;
+	if (const auto found = observed.find(origin); found != observed.end())
+		return found->second;
+	for (const auto &[reference, value] : observed)
+		if (value && value->declaration == origin)
+			return value;
+	if (const auto *symbol = declared_symbol(doc.symbols, offset))
+	{
+		const bool function = symbol->kind == 6 || symbol->kind == 9 || symbol->kind == 12 || symbol->kind == 25;
+		target value{origin, symbol->name, function ? "func " + symbol->detail : symbol->name, symbol->parameters, function};
+		value.nominal = symbol->kind == 5 || symbol->kind == 10 || symbol->kind == 11 || symbol->kind == 23 || symbol->kind == 26;
+		if (value.nominal && symbol->kind != 26)
+			value.type_definition = origin;
+		return value;
+	}
+	return {};
+}
+
+std::string xl::workspace::definition(std::string_view uri, const document &doc, std::size_t offset, bool type_definition)
+{
+	const auto value = resolve(uri, doc, offset);
+	if (value && (!type_definition || value->type_definition))
+	{
+		const auto &site = type_definition ? *value->type_definition : value->declaration;
+		if (const auto destination = from_path(site.path))
+		{
+			const auto extent = destination->doc->extent_at(site.line, site.column);
+			if (type_definition || destination->doc->source.slice(extent) == value->name)
+				return destination->doc->location(destination->uri, extent);
+		}
+	}
+	return "null";
+}
+
+std::string xl::workspace::references(std::string_view uri, const document &doc, std::size_t offset,
+	bool include_declaration, bool highlights)
+{
+	const auto value = resolve(uri, doc, offset);
+	if (!value)
+		return "[]";
+	std::set<site> sites;
+	if (include_declaration)
+		sites.insert(value->declaration);
+	const auto collect = [&](const analysis &search) {
+		for (const auto &[origin, resolved] : search.references)
+			if (resolved && resolved->declaration == value->declaration && (include_declaration || origin != value->declaration))
+				sites.insert(origin);
+	};
+	collect(analyze(uri));
+	if (!highlights && !value->local)
+		for (const auto &candidate : project_sources())
+			if (candidate != uri && names(candidate, value->name))
+				collect(analyze(candidate));
+	const auto current = identity(uri);
+	std::vector<std::string> results;
+	for (const auto &origin : sites)
+		if (!highlights || origin.path == current)
+			if (const auto document = from_path(origin.path))
+			{
+				const auto extent = document->doc->extent_at(origin.line, origin.column);
+				if (document->doc->source.slice(extent) != value->name)
+					continue;
+				results.push_back(highlights ? std::format(R"({{"range":{},"kind":1}})", document->doc->source.range(extent)) :
+					document->doc->location(document->uri, extent));
+			}
+	return json_array(results);
+}
+
+std::string xl::workspace::rename(std::string_view uri, const document &doc, std::size_t offset, const std::optional<std::string> &name)
+{
+	const auto &checked = analyze(uri);
+	const auto value = resolve(uri, doc, offset);
+	const auto path = identity(uri);
+	if (!checked.complete || !value || !_opened.contains(uri))
+		return "null";
+	if (name)
+	{
+		const auto tokens = x::scanner().tokens("", *name);
+		if (tokens.size() != 2 || !tokens.front().is_identifier() || tokens.front().value() != *name)
+			throw x::json_error("newName must be an xlang identifier");
+	}
+	if (!value->local)
+		return rename_project(uri, doc, offset, *value, name);
+	if (value->declaration.path != path)
+		return "null";
+	if (name)
+	{
+		if (*name == value->name)
+			return R"({"changes":{}})";
+		if (std::ranges::any_of(doc.tokens, [&](const auto &token) { return interpolation_mentions(token, *name); }))
+			throw x::json_error("newName already appears in this document");
+	}
+	std::vector<std::string> edits;
+	for (std::size_t i = 0; i < doc.tokens.size(); ++i)
+	{
+		const auto &token = doc.tokens[i];
+		if (token.is(x::token_t::interpolated_string) && interpolation_mentions(token, value->name))
+			return "null";
+		if (!token.is_identifier() || doc.spelling(i) != value->name)
+			continue;
+		const site origin{path, token.line(), token.column()};
+		const auto resolved = checked.references.find(origin);
+		if (resolved == checked.references.end() || !resolved->second)
+			return "null";
+		if (name && resolved->second->declaration == value->declaration)
+			edits.push_back(std::format(R"({{"range":{},"newText":{}}})", doc.source.range(doc.spans[i]), x::quote_json(*name)));
+	}
+	if (!name)
+		return std::format(R"({{"range":{},"placeholder":{}}})", doc.source.range(doc.spans[*doc.token_at(offset)]), x::quote_json(value->name));
+	return std::format(R"({{"changes":{{{}:{}}}}})", x::quote_json(uri), json_array(edits));
+}
+
+std::string xl::workspace::rename_project(std::string_view uri, const document &doc, std::size_t offset,
+	const target &value, const std::optional<std::string> &name)
+{
+	const auto project = project_sources();
+	const auto declaration = from_path(value.declaration.path);
+	if (!declaration || !file_path(declaration->uri) || std::ranges::find(project, declaration->uri) == project.end() ||
+		(value.function && value.name == "main"))
+		return "null";
+	const auto extent = declaration->doc->extent_at(value.declaration.line, value.declaration.column);
+	const auto *symbol = unique_declaration(declaration->doc->symbols, extent.begin);
+	if (!symbol || symbol->name != value.name || !project_rename_kind(symbol->kind))
+		return "null";
+
+	std::map<std::string, std::set<site>, std::less<>> occurrences;
+	occurrences[declaration->uri].insert(value.declaration);
+	for (const auto &candidate : project)
+	{
+		if (!names(candidate, value.name))
+			continue;
+		const auto source = get(candidate);
+		if (!source)
+			return "null";
+		const auto &checked = analyze(candidate);
+		if (!checked.complete)
+			return "null";
+		const auto path = identity(candidate);
+		for (std::size_t i = 0; i < source->tokens.size(); ++i)
+		{
+			const auto &token = source->tokens[i];
+			if (!interpolation_mentions(token, value.name))
+				continue;
+			if (!token.is_identifier())
+				return "null";
+			const site origin{path, token.line(), token.column()};
+			if (origin == value.declaration)
+				continue;
+			const auto resolved = checked.references.find(origin);
+			if (resolved != checked.references.end())
+			{
+				if (!resolved->second)
+					return "null";
+				if (resolved->second->declaration == value.declaration)
+					occurrences[candidate].insert(origin);
+			}
+			else if (!declared_symbol(source->symbols, source->spans[i].begin))
+				return "null";
+		}
+	}
+	if (!occurrences.contains(uri))
+		return "null";
+	if (!name)
+		return std::format(R"({{"range":{},"placeholder":{}}})",
+			doc.source.range(doc.spans[*doc.token_at(offset)]), x::quote_json(value.name));
+	if (*name == value.name)
+		return R"({"changes":{}})";
+
+	std::vector<std::string> changes;
+	for (const auto &[file, sites] : occurrences)
+	{
+		if (names(file, *name))
+			throw x::json_error("newName already appears in an affected document");
+		const auto source = get(file);
+		std::vector<std::string> edits;
+		for (const auto &origin : sites)
+			edits.push_back(std::format(R"({{"range":{},"newText":{}}})",
+				source->source.range(source->extent_at(origin.line, origin.column)), x::quote_json(*name)));
+		changes.push_back(std::format("{}:{}", x::quote_json(file), json_array(edits)));
+	}
+	auto result = json_array(changes);
+	result.front() = '{';
+	result.back() = '}';
+	return std::format(R"({{"changes":{}}})", result);
+}
+
+std::string xl::workspace::diagnostics(std::string_view uri)
+{
+	std::vector<std::string> items;
+	if (const auto doc = get(uri))
+		for (const auto &issue : analyze(uri).diagnostics)
+			items.push_back(std::format(R"({{"range":{},"severity":1,"source":"xl","code":{},"message":{}}})",
+				doc->source.range(issue.extent), x::quote_json(issue.code), x::quote_json(issue.message)));
+	return json_array(items);
+}
+
+std::vector<std::string> xl::workspace::project_sources()
+{
+	std::vector<std::string> results;
+	for (const auto &[uri, doc] : _opened)
+		if (const auto path = _path(uri); !path || _uris.at(*path) == uri)
+			results.push_back(uri);
+	if (!_project_paths)
+	{
+		_project_paths.emplace();
+		for (const auto &[uri, root] : folders)
+		{
+			std::error_code error;
+			std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, error), end;
+			for (; !error && it != end; it.increment(error))
+			{
+				const auto &path = it->path();
+				const auto name = path.filename();
+				if (name == ".git" || name == "build" || name == "node_modules" || name == "3rd" || name == "install")
+				{
+					it.disable_recursion_pending();
+					continue;
+				}
+				std::error_code status;
+				if (workspace_file(path) && it->is_regular_file(status) && !it->is_symlink(status))
+					_project_paths->insert(path);
+			}
+		}
+	}
+	for (const auto &path : *_project_paths)
+		if (!_uris.contains(path))
+			results.push_back(file_uri(path));
+	return results;
+}
+
+bool xl::workspace::names(std::string_view uri, std::string_view identifier)
+{
+	if (const auto found = _identifiers.find(uri); found != _identifiers.end())
+		return found->second.contains(identifier);
+	std::set<std::string, std::less<>> result;
+	if (const auto doc = get(uri))
+		for (const auto &token : doc->tokens)
+			collect_identifiers(token, result);
+	return _identifiers.emplace(uri, std::move(result)).first->second.contains(identifier);
+}
+
+std::string xl::workspace::symbols(std::string_view query)
+{
+	const auto filter = lowercase(query);
+	std::vector<std::string> results;
+	for (const auto &uri : project_sources())
+	{
+		if (results.size() >= 256)
+			break;
+		if (const auto doc = get(uri))
+			workspace_symbols(results, *doc, uri, doc->symbols, filter);
+	}
+	return json_array(results);
 }

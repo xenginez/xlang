@@ -21,6 +21,7 @@
 #include "logger.h"
 #include "parser.h"
 #include "remote_source.h"
+#include "source_diagnostic.h"
 #include "scanner.h"
 #include "template_source.h"
 
@@ -395,14 +396,17 @@ namespace
 			{
 				if (token.is(token_t::unknown))
 				{
-					if (!_overlay)
-						logger::log_error("scan", token.value(), {std::string(name), token.line(), token.column()});
+					if (_overlay)
+						throw source_diagnostic(name, token.line(), token.column(), token.value());
+					logger::log_error("scan", token.value(), {std::string(name), token.line(), token.column()});
 					throw diagnostics_reported{};
 				}
 			}
 			std::erase_if(tokens, [](const token &token) { return token.is_comment(); });
 
-			parser parser(_overlay ? parser::error_handler([](const token &, std::string_view) {}) : parser::error_handler{});
+			parser parser(_overlay ? parser::error_handler([](const token &where, std::string_view message) {
+				throw source_diagnostic(where.path(), where.line(), where.column(), message);
+			}) : parser::error_handler{});
 			auto program = std::dynamic_pointer_cast<program_node>(parser.parse(tokens));
 			if (!program)
 				throw diagnostics_reported{};
@@ -595,7 +599,10 @@ namespace
 					if (import->header && import->import_type != import_t::dynamic_ && import->import_type != import_t::static_)
 						throw std::runtime_error("C headers require a dynamic or static library import");
 					if (_overlay && (import->import_type == import_t::package_ || import->source.find("://") != std::string::npos))
+					{
+						_sources[index].unresolved_editor_imports = true;
 						continue;
+					}
 					if (import->import_type == import_t::module_)
 					{
 						const auto remote_binary = remote || import->source.find("://") != std::string::npos;
@@ -672,8 +679,8 @@ namespace
 				}
 				catch (const std::exception &error)
 				{
-					throw std::runtime_error(std::format("{}({}:{}): import '{}': {}",
-						name, import->line(), import->column(), import->source, error.what()));
+					throw source_diagnostic(name, import->line(), import->column(),
+						std::format("import '{}': {}", import->source, error.what()));
 				}
 			}
 		}

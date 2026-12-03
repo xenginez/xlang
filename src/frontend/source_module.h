@@ -41,6 +41,7 @@ namespace x
 		bool remote = false;
 		bool embedded = false;
 		std::string template_source;
+		bool unresolved_editor_imports = false;
 	};
 
 	// Editor buffers take precedence over local files when present.

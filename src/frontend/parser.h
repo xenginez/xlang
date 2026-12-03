@@ -27,7 +27,7 @@ namespace x
 		~parser() = default;
 
 	public:
-		std::shared_ptr<x::ast_node> parse(const std::span<const x::token> &tokens);
+		std::shared_ptr<x::ast_node> parse(const std::span<const x::token> &tokens, bool allow_partial = false);
 
 	private:
 		std::shared_ptr<x::ast_node> parse_program();

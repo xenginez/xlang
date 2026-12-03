@@ -76,12 +76,16 @@ class LanguageServer {
 		const scope = folder?.uri ?? this.uri;
 		try {
 			const executable = findTool('xl', vscode.workspace.getConfiguration('xlang', scope).get('xlPath'), folder?.uri.fsPath);
+			this.watcher = vscode.workspace.createFileSystemWatcher('**/*.{x,xmod}');
 			this.client = new LanguageClient('xlang', 'xlang Language Server',
 				{ command: executable, args: ['--stdio'], options: { cwd: folder?.uri.fsPath } },
 				{ documentSelector: [{ scheme: 'file', language: 'xlang' }, { scheme: 'untitled', language: 'xlang' }],
+					synchronize: { fileEvents: this.watcher },
 					outputChannel: this.output });
 			await this.client.start();
 		} catch (error) {
+			this.watcher?.dispose();
+			this.watcher = undefined;
 			this.output.appendLine(error.message);
 			if (!this.disposed) {
 				void vscode.window.showWarningMessage('xlang language server: ' + error.message);
@@ -94,10 +98,15 @@ class LanguageServer {
 	}
 
 	async stopClient() {
-		if (this.client) {
-			const client = this.client;
-			this.client = undefined;
-			await client.dispose();
+		try {
+			if (this.client) {
+				const client = this.client;
+				this.client = undefined;
+				await client.dispose();
+			}
+		} finally {
+			this.watcher?.dispose();
+			this.watcher = undefined;
 		}
 	}
 

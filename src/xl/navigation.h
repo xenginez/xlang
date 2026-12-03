@@ -1,40 +1,90 @@
 #pragma once
 
-#include <cstdint>
-#include <map>
-#include <string>
-#include <string_view>
-#include <vector>
+#include "document.h"
+
+#include <filesystem>
+#include <set>
 
 namespace xl
 {
-	struct document
+	std::optional<std::filesystem::path> file_path(std::string_view uri);
+	std::string file_uri(const std::filesystem::path &path);
+	std::string path_name(const std::filesystem::path &path);
+
+	struct site
 	{
-		std::int64_t version;
-		std::string text;
+		std::string path;
+		std::size_t line;
+		std::size_t column;
+		auto operator<=>(const site &) const = default;
 	};
 
-	using open_documents = std::map<std::string, document, std::less<>>;
+	struct target
+	{
+		site declaration;
+		std::string name;
+		std::string detail;
+		std::vector<std::string> parameters;
+		bool function;
+		bool local = false;
+		bool nominal = false;
+		bool parameter = false;
+		std::optional<site> type_definition;
+		std::string type_name;
+	};
 
-	class source_text
+	struct analysis
+	{
+		std::map<site, std::optional<target>> references;
+		std::map<std::string, std::filesystem::path, std::less<>> imports;
+		std::set<std::filesystem::path> dependencies;
+		std::vector<diagnostic> diagnostics;
+		bool complete = false;
+	};
+
+	struct document_view
+	{
+		std::string uri;
+		std::shared_ptr<const document> doc;
+	};
+
+	class workspace
 	{
 	public:
-		explicit source_text(std::string_view text);
+		bool store(std::string_view uri, std::int64_t version, std::string text);
+		bool close(std::string_view uri);
+		void invalidate();
+		std::shared_ptr<const document> get(std::string_view uri);
+		std::optional<document_view> from_path(std::string_view path);
+		std::string identity(std::string_view uri) const;
+		const analysis &analyze(std::string_view uri);
+		std::optional<target> resolve(std::string_view uri, const document &doc, std::size_t offset);
+		std::string definition(std::string_view uri, const document &doc, std::size_t offset, bool type_definition = false);
+		std::string references(std::string_view uri, const document &doc, std::size_t offset, bool include_declaration, bool highlights);
+		std::string rename(std::string_view uri, const document &doc, std::size_t offset, const std::optional<std::string> &name);
+		std::string diagnostics(std::string_view uri);
+		std::string symbols(std::string_view query);
 
-		std::string_view view() const { return _text; }
-		std::size_t lines() const { return _lines.size(); }
-		std::size_t utf16_column(std::size_t line, std::size_t column) const;
-		std::size_t scalar_width(std::size_t line, std::size_t column) const;
-
-		static std::size_t utf16_length(std::string_view text);
+		const open_documents &opened() const { return _opened; }
+		std::map<std::string, std::filesystem::path, std::less<>> folders;
 
 	private:
-		std::string_view line_text(std::size_t line) const;
-
-		std::string_view _text;
-		std::vector<std::size_t> _lines;
+		analysis inspect(std::string_view uri);
+		std::vector<std::string> project_sources();
+		bool names(std::string_view uri, std::string_view identifier);
+		std::string rename_project(std::string_view uri, const document &doc, std::size_t offset,
+			const target &value, const std::optional<std::string> &name);
+		bool invalidate_document(std::string_view uri, const std::optional<std::filesystem::path> &path);
+		std::optional<std::filesystem::path> _path(std::string_view uri) const;
+		std::shared_ptr<const document> read(const std::filesystem::path &path);
+		open_documents _opened;
+		std::map<std::string, std::filesystem::path, std::less<>> _paths;
+		std::map<std::filesystem::path, std::string> _uris;
+		std::map<std::filesystem::path, std::shared_ptr<const document>> _disk;
+		std::map<std::string, analysis, std::less<>> _analyses;
+		std::optional<std::set<std::filesystem::path>> _project_paths;
+		std::map<std::string, std::set<std::string, std::less<>>, std::less<>> _identifiers;
 	};
 
-	std::string find_definition(const open_documents &documents, std::string_view uri,
-		std::size_t line, std::size_t character);
+	const symbol *declared_symbol(const std::vector<symbol> &symbols, std::size_t offset);
 }

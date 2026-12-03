@@ -45,6 +45,12 @@ exports.run = async function run() {
 	assert.ok(method.some(location => (location.targetUri ?? location.uri).fsPath === source.fsPath &&
 		(location.targetSelectionRange ?? location.range).start.line === 3),
 		'Go to Definition did not resolve the class method.');
+	const hover = await vscode.commands.executeCommand('vscode.executeHoverProvider',
+		source, new vscode.Position(callLine, lines[callLine].indexOf('run(')));
+	assert.ok(hover.some(item => item.contents.some(content => content.value.includes('Runner.run'))),
+		'Hover did not show the resolved method signature.');
+	const symbols = await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', source);
+	assert.ok(symbols.some(item => item.name === 'sample'), 'The document outline did not include the namespace.');
 
 	const messages = [];
 	const tracker = vscode.debug.registerDebugAdapterTrackerFactory('xlang', {
@@ -77,5 +83,5 @@ exports.run = async function run() {
 		await vscode.debug.stopDebugging();
 		tracker.dispose();
 	}
-	console.log('VS Code extension host verified xl diagnostics and xd source debugging.');
+	console.log('VS Code extension host verified xl diagnostics, navigation, hover, outline and xd source debugging.');
 };

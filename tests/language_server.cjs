@@ -44,7 +44,7 @@ const messages = [
 	change(3, 'func main() { return }'),
 	notification('textDocument/didClose', { textDocument: { uri } }),
 	change(4, invalid),
-	{ jsonrpc: '2.0', id: 'unknown', method: 'textDocument/references', params: {} },
+	{ jsonrpc: '2.0', id: 'unknown', method: 'textDocument/unknown', params: {} },
 	{ jsonrpc: '2.0', id: 1, method: 'shutdown' },
 	notification('exit'),
 ];
@@ -57,7 +57,7 @@ const output = decode(run.stdout);
 assert.equal(output.length, 8);
 assert.equal(output[0].error.code, -32700);
 assert.equal(output[1].id, 0);
-assert.equal(output[1].result.capabilities.textDocumentSync.change, 1);
+assert.equal(output[1].result.capabilities.textDocumentSync.change, 2);
 assert.equal(output[1].result.capabilities.definitionProvider, true);
 const publications = output.slice(2, 6);
 for (const message of publications) {
@@ -113,13 +113,30 @@ const definition = (id, name) => ({
 const location = (uri, line, start, name) => ({
 	uri, range: { start: { line, character: start }, end: { line, character: start + name.length } },
 });
+function exchange(requests, status = 0) {
+	const result = spawnSync(process.argv[2], ['--stdio'], { input: Buffer.concat(requests.map(frame)), timeout: 10000 });
+	assert.ifError(result.error);
+	assert.equal(result.status, status, result.stderr.toString());
+	const messages = decode(result.stdout);
+	return { messages, stderr: result.stderr.toString(), replies: new Map(messages.filter(item => 'id' in item).map(item => [item.id, item])) };
+}
+const request = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
+const position = (line, character) => ({ line, character });
+const span = (line, from, to) => ({ start: position(line, from), end: position(line, to) });
+const onDocument = (id, method, uri, params = {}) => request(id, 'textDocument/' + method, { textDocument: { uri }, ...params });
+const changeDocument = (uri, version, ...contentChanges) => notification('textDocument/didChange', {
+	textDocument: { uri, version }, contentChanges,
+});
 try {
 	fs.writeFileSync(dependencyPath, helper);
 	const requests = [
 		messages[1], open(root, source.join('\n')), open(dependency, '\n\n' + helper),
 		definition(10, 'pick'), definition(11, 'value'), definition(12, 'baseline'), definition(13, 'extra'),
 		notification('textDocument/didClose', { textDocument: { uri: dependency } }),
-		definition(14, 'extra'), definition(15, 'emoji'), messages.at(-2), messages.at(-1),
+		definition(14, 'extra'), definition(15, 'emoji'),
+		onDocument(16, 'typeDefinition', root, { position: position(11, source[11].indexOf('box')) }),
+		onDocument(17, 'definition', root, { position: position(10, source[10].indexOf('Counter')) }),
+		messages.at(-2), messages.at(-1),
 	];
 	const result = spawnSync(process.argv[2], ['--stdio'], { input: Buffer.concat(requests.map(frame)), timeout: 10000 });
 	assert.ifError(result.error);
@@ -131,7 +148,183 @@ try {
 	assert.deepEqual(replies.get(12), location(root, 5, source[5].indexOf('baseline'), 'baseline'));
 	assert.deepEqual(replies.get(13), location(dependency, 2, helper.indexOf('extra'), 'extra'));
 	assert.deepEqual(replies.get(14), location(dependency, 0, helper.indexOf('extra'), 'extra'));
-	assert.equal(replies.get(15), null);
+	assert.deepEqual(replies.get(15), location(root, 11, source[11].indexOf('emoji'), 'emoji'));
+	assert.deepEqual(replies.get(16), location(root, 2, source[2].indexOf('Counter'), 'Counter'));
+	assert.deepEqual(replies.get(17), replies.get(16));
+
+	const folder = pathToFileURL(directory).href;
+	const untitled = 'untitled:Untitled-1';
+	const outline = [
+		'import "./helper file.x" as dep;',
+		'/* Comment 😀',
+		'   second line */',
+		'namespace utilities {',
+		'    func sum(a: int32, b: int32) -> int32 {',
+		'        return a + b;',
+		'    }',
+		'}',
+		'func main() -> int32 {',
+		'    var count = dep.extra(4);',
+		'    return utilities.sum(count, 2);',
+		'}',
+	];
+	const call = outline[10].indexOf('sum');
+	const count = outline[10].indexOf('count');
+	const declaration = outline[9].indexOf('count');
+	const signature = outline[10].indexOf(',') + 1;
+	const features = exchange([
+		request('early', 'textDocument/hover', {}),
+		request('init', 'initialize', { capabilities: { textDocument: {
+			documentSymbol: { hierarchicalDocumentSymbolSupport: true }, foldingRange: { lineFoldingOnly: true },
+		} }, workspaceFolders: [{ uri: folder, name: 'test' }] }),
+		notification('initialized', {}),
+		open(root, outline.join('\r\n')),
+		onDocument('hover', 'hover', root, { position: position(10, count) }),
+		onDocument('definition', 'definition', root, { position: position(10, count) }),
+		onDocument('refs', 'references', root, { position: position(10, call), context: { includeDeclaration: true } }),
+		onDocument('highlights', 'documentHighlight', root, { position: position(10, count) }),
+		onDocument('prepare', 'prepareRename', root, { position: position(10, count) }),
+		onDocument('rename', 'rename', root, { position: position(10, count), newName: 'total' }),
+		onDocument('conflict', 'rename', root, { position: position(10, count), newName: 'a' }),
+		onDocument('rename-function', 'prepareRename', root, { position: position(10, call) }),
+		onDocument('hints', 'inlayHint', root, { range: { start: position(9, 0), end: position(10, 0) } }),
+		onDocument('outline', 'documentSymbol', root),
+		request('workspace', 'workspace/symbol', { query: 'extra' }),
+		onDocument('folding', 'foldingRange', root),
+		onDocument('selection', 'selectionRange', root, { positions: [position(10, count)] }),
+		onDocument('link', 'documentLink', root),
+		onDocument('signatures', 'signatureHelp', root, { position: position(10, signature) }),
+		onDocument('completion', 'completion', root, { position: position(9, outline[9].indexOf('extra') + 2) }),
+		onDocument('semantic', 'semanticTokens/full', root),
+		onDocument('semantic-range', 'semanticTokens/range', root, { range: span(10, count, count + 5) }),
+		onDocument('format', 'formatting', root, { options: { tabSize: 2, insertSpaces: true } }),
+		onDocument('format-range', 'rangeFormatting', root, { options: { tabSize: 2, insertSpaces: true }, range: span(4, 0, outline[4].length) }),
+		onDocument('params', 'definition', root, { position: position(-1, 0) }),
+		changeDocument(root, 2, { range: span(10, count, count + 5), text: 'unknown' }),
+		changeDocument(root, 3, { range: span(10, count, count + 7), text: 'count' }),
+		open(dependency, 'public func extra(n: int32) -> int32 { return missing; }'),
+		notification('textDocument/didClose', { textDocument: { uri: dependency } }),
+		open(untitled, '\uFEFFfunc main() { var text = "😀"; }\rfunc helper() {}'),
+		changeDocument(untitled, 2, { range: span(0, 27, 29), text: 'ab' }, { range: span(1, 5, 11), text: 'renamed' }),
+		onDocument('untitled', 'documentSymbol', untitled),
+		request('end', 'shutdown'), request('after', 'workspace/symbol', { query: '' }), notification('exit'),
+	]);
+	assert.equal(features.stderr, '');
+	const item = id => features.replies.get(id).result;
+	assert.equal(features.replies.get('early').error.code, -32002);
+	assert.equal(features.replies.get('params').error.code, -32602);
+	assert.equal(features.replies.get('after').error.code, -32600);
+	assert.equal(item('hover').contents.value, 'var count: int32');
+	assert.deepEqual(item('definition'), location(root, 9, declaration, 'count'));
+	assert.deepEqual(item('refs'), [location(root, 4, outline[4].indexOf('sum'), 'sum'), location(root, 10, call, 'sum')]);
+	assert.deepEqual(item('highlights').map(entry => entry.range), [span(9, declaration, declaration + 5), span(10, count, count + 5)]);
+	assert.deepEqual(item('prepare'), { range: span(10, count, count + 5), placeholder: 'count' });
+	assert.deepEqual(item('rename').changes[root], [span(9, declaration, declaration + 5), span(10, count, count + 5)]
+		.map(range => ({ range, newText: 'total' })));
+	assert.equal(features.replies.get('conflict').error.code, -32602);
+	assert.deepEqual(item('rename-function'), { range: span(10, call, call + 3), placeholder: 'sum' });
+	assert.deepEqual(item('hints'), [{ position: position(9, declaration + 5), kind: 1, label: ': int32' }]);
+	assert.deepEqual(item('outline').map(entry => entry.name), ['utilities', 'main']);
+	assert.equal(item('outline')[0].children[0].name, 'sum');
+	assert.deepEqual(item('outline')[0].children[0].selectionRange, item('refs')[0].range);
+	assert.deepEqual(item('workspace').map(entry => entry.location), [location(dependency, 0, helper.indexOf('extra'), 'extra')]);
+	assert.ok(item('folding').some(entry => entry.kind === 'comment' && entry.startLine === 1 && entry.endLine === 2));
+	assert.ok(item('folding').every(entry => entry.startCharacter === undefined));
+	assert.deepEqual(item('selection')[0].range, span(10, count, count + 5));
+	assert.ok(item('selection')[0].parent);
+	assert.equal(item('link')[0].target, dependency);
+	assert.equal(item('signatures').activeParameter, 1);
+	assert.deepEqual(item('signatures').signatures[0].parameters.map(entry => entry.label), ['a: int32', 'b: int32']);
+	assert.deepEqual(item('completion').items.map(entry => entry.label), ['extra']);
+	assert.ok(item('semantic').data.length > 100);
+	assert.deepEqual(item('semantic-range').data, [10, count, 5, 8, 0]);
+	assert.match(item('format')[0].newText, /\r\n {2}func sum.*\r\n {4}return a \+ b;/);
+	assert.deepEqual(item('format-range'), [{ range: span(4, 2, 4), newText: '' }]);
+	assert.deepEqual(item('untitled').map(entry => entry.name), ['main', 'renamed']);
+	assert.equal(item('untitled')[0].selectionRange.start.character, 6);
+	assert.equal(item('untitled')[1].selectionRange.start.line, 1);
+	const rootPublications = features.messages.filter(message => message.params?.uri === root).map(message => message.params);
+	assert.deepEqual(rootPublications.map(entry => entry.version), [1, 2, 3, 3, 3]);
+	assert.match(rootPublications[1].diagnostics[0].message, /unknown variable 'unknown'/);
+	assert.equal(rootPublications[1].diagnostics[0].code, 'semantic');
+	assert.deepEqual(rootPublications[1].diagnostics[0].range, span(10, count, count + 7));
+	assert.deepEqual(rootPublications[2].diagnostics, []);
+	assert.match(rootPublications[3].diagnostics[0].message, /unknown variable 'missing'/);
+	assert.deepEqual(rootPublications[4].diagnostics, []);
+
+	const consumerPath = path.join(directory, 'unopened consumer.x');
+	const consumer = pathToFileURL(consumerPath).href;
+	const use = ['import "./helper file.x" as dep;', 'func consume() -> int32 { return dep.extra(7); }'];
+	const useColumn = use[1].indexOf('extra');
+	fs.writeFileSync(consumerPath, use.join('\n'));
+	try {
+		const extra = outline[9].indexOf('extra');
+		const ref = { position: position(9, extra), context: { includeDeclaration: true } };
+		const rename = { position: position(9, extra), newName: 'calculate' };
+		const project = exchange([
+			request('project-init', 'initialize', { capabilities: {}, workspaceFolders: [{ uri: folder, name: 'test' }] }),
+			notification('initialized', {}), open(root, outline.join('\n')),
+			onDocument('project-refs', 'references', root, ref),
+			onDocument('project-rename', 'rename', root, rename),
+			open(consumer, use.join('\n').replace('extra(7)', 'extra(calculate)').replace('return', 'var calculate = 7; return')),
+			onDocument('project-conflict', 'rename', root, rename),
+			changeDocument(consumer, 2, { text: use.join('\n').replace('extra(7)', 'extra(unknown)') }),
+			onDocument('project-incomplete', 'rename', root, rename),
+			notification('textDocument/didClose', { textDocument: { uri: consumer } }),
+			onDocument('project-restored', 'rename', root, rename),
+			request('end', 'shutdown'), notification('exit'),
+		]);
+		assert.deepEqual(project.replies.get('project-refs').result, [
+			location(root, 9, extra, 'extra'),
+			location(dependency, 0, helper.indexOf('extra'), 'extra'),
+			location(consumer, 1, useColumn, 'extra'),
+		]);
+		const changes = Object.fromEntries([
+			[dependency, 0, helper.indexOf('extra')], [root, 9, extra], [consumer, 1, useColumn],
+		].map(([uri, line, column]) => [uri, [{ range: span(line, column, column + 5), newText: 'calculate' }]]));
+		assert.deepEqual(project.replies.get('project-rename').result, { changes });
+		assert.equal(project.replies.get('project-conflict').error.code, -32602);
+		assert.equal(project.replies.get('project-incomplete').result, null);
+		assert.deepEqual(project.replies.get('project-restored').result, { changes });
+	} finally {
+		fs.rmSync(consumerPath, { force: true });
+	}
+
+	const editSource = 'func main() { var s = "😀"; }';
+	const emoji = editSource.indexOf('😀');
+	const transaction = exchange([
+		messages[1], open(untitled, editSource),
+		changeDocument(untitled, 2, { range: span(0, 0, 4), text: 'oops' }, { range: span(0, emoji + 1, emoji + 2), text: 'x' }),
+		changeDocument(untitled, 2, { range: span(0, emoji, emoji + 2), rangeLength: 2, text: 'x' }),
+		messages.at(-2), messages.at(-1),
+	]);
+	assert.match(transaction.stderr, /invalid incremental edit range/);
+	assert.deepEqual(transaction.messages.filter(message => message.params?.uri === untitled)
+		.map(message => [message.params.version, message.params.diagnostics]), [[1, []], [2, []]]);
+	assert.equal(exchange([notification('exit')], 1).messages.length, 0);
+
+	const emptyDiagnostics = require('node:crypto').createHash('sha256').update('[]').digest('hex');
+	const pull = exchange([
+		request('pull-init', 'initialize', { capabilities: { textDocument: { diagnostic: {} },
+			workspace: { diagnostics: { refreshSupport: true } } } }),
+		notification('initialized', {}), open(root, outline.join('\n')),
+		onDocument('pull-first', 'diagnostic', root), onDocument('pull-unchanged', 'diagnostic', root, { previousResultId: emptyDiagnostics }),
+		open(dependency, 'public func extra(n: int32) -> int32 { return bad; }'),
+		onDocument('pull-dependency', 'diagnostic', root, { previousResultId: emptyDiagnostics }),
+		notification('textDocument/didClose', { textDocument: { uri: dependency } }),
+		{ jsonrpc: '2.0', id: 'xl-diagnostics-1', result: null },
+		onDocument('pull-clear', 'diagnostic', root), messages.at(-2), messages.at(-1),
+	]);
+	assert.equal(pull.stderr, '');
+	assert.equal(pull.replies.get('pull-init').result.capabilities.diagnosticProvider.interFileDependencies, true);
+	assert.deepEqual(pull.replies.get('pull-first').result, { kind: 'full', resultId: emptyDiagnostics, items: [] });
+	assert.deepEqual(pull.replies.get('pull-unchanged').result, { kind: 'unchanged', resultId: emptyDiagnostics });
+	assert.equal(pull.replies.get('pull-dependency').result.kind, 'full');
+	assert.match(pull.replies.get('pull-dependency').result.items[0].message, /unknown variable 'bad'/);
+	assert.deepEqual(pull.replies.get('pull-clear').result.items, []);
+	assert.deepEqual(pull.messages.filter(message => message.method === 'workspace/diagnostic/refresh').map(message => message.id),
+		['xl-diagnostics-1', 'xl-diagnostics-2']);
+	assert.ok(pull.messages.every(message => message.method !== 'textDocument/publishDiagnostics'));
 } finally {
 	fs.rmSync(dependencyPath, { force: true });
 	fs.rmdirSync(directory);

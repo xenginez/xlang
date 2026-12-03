@@ -18,6 +18,7 @@
 #include "common/standard_library.h"
 #include "hir_node.h"
 #include "source_module.h"
+#include "source_diagnostic.h"
 
 namespace
 {
@@ -25,18 +26,18 @@ namespace
 
 	using overload_set = std::vector<hir_function *>;
 
-	class diagnostic_error : public std::runtime_error
+	class diagnostic_error : public source_diagnostic
 	{
 	public:
-		using std::runtime_error::runtime_error;
+		using source_diagnostic::source_diagnostic;
 	};
 
 	class hir_lowering
 	{
 	public:
 		hir_lowering(std::span<const source_module> sources, bool library, std::string_view entry,
-			const std::filesystem::path &module_directory, const function_reference_handler &references)
-			: _sources(sources), _references(references), _module(std::make_shared<hir_module>(sources.front().program->path())),
+			const std::filesystem::path &module_directory, const function_reference_handler &references, const symbol_reference_handler &symbols)
+			: _sources(sources), _references(references), _symbols(symbols), _module(std::make_shared<hir_module>(sources.front().program->path())),
 			  _functions(sources.size()), _module_functions(sources.size()), _named_types(sources.size()),
 			  _module_named_types(sources.size()), _function_templates(sources.size()),
 			  _type_templates(sources.size()), _globals(sources.size()),
@@ -230,6 +231,7 @@ namespace
 			std::size_t source_index = 0;
 			std::string scope;
 			mutable bool resolving = false;
+			source_symbol symbol{};
 		};
 
 		struct global_definition
@@ -239,10 +241,47 @@ namespace
 			std::string scope;
 		};
 
+		void locate_variable(const hir_node &node, std::size_t line, std::size_t column, std::string_view name, source_symbol_kind kind)
+		{
+			if (_symbols && line)
+				_variable_sources.insert_or_assign(&node, located_variable{node.weak_from_this(),
+					{_sources[_source_index].program->path(), line, column, name, kind}});
+		}
+
+		const source_symbol *variable_symbol(const hir_node *node) const
+		{
+			const auto found = _variable_sources.find(node);
+			return found != _variable_sources.end() && !found->second.node.expired() ? &found->second.symbol : nullptr;
+		}
+
+		void record_symbol(const ast_node &source, const source_symbol &symbol, const hir_type &type) const
+		{
+			const auto where = _sources[_source_index].program->path();
+			const auto nominal = _type_sources.find(&type);
+			const auto definition = nominal == _type_sources.end() ? nullptr : &nominal->second;
+			if (const auto *member = dynamic_cast<const member_expression *>(&source))
+				_symbols(where, member->name_line, member->name_column, symbol, type.name, definition);
+			else if (const auto *scope = dynamic_cast<const scope_type *>(&source))
+				record_symbol(*scope->right_type, symbol, type);
+			else if (dynamic_cast<const identifier_expression *>(&source) || dynamic_cast<const identifier_type *>(&source))
+				_symbols(where, source.line(), source.column(), symbol, type.name, definition);
+		}
+
+		void record_variable_declaration(const hir_node &node, const hir_type &type) const
+		{
+			if (!_symbols)
+				return;
+			if (const auto *symbol = variable_symbol(&node))
+			{
+				const auto nominal = _type_sources.find(&type);
+				_symbols(symbol->path, symbol->line, symbol->column, *symbol, type.name,
+					nominal == _type_sources.end() ? nullptr : &nominal->second);
+			}
+		}
+
 		[[noreturn]] void fail(const ast_node &node, std::string_view message) const
 		{
-			throw diagnostic_error(std::format("{}({}:{}): {}",
-				_sources[_source_index].program->path(), node.line(), node.column(), message));
+			throw diagnostic_error(_sources[_source_index].program->path(), node.line(), node.column(), message);
 		}
 
 		template<typename T>
@@ -352,7 +391,7 @@ namespace
 					return _module->type_int32;
 				if (const auto bound = _type_bindings.find(name); bound != _type_bindings.end())
 					return bound->second;
-				if (const auto resolved = find_named_type(node, name))
+				if (const auto resolved = find_named_type(node, name, &node))
 				{
 					if (resolved->is_void() && !allow_void)
 						fail(node, "void is only allowed as a function return type");
@@ -702,6 +741,13 @@ namespace
 		void register_type(const ast_node &source, const std::string &name, const std::string &fullname,
 			named_type declared)
 		{
+			if (_symbols)
+			{
+				const auto &node = static_cast<const declaration &>(source);
+				declared.symbol = {_sources[_source_index].program->path(), node.name_line, node.name_column, name, source_symbol_kind::type};
+				if (declared.type && node.name_line)
+					_type_sources.emplace(declared.type.get(), declared.symbol);
+			}
 			if (name == "int" || !_named_types[_source_index].emplace(fullname, std::move(declared)).second)
 				fail(source, std::format("duplicate type '{}'", fullname));
 		}
@@ -797,7 +843,7 @@ namespace
 			catch (const diagnostic_error &error)
 			{
 				// An invalid specialization may already be referenced by another declaration.
-				throw std::runtime_error(error.what());
+				throw source_diagnostic(error);
 			}
 			_checking_template_bounds = false;
 		}
@@ -1112,6 +1158,7 @@ namespace
 				fail(source, "global variables require an initializer");
 			auto slot = at<hir_local_stmt>(source);
 			slot->name = source.name;
+			locate_variable(*slot, source.name_line, source.name_column, source.name, source_symbol_kind::global);
 			slot->access = source.access_modifier;
 			slot->qualified = source.is_const ? qualified_t::const_ : qualified_t::none_;
 			if (source.is_thread_local)
@@ -1144,6 +1191,7 @@ namespace
 					slot->type = slot->init_value->result_type;
 				if (slot->type->is_void())
 					fail(*input, "cannot initialize a global variable with a void expression");
+				record_variable_declaration(*slot, *slot->type);
 				require_type(*input, slot->init_value->result_type, slot->type);
 				body.statements.push_back(slot);
 			}
@@ -1298,7 +1346,9 @@ namespace
 					fail(*input, std::format("duplicate parameter '{}'", input->name));
 				auto parameter = at<hir_parameter>(*input);
 				parameter->name = input->name;
+				locate_variable(*parameter, input->name_line, input->name_column, input->name, source_symbol_kind::parameter);
 				parameter->type = type(*input->type, false);
+				record_variable_declaration(*parameter, *parameter->type);
 				parameter->index = static_cast<std::uint32_t>(function->parameters.size()) + (function->receiver ? 1 : 0);
 				function->parameters.push_back(std::move(parameter));
 			}
@@ -1587,7 +1637,7 @@ namespace
 			catch (const diagnostic_error &error)
 			{
 				// A failed layout cannot be reused by speculative overload resolution.
-				throw std::runtime_error(error.what());
+				throw source_diagnostic(error);
 			}
 			_building_layouts = false;
 			check_template_bounds();
@@ -2032,7 +2082,7 @@ namespace
 			return entry.type;
 		}
 
-		std::shared_ptr<hir_type> find_named_type(const ast_node &node, const std::string &name)
+		std::shared_ptr<hir_type> find_named_type(const ast_node &node, const std::string &name, const ast_node *reference = nullptr)
 		{
 			const auto [entry, imported] = find_name(name, _named_types);
 			if (!entry)
@@ -2049,7 +2099,10 @@ namespace
 					entry->type->kind == type_kind_t::class_ ? "class" : "interface";
 				fail(node, std::format("{} '{}' is private to its source module", kind, name));
 			}
-			return entry->alias ? resolve_alias(*entry) : entry->type;
+			const auto result = entry->alias ? resolve_alias(*entry) : entry->type;
+			if (_symbols && reference && entry->symbol.line)
+				record_symbol(*reference, entry->symbol, *result);
+			return result;
 		}
 
 		overload_set find_functions(const ast_node &node, const std::string &name) const
@@ -2091,6 +2144,9 @@ namespace
 		{
 			if (!type)
 				fail(source, std::format("type of global variable '{}' is not yet known", name));
+			if (_symbols)
+				if (const auto *symbol = variable_symbol(declaration))
+					record_symbol(source, *symbol, *type);
 			auto node = at<hir_identifier_expr>(source);
 			node->name = name;
 			node->resolved = declaration;
@@ -2288,6 +2344,7 @@ namespace
 					fail(source, std::format("duplicate local variable '{}'", input.name));
 				auto node = at<hir_local_stmt>(source);
 				node->name = input.name;
+				locate_variable(*node, input.name_line, input.name_column, input.name, source_symbol_kind::local);
 				node->qualified = input.is_const ? qualified_t::const_ : qualified_t::none_;
 				if (input.type)
 					node->type = type(*input.type, false);
@@ -2297,6 +2354,7 @@ namespace
 				if (node->type->is_void())
 					fail(source, "cannot initialize a variable with a void expression");
 				require_type(source, node->init_value->result_type, node->type);
+				record_variable_declaration(*node, *node->type);
 				_scopes.back().emplace(node->name, binding{node.get(), node->type});
 				return node;
 			}
@@ -3055,18 +3113,31 @@ namespace
 				auto parameter = at<hir_parameter>(site);
 				parameter->name = name;
 				parameter->type = type;
+				if (const auto *declared = dynamic_cast<const parameter_node *>(&site))
+				{
+					locate_variable(*parameter, declared->name_line, declared->name_column, declared->name, source_symbol_kind::parameter);
+					record_variable_declaration(*parameter, *parameter->type);
+				}
 				parameter->index = static_cast<std::uint32_t>(function->parameters.size());
 				if (!bindings.emplace(name, binding{parameter.get(), type, is_mutable}).second)
 					fail(site, std::format("duplicate closure binding '{}'", name));
 				function->parameters.push_back(std::move(parameter));
 			};
-			for (const auto &name : source.capture_list)
+			for (const auto &[name, line, column] : source.capture_list)
 			{
 				const auto *variable = lookup(name);
 				if (!variable)
 					fail(source, std::format("unknown local capture '{}'", name));
 				node->captures.push_back(variable_reference(source, name, variable->node, variable->type, variable->is_mutable));
 				bind_parameter(source, name, variable->type, false);
+				if (_symbols)
+					if (const auto *symbol = variable_symbol(variable->node))
+					{
+						identifier_expression capture(line, column);
+						record_symbol(capture, *symbol, *variable->type);
+						const auto &parameter = function->parameters.back();
+						_variable_sources.insert_or_assign(parameter.get(), located_variable{parameter, *symbol});
+					}
 			}
 			std::vector<std::shared_ptr<hir_type>> parameters;
 			for (const auto &param : source.parameters)
@@ -3350,7 +3421,7 @@ namespace
 				}
 				if (auto value = global_reference(*input.callee, name))
 					return indirect_call(input, std::move(value));
-				if (const auto target = find_named_type(input, name))
+				if (const auto target = find_named_type(input, name, input.callee.get()))
 				{
 					if (target->kind == type_kind_t::class_)
 						return construct(input, *_class_types.at(target.get()), input.arguments);
@@ -3362,7 +3433,7 @@ namespace
 				if (member)
 				{
 					const auto class_name = qualified_name(*member->object);
-					const auto target = find_named_type(*member, class_name);
+					const auto target = find_named_type(*member, class_name, member->object.get());
 					if (target && target->kind == type_kind_t::class_)
 					{
 						const auto *owner = _class_types.at(target.get());
@@ -3703,7 +3774,7 @@ namespace
 						return function;
 				}
 				const auto name = qualified_name(*input.object);
-				const auto target = find_named_type(input, name);
+				const auto target = find_named_type(input, name, input.object.get());
 				if (target && target->kind == type_kind_t::enum_)
 				{
 					const auto *enumeration = _enum_types.at(target.get());
@@ -4010,6 +4081,14 @@ namespace
 
 		std::span<const source_module> _sources;
 		const function_reference_handler &_references;
+		const symbol_reference_handler &_symbols;
+		struct located_variable
+		{
+			std::weak_ptr<const hir_node> node;
+			source_symbol symbol;
+		};
+		std::map<const hir_node *, located_variable> _variable_sources;
+		std::map<const hir_type *, source_symbol> _type_sources;
 		std::shared_ptr<hir_module> _module;
 		std::vector<definition> _definitions;
 		std::vector<std::map<std::string, overload_set>> _functions;
@@ -4065,9 +4144,10 @@ namespace
 }
 
 std::shared_ptr<x::hir_module> x::generate_hir(std::span<const source_module> sources, bool library,
-	std::string_view entry, const std::filesystem::path &module_directory, const function_reference_handler &references)
+	std::string_view entry, const std::filesystem::path &module_directory, const function_reference_handler &references,
+	const symbol_reference_handler &symbols)
 {
 	if (sources.empty())
 		throw std::logic_error("expected at least one source module");
-	return hir_lowering(sources, library, entry, module_directory, references).result();
+	return hir_lowering(sources, library, entry, module_directory, references, symbols).result();
 }

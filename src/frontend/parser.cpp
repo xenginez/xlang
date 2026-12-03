@@ -29,7 +29,7 @@ private:
 	parser &_owner;
 };
 
-std::shared_ptr<x::ast_node> x::parser::parse(const std::span<const x::token> &tokens)
+std::shared_ptr<x::ast_node> x::parser::parse(const std::span<const x::token> &tokens, bool allow_partial)
 try
 {
 	_current = 0;
@@ -41,7 +41,7 @@ try
 		return nullptr;
 
 	auto program = parse_program();
-	return _has_error ? nullptr : program;
+	return _has_error && !allow_partial ? nullptr : program;
 }
 catch (const nesting_limit &)
 {
@@ -100,6 +100,8 @@ std::shared_ptr<x::declaration> x::parser::parse_using_node()
 	}
 
 	using_node->name = prev().value();
+	using_node->name_line = prev().line();
+	using_node->name_column = prev().column();
 
 	if (!match(x::operator_t::assign_))
 	{
@@ -669,6 +671,10 @@ std::shared_ptr<x::declaration> x::parser::parse_declaration(access_modifier_t d
 	{
 		declaration->attributes = attributes;
 		declaration->access_modifier = access_modifier;
+		declaration->start_line = first_line;
+		declaration->start_column = first_column;
+		declaration->end_line = prev().line();
+		declaration->end_column = prev().column();
 		if (auto function_template = std::dynamic_pointer_cast<x::template_declaration>(declaration);
 			function_template)
 		{
@@ -693,6 +699,8 @@ std::shared_ptr<x::declaration> x::parser::parse_struct_declaration()
 		return node;
 	}
 	node->name = prev().value();
+	node->name_line = prev().line();
+	node->name_column = prev().column();
 	if (!match(operator_t::leftbrace_))
 	{
 		error("expected '{' after the struct name");
@@ -745,6 +753,8 @@ std::shared_ptr<x::declaration> x::parser::parse_enum_declaration()
 	}
 
 	enum_node->name = prev().value();
+	enum_node->name_line = prev().line();
+	enum_node->name_column = prev().column();
 
 	if (!match(x::operator_t::leftbrace_))
 	{
@@ -809,6 +819,8 @@ std::shared_ptr<x::declaration> x::parser::parse_class_declaration()
 	}
 
 	class_node->name = prev().value();
+	class_node->name_line = prev().line();
+	class_node->name_column = prev().column();
 
 	if (match(x::operator_t::colon_))
 	{
@@ -885,6 +897,8 @@ std::shared_ptr<x::declaration> x::parser::parse_variable_declaration()
 	}
 
 	variable_node->name = prev().value();
+	variable_node->name_line = prev().line();
+	variable_node->name_column = prev().column();
 
 	if (match(x::operator_t::colon_))
 	{
@@ -1229,6 +1243,8 @@ std::shared_ptr<x::declaration> x::parser::parse_interface_declaration()
 	}
 
 	interface_node->name = prev().value();
+	interface_node->name_line = prev().line();
+	interface_node->name_column = prev().column();
 
 	if (match(x::operator_t::colon_))
 	{
@@ -1295,6 +1311,8 @@ std::shared_ptr<x::declaration> x::parser::parse_namespace_declaration()
 	}
 
 	namespace_node->name = prev().value();
+	namespace_node->name_line = prev().line();
+	namespace_node->name_column = prev().column();
 
 	if (!match(x::operator_t::leftbrace_))
 	{
@@ -1463,6 +1481,8 @@ std::shared_ptr<x::statement> x::parser::parse_local_statement()
 	}
 
 	local_node->name = prev().value();
+	local_node->name_line = prev().line();
+	local_node->name_column = prev().column();
 
 	if (match(x::operator_t::colon_))
 	{
@@ -3079,7 +3099,8 @@ std::shared_ptr<x::expression> x::parser::parse_closure()
 				break;
 			}
 
-			closure_node->capture_list.push_back(prev().value());
+			const auto captured = prev();
+			closure_node->capture_list.push_back({captured.value(), captured.line(), captured.column()});
 
 			if (!match(x::operator_t::comma_))
 			{
@@ -3242,7 +3263,7 @@ std::shared_ptr<x::parameter_node> x::parser::parse_parameter()
 		return nullptr;
 	}
 
-	std::string param_name = prev().value();
+	const auto name = prev();
 
 	if (!match(x::operator_t::colon_))
 	{
@@ -3258,7 +3279,9 @@ std::shared_ptr<x::parameter_node> x::parser::parse_parameter()
 	}
 
 	auto parameter_node = std::make_shared<x::parameter_node>(prev().line(), prev().column());
-	parameter_node->name = param_name;
+	parameter_node->name = name.value();
+	parameter_node->name_line = name.line();
+	parameter_node->name_column = name.column();
 	parameter_node->type = type_node;
 	return parameter_node;
 }
