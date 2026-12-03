@@ -1,11 +1,17 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="xlang Tools" Manufacturer="xenginez" Version="$(var.XlangVersion)"
            UpgradeCode="C9DED6EA-8010-4A7A-AA54-6D5527467A38" Scope="perUser">
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of xlang Tools is installed." />
     <MediaTemplate EmbedCab="yes" />
-    <Property Id="INSTALLFOLDER" Secure="yes">
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.XlangLicense)" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="PREVIOUSINSTALLFOLDER">
       <RegistrySearch Id="FindInstalledFolder" Root="HKCU" Key="Software\xenginez\xlang" Name="InstallDir" Type="raw" />
     </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" After="AppSearch" Sequence="first"
+                 Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="XlangPrograms" Name="Programs">

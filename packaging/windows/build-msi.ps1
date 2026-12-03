@@ -14,8 +14,46 @@ if (-not $OutputDirectory) {
     $OutputDirectory = Join-Path $repoRoot 'build'
 }
 $BuildDirectory = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
+$wixCommand = $null
+if ($PSBoundParameters.ContainsKey('WixExecutable')) {
+    $wixCommand = Get-Command -Name $WixExecutable -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $wixCommand) {
+        throw "WiX executable '$WixExecutable' was not found. Set -WixExecutable to the path to wix.exe."
+    }
+} else {
+    $wixCandidates = @('wix', (Join-Path $repoRoot 'build/installer-tools/wix/wix.exe'))
+    if ($env:USERPROFILE) {
+        $wixCandidates += Join-Path $env:USERPROFILE '.dotnet/tools/wix.exe'
+    }
+    foreach ($candidate in $wixCandidates) {
+        $wixCommand = Get-Command -Name $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($wixCommand) { break }
+    }
+    if (-not $wixCommand) {
+        throw 'WiX 5 was not found. From the repository root, run: dotnet tool install wix --tool-path ./build/installer-tools/wix --version 5.0.2'
+    }
+}
+$wix = $wixCommand.Source
+Write-Verbose "Using WiX at '$wix'."
+$wixVersion = (& $wix --version | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $wixVersion -notmatch '^(5\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+[^\s]+)?$') {
+    throw "Expected WiX 5, found '$wixVersion'."
+}
+$uiExtension = 'WixToolset.UI.wixext'
+$extensionVersion = $Matches[1]
+$extensionDll = Join-Path $BuildDirectory ".wix/extensions/$uiExtension/$extensionVersion/wixext5/$uiExtension.dll"
+if (-not (Test-Path -LiteralPath $extensionDll -PathType Leaf)) {
+    Push-Location -LiteralPath $BuildDirectory
+    try {
+        & $wix extension add "$uiExtension/$extensionVersion"
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $extensionDll -PathType Leaf)) {
+            throw "Unable to restore WiX UI extension $extensionVersion. Check access to NuGet."
+        }
+    } finally {
+        Pop-Location
+    }
+}
 $OutputDirectory = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
-$wix = (Get-Command $WixExecutable -CommandType Application).Source
 
 function Assert-WindowsX64([string]$Filename) {
     $binary = [IO.BinaryReader]::new([IO.File]::OpenRead($Filename))
@@ -64,9 +102,16 @@ try {
         Copy-Item -LiteralPath (Join-Path $repoRoot "3rd/$library/LICENSE") -Destination (Join-Path $licenses "$library.txt")
     }
 
+    $licenseRtf = Join-Path $staging 'License.rtf'
+    $licenseText = Get-Content -LiteralPath (Join-Path $staging 'LICENSE') | ForEach-Object {
+        $_.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')
+    }
+    [IO.File]::WriteAllText($licenseRtf, ('{\rtf1\ansi ' + ($licenseText -join "\line `r`n") + '}'))
+
     $installer = Join-Path $OutputDirectory "xlang-tools-$version-windows-x64.msi"
     $wixArguments = @('build', (Join-Path $PSScriptRoot 'tools.wxs'), '-arch', 'x64', '-d', "XlangVersion=$version",
-        '-b', $staging, '-i', $staging, '-dcl', 'high', '-pdbtype', 'none', '-o', $installer)
+        '-d', "XlangLicense=$licenseRtf", '-ext', $extensionDll, '-b', $staging, '-i', $staging,
+        '-dcl', 'high', '-pdbtype', 'none', '-o', $installer)
     & $wix @wixArguments
     if ($LASTEXITCODE -ne 0) {
         throw "WiX build failed with exit code $LASTEXITCODE."
