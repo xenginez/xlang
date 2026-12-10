@@ -1,3 +1,5 @@
+include("${PROJECT_SOURCE_DIR}/cmake/XlangDependencies.cmake")
+
 file(GLOB_RECURSE compiler_inputs CONFIGURE_DEPENDS
 	../common/*.h ../common/*.cpp ../frontend/*.h ../frontend/*.cpp ../backend/*.h ../backend/*.cpp)
 set(compiler_id_header "${CMAKE_CURRENT_BINARY_DIR}/compiler_build_id.h")
@@ -49,9 +51,9 @@ if(XLANG_ENABLE_C_HEADERS)
 	target_link_libraries(xlang_compiler PRIVATE ${XLANG_LIBCLANG_LIBRARY})
 endif()
 if(XLANG_ENABLE_HTTP)
-	find_package(CURL 7.85 REQUIRED COMPONENTS HTTPS)
+	xlang_require_curl()
 	target_compile_definitions(xlang_compiler PRIVATE XLANG_ENABLE_HTTP)
-	target_link_libraries(xlang_compiler PRIVATE CURL::libcurl)
+	target_link_libraries(xlang_compiler PRIVATE xlang_curl)
 endif()
 
 add_executable(xc main.cpp)

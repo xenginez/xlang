@@ -294,13 +294,17 @@ xb check examples\telemetry_report\xlang.xproj   # 只检查
 | `XLANG_ENABLE_AOT` | 随 JIT | LLVM 21 | 生成原生对象文件，可交系统链接器 |
 | `XLANG_ENABLE_LLVM` | OFF | `3rd/llvm-project` 子模块 | 随源码构建内置 LLVM 工具链 |
 
-用 `CMAKE_PREFIX_PATH` 指定第三方库安装位置：
+curl、nghttp2 和 nghttp3 会在启用对应选项时自动获取：CMake 先查找系统安装，找不到且 `XLANG_FETCH_DEPENDENCIES=ON`（默认）时用 FetchContent 下载固定标签（curl 8.24.0、nghttp2 1.71.0、nghttp3 1.19.0）的源码，并随工程一起构建，不需要手动安装，也不需要把源码放进 `3rd/`。可用 `XLANG_CURL_VERSION`、`XLANG_NGHTTP2_VERSION`、`XLANG_NGHTTP3_VERSION` 覆盖标签；`-DXLANG_FETCH_DEPENDENCIES=OFF` 则只接受系统依赖。
+
+OpenSSL、libffi 和 libclang 仍需自行安装：OpenSSL 使用自己的 Perl Configure 脚本（Windows 还需 NASM），libffi 只提供 autotools 构建，libclang 属于 `llvm-project` 子模块。Windows 上可用 vcpkg 安装 `openssl`、`libffi`，并通过 `CMAKE_PREFIX_PATH` 指向安装目录。
+
+用 `CMAKE_PREFIX_PATH` 指定系统库的安装位置：
 
 ```powershell
 cmake -S . -B build -DXLANG_ENABLE_HTTP=ON -DXLANG_ENABLE_FFI=ON -DXLANG_ENABLE_JIT=ON
 ```
 
-使用动态链接的 LLVM 或 libffi 时，Windows 上需把对应 DLL 目录加入 `PATH`。
+使用动态链接的 LLVM 或 libffi 时，Windows 上需把对应 DLL 目录加入 `PATH`。启用 `XLANG_ENABLE_JIT` 或 `XLANG_ENABLE_AOT` 需要 LLVM 21 的 C API：要么安装 LLVM 后用 `CMAKE_PREFIX_PATH` 指向它，要么用 `-DXLANG_ENABLE_LLVM=ON` 随工程构建 `3rd/llvm-project` 子模块。
 
 AOT 生成的原生对象可用系统链接器产出独立可执行文件：
 
