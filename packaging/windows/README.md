@@ -5,7 +5,7 @@
 静默安装可以通过 `INSTALLFOLDER` 指定目录。
 
 ```powershell
-msiexec.exe /i .\build\xlang-tools-0.1.1-windows-x64.msi /qn INSTALLFOLDER="D:\Developer Tools\xlang"
+msiexec.exe /i .\build\xlang-tools-0.0.1-windows-x64.msi /qn INSTALLFOLDER="D:\Developer Tools\xlang"
 ```
 
 ## 配合 VS Code
